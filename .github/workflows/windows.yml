@@ -45,7 +45,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          pnpm setup:mpv
+          ./scripts/setup-mpv.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup show active-toolchain
       - name: Check formatting and types
@@ -85,7 +85,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          pnpm setup:mpv
+          ./scripts/setup-mpv.ps1
       - name: Build signed Windows release
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
