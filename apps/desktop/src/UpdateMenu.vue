@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowUpCircle, LoaderCircle, X } from 'lucide-vue-next'
+import { ArrowUpCircle, LoaderCircle, RefreshCw, X } from 'lucide-vue-next'
 import { updateDelay, updateFailure } from './updateSchedule'
 import history from '../../../CHANGELOG.md?raw'
 
@@ -19,7 +19,7 @@ const installing=ref(false)
 const restored=ref(false)
 const result=ref('')
 const expanded=ref(false)
-const notes=history.split('\n').filter(line=>line.startsWith('### ') || line.startsWith('- ')).map(line=>line.replaceAll('`',''))
+const notes=history.split(/\r?\n/).filter(line=>/^#{2,3} |^- /.test(line)).map(line=>line.replaceAll('`',''))
 let timer:number|undefined
 let stopped=false
 
@@ -131,6 +131,7 @@ onBeforeUnmount(()=>{
           <div class="spacer"><h2 id="updates-title">{{t('updates.title')}}</h2>
             <small>{{t('updates.current')}} · {{current}}</small>
           </div>
+          <button v-if="release" data-testid="update-refresh" :disabled="checking || installing" :aria-label="t('updates.check')" :title="t('updates.check')" @click="check"><RefreshCw/></button>
           <button :aria-label="t('close')" @click="dialog?.close()"><X/></button>
         </header>
         <div class="update-body">
@@ -138,13 +139,14 @@ onBeforeUnmount(()=>{
           <p v-else-if="result" data-testid="update-result" :data-state="result" role="status">{{t('updates.'+result)}}</p>
           <template v-if="release">
             <strong>{{t('updates.available')}} · {{release.version}}</strong>
-            <p class="release-notes">{{release.notes}}</p>
+            <p class="release-notes">{{release.notes.replace(/^### /gm,'').replaceAll('`','')}}</p>
           </template>
           <label class="row"><span class="spacer">{{t('updates.auto')}}</span><input v-model="automatic" role="switch" type="checkbox" data-testid="update-auto"></label>
           <details :open="expanded" @toggle="expanded=($event.target as HTMLDetailsElement).open">
             <summary>{{t('updates.notes')}}</summary>
             <template v-for="(line,index) in notes" :key="index">
-              <h4 v-if="line.startsWith('### ')">{{line.slice(4)}}</h4>
+              <h3 v-if="line.startsWith('## ')">{{line.slice(3)}}</h3>
+              <h4 v-else-if="line.startsWith('### ')">{{line.slice(4)}}</h4>
               <p v-else>{{line.slice(2)}}</p>
             </template>
           </details>

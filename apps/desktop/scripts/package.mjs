@@ -16,7 +16,7 @@ const bundle=join(process.env.CARGO_TARGET_DIR??join(root,'target'),'release','b
 
 /** 使用相同的生产打包命令；测试版仅覆盖名称、标识、版本与独立回环更新配置。 */
 export function buildInstaller(folder,overrides={},signingKey=process.env.TAURI_SIGNING_PRIVATE_KEY) {
-  if (!signingKey) {
+  if (!signingKey?.trim()) {
     throw new Error('Missing updater signing key')
   }
   mkdirSync(folder,{recursive:true})
@@ -29,7 +29,7 @@ export function buildInstaller(folder,overrides={},signingKey=process.env.TAURI_
     args.push('--config',file)
   }
   execFileSync(process.execPath,[...args,'--','--locked'],{
-    ...options,env:{...process.env,TAURI_SIGNING_PRIVATE_KEY:signingKey}
+    ...options,env:{...process.env,TAURI_SIGNING_PRIVATE_KEY:signingKey.trim()}
   })
   const filename=name+'_'+version+'_x64-setup.exe'
   const source=join(bundle,filename)
@@ -42,14 +42,16 @@ export function buildInstaller(folder,overrides={},signingKey=process.env.TAURI_
 }
 
 /** 测试密钥生命周期限于临时目录；测试包不信任正式密钥，也不访问正式发布源。 */
-export function testPair(folder,port,slug) {
+export function testPair(folder,port,slug,debugPort) {
   const key=join(folder,'test.key')
   execFileSync(process.execPath,[cli,'signer','generate','--ci','-w',key],{...options,stdio:'ignore'})
   const pubkey=readFileSync(key+'.pub','utf8').trim()
   const secret=readFileSync(key,'utf8').trim()
   const origin='http://127.0.0.1:'+port
+  const additionalBrowserArgs='--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort+' --disable-background-timer-throttling'
   const build=version=>buildInstaller(join(folder,version),{
     productName:slug,mainBinaryName:slug,identifier:'dev.waveflow.'+slug.toLowerCase(),version,
+    app:{windows:config.app.windows.map(window=>({...window,additionalBrowserArgs}))},
     plugins:{updater:{pubkey,endpoints:[origin+'/latest.json'],dangerousInsecureTransportProtocol:true}}
   },secret)
   return [build('0.1.0'),build('0.1.1')]
@@ -61,8 +63,9 @@ function release() {
   assert.equal(process.env.GITHUB_REF_NAME??tag,tag)
   assert.equal(config.plugins.updater.requireSignedVersion,true)
   assert.equal(config.plugins.updater.dangerousInsecureTransportProtocol,undefined)
+  assert(config.app.windows.every(window=>!window.additionalBrowserArgs?.includes('remote-debugging')))
   assert.equal(config.plugins.updater.endpoints.length,1)
-  assert(config.plugins.updater.endpoints[0].startsWith('https://github.com/928422955/WaveFlow/'))
+  assert.equal(config.plugins.updater.endpoints[0],'https://github.com/928422955/WaveFlow/releases/latest/download/latest.json')
   const {filename,signature,version,exe}=buildInstaller(output)
   const notes=readFileSync(join(root,'CHANGELOG.md'),'utf8').split(/^## /m)
     .find(section=>section.startsWith(version+' '))?.split('\n').slice(1).join('\n').trim()

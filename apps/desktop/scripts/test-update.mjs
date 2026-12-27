@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,7 +32,7 @@ async function until(label,read,timeout=45000) {
 
 /** 仅查询隔离应用的进程和文件版本，不操作用户播放器。 */
 function installedStatus(exe) {
-  const result=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+  const result=execFileSync(process.env.GITHUB_ACTIONS?'pwsh.exe':'powershell.exe',['-NoProfile','-NonInteractive','-Command',
     '$file=Get-Item -LiteralPath $env:WF_EXE -ErrorAction SilentlyContinue; $process=Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($env:WF_EXE)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:WF_EXE } | Select-Object -First 1; @{version=$file.VersionInfo.ProductVersion;pid=$process.Id}|ConvertTo-Json -Compress'
   ],{windowsHide:true,encoding:'utf8',env:{...process.env,WF_EXE:exe}})
   return JSON.parse(result)
@@ -80,10 +80,7 @@ async function exercise() {
   const debug=await listen(socket)
   socket.close()
   const address='http://127.0.0.1:'+debug
-  const start=async()=>{
-    child=spawn(exe,[],{windowsHide:true,stdio:'ignore',env:{...process.env,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+debug+' --remote-debugging-address=127.0.0.1 --disable-background-timer-throttling',
-      WEBVIEW2_USER_DATA_FOLDER:join(folder,'webview')}})
+  const connect=async()=>{
     await until('WebView2',()=>fetch(address+'/json/version').then(response=>response.ok).catch(()=>false))
     browser=await chromium.connectOverCDP(address)
     const page=await until('library',()=>browser.contexts().flatMap(context=>context.pages()).find(tab=>tab.url().startsWith('http://tauri.localhost') || tab.url().startsWith('https://tauri.localhost')))
@@ -91,14 +88,18 @@ async function exercise() {
     await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|set_position',{label:'main',value:{Physical:{x:-16000,y:-16000}}}))
     return page
   }
+  const start=async()=>{
+    child=spawn(exe,[],{windowsHide:true,stdio:'ignore'})
+    return connect()
+  }
   const stop=async page=>{
     await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|close',{label:'main'})).catch(()=>{})
-    await until('closed',()=>child.exitCode!==null)
+    await until('closed',()=>!installedStatus(exe).pid)
     await browser.close().catch(()=>{})
     await sleep(700)
   }
   try {
-    const [old,newer]=testPair(folder,port,slug)
+    const [old,newer]=testPair(folder,port,slug,debug)
     target=newer
     manifest={version:newer.version,notes:'Test update',platforms:{'windows-x86_64':{url:'http://127.0.0.1:'+port+'/package.exe',signature:newer.signature}}}
     execFileSync(old.exe,['/S','/NS'],{windowsHide:true,timeout:120000})
@@ -128,6 +129,23 @@ async function exercise() {
     await by('update-ready').waitFor()
     assert.equal(downloads,2)
     assert.equal(checks,2)
+    await by('update-check').click()
+    await by('update-refresh').click()
+    await until('manual refresh with cache',async()=>checks===3 && await by('update-refresh').isEnabled())
+    assert.equal(downloads,2)
+    await page.keyboard.press('Escape')
+    const cached=join(process.env.LOCALAPPDATA,identifier,'updates','pending.bin')
+    assert.equal(statSync(cached).size,statSync(target.exe).size)
+    writeFileSync(cached,'damaged after download')
+    await by('update-ready').click()
+    await by('update-result').waitFor()
+    assert.equal(await by('update-result').getAttribute('data-state'),'signature')
+    assert(!existsSync(cached))
+    assert.equal(installedStatus(exe).version,old.version)
+    await by('update-retry').click()
+    await by('update-ready').waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(downloads,3)
     const previous=child.pid
     await by('update-ready').click({noWaitAfter:true}).catch(error=>{
       if (!page.isClosed()) {
@@ -138,21 +156,19 @@ async function exercise() {
       const state=installedStatus(exe)
       return state.version===newer.version && state.pid && state.pid!==previous && state
     },90000)
-    await sleep(1500)
-    assert.equal(installedStatus(exe).pid,status.pid)
-    process.kill(status.pid)
-    await until('restarted test app exited',()=>!installedStatus(exe).pid)
     await browser.close().catch(()=>{})
-    page=await start()
+    page=await connect()
+    assert.equal(installedStatus(exe).pid,status.pid)
     await by('source-menu').waitFor()
     assert.equal(await page.evaluate(()=>localStorage.getItem('upgradeProbe')),'preserved')
     await by('update-check').click()
     await by('update-result').waitFor()
     assert.equal(await by('update-result').getAttribute('data-state'),'latest')
-    assert.equal(downloads,2)
+    assert.equal(downloads,3)
+    assert.equal(checks,5)
     assert.equal(await by('update-ready').count(),0)
     await stop(page)
-    console.log(JSON.stringify({from:old.version,to:newer.version,checks,downloads,invalidBlocked:true,autoDownload:true,cached:true,restarted:true,profilePreserved:true,manualCheck:true}))
+    console.log(JSON.stringify({from:old.version,to:newer.version,checks,downloads,invalidBlocked:true,autoDownload:true,cached:true,tamperBlocked:true,restarted:true,profilePreserved:true,manualCheck:true}))
   } finally {
     server.close()
     await browser?.close().catch(()=>{})
