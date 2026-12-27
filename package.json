@@ -1,0 +1,31 @@
+{
+  "name": "waveflow",
+  "private": true,
+  "packageManager": "pnpm@10.12.4",
+  "scripts": {
+    "test:update": "node apps/desktop/scripts/test-update.mjs",
+    "package:windows": "node apps/desktop/scripts/package.mjs release",
+    "setup:mpv": "powershell.exe -NoProfile -File scripts/setup-mpv.ps1",
+    "fixture": "node apps/desktop/scripts/fixture.mjs",
+    "test:player": "pnpm fixture && cargo test -p waveflow-core --test playback -- --ignored",
+    "bench:player": "pnpm fixture && cargo test -q -p waveflow-core --test playback performance -- --ignored --nocapture",
+    "bench:switch": "powershell.exe -NoProfile -Command \"$env:WAVEFLOW_BENCH_SWITCH='1'; pnpm e2e; exit $LASTEXITCODE\"",
+    "bench:library": "powershell.exe -NoProfile -Command \"$env:WAVEFLOW_BENCH_LIBRARY='1'; pnpm e2e; exit $LASTEXITCODE\"",
+    "bench:index": "cargo test -q -p waveflow-core --test indexing -- --ignored --nocapture",
+    "test:fn": "cargo test -p waveflow-core --test fn_media -- --ignored --nocapture",
+    "test:4k": "node apps/desktop/scripts/hevc.mjs",
+    "test:timeline": "node apps/desktop/scripts/timeline.mjs",
+    "test:formats": "cargo test -q -p waveflow-core --test formats -- --ignored --nocapture",
+    "test:soak": "node apps/desktop/scripts/soak.mjs",
+    "test:composite": "powershell.exe -NoProfile -Command \"$env:WAVEFLOW_COMPOSITE='1'; pnpm e2e; exit $LASTEXITCODE\"",
+    "test:network": "powershell.exe -NoProfile -Command \"if (!$env:WAVEFLOW_NETWORK_ROUNDS) { $env:WAVEFLOW_NETWORK_ROUNDS='12' }; pnpm e2e; exit $LASTEXITCODE\"",
+    "dev": "turbo run dev",
+    "check": "turbo run check",
+    "test": "turbo run test",
+    "build": "turbo run build",
+    "e2e": "cargo build --locked -p waveflow && pnpm --filter @waveflow/desktop e2e"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0"
+  }
+}

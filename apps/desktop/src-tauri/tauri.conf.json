@@ -1,0 +1,53 @@
+{
+  "productName": "WaveFlow",
+  "version": "0.1.0",
+  "identifier": "dev.waveflow.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm web",
+    "beforeBuildCommand": "pnpm build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "WaveFlow",
+        "decorations": false,
+        "theme": "Dark",
+        "transparent": true,
+        "noRedirectionBitmap": true,
+        "width": 1180,
+        "height": 760,
+        "minWidth": 860,
+        "minHeight": 580,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "icon": ["icons/icon.ico"],
+    "resources": { "../../../.local/libmpv-2.dll": "libmpv-2.dll" },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "zlib",
+        "languages": ["English", "SimpChinese", "TradChinese"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/928422955/WaveFlow/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFMzM3QjgxREM4MjJCQkEKUldTNks0TGNnWHN6N2czL3dLM0crM0NMZlhRdFRHQmlCVkpvTWQ4bGNFQXZwWUdybmtjN2hOREwK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "quiet" }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+node_modules/
+.turbo/
+target/
+dist/
+.local/
+/designs/
+/docs/
+.env
+.env.*
+*.key
+*.key.pub
+*.pfx
+*.pem
+apps/desktop/src-tauri/gen/
+*.log

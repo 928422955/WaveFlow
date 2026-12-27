@@ -1,0 +1,1271 @@
+use crate::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use percent_encoding::percent_decode_str;
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirect::Policy};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{fs, io::Write, path::Path, sync::LazyLock, time::Duration};
+use tempfile::{Builder, NamedTempFile};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Local,
+    Fn,
+    Emby,
+    Jellyfin,
+    Dav,
+    Http,
+}
+
+impl Kind {
+    /// 只有媒体服务器提供原生片库、会话和远程进度。
+    pub fn is_media_server(&self) -> bool {
+        matches!(self, Self::Fn | Self::Emby | Self::Jellyfin)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Input {
+    pub name: String,
+    pub kind: Kind,
+    pub endpoint: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Source {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub endpoint: String,
+    pub account: String,
+    pub secured: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Item {
+    pub key: String,
+    pub name: String,
+    pub folder: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<Feature>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Feature {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<Credit>,
+    #[serde(
+        default,
+        rename = "seriesName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub series_name: Option<String>,
+    #[serde(
+        default,
+        rename = "seasonNumber",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub season_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteProgress>,
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub rating: Option<f64>,
+    pub minutes: Option<u64>,
+    pub cover: bool,
+    pub backdrop: bool,
+    #[serde(default)]
+    pub tags: [String; 2],
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProgress {
+    pub position: u64,
+    pub duration: f64,
+    pub finished: bool,
+    pub updated: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Credit {
+    pub name: String,
+    pub role: String,
+    pub director: bool,
+    pub id: Option<String>,
+    pub tag: Option<String>,
+}
+
+/// 只有季和集使用序号，电影的占位序号不能遮掉发行年份。
+fn item_detail(item: &Value, kind: &str) -> String {
+    if matches!(kind, "Season" | "Episode") {
+        return item["IndexNumber"]
+            .as_u64()
+            .map(|index| format!("#{index:02}"))
+            .unwrap_or_default();
+    }
+    item["ProductionYear"]
+        .as_u64()
+        .filter(|year| (1000..=9999).contains(year))
+        .or_else(|| {
+            item["PremiereDate"]
+                .as_str()?
+                .get(..4)?
+                .parse::<u64>()
+                .ok()
+                .filter(|year| (1000..=9999).contains(year))
+        })
+        .map(|year| year.to_string())
+        .unwrap_or_default()
+}
+
+/// 飞牛目录的条目时长可能与原片不一致，优先使用匹配版本的真实时长。
+fn runtime(item: &Value, version: Option<&str>) -> Option<u64> {
+    let source = item["MediaSources"].as_array().and_then(|list| {
+        list.iter()
+            .find(|entry| version.is_none_or(|id| entry["Id"] == id))
+    });
+    source
+        .and_then(|entry| entry["RunTimeTicks"].as_u64())
+        .filter(|ticks| *ticks > 0)
+        .or_else(|| item["RunTimeTicks"].as_u64())
+}
+
+impl RemoteProgress {
+    /// 多版本未指明记录归属时不向各版本分发同一断点。
+    fn parse(item: &Value) -> Option<Self> {
+        let data = &item["UserData"];
+        let sources = item["MediaSources"].as_array();
+        let version = data["MediaSourceId"]
+            .as_str()
+            .or_else(|| sources.filter(|list| list.len() == 1)?[0]["Id"].as_str())
+            .and_then(|id| identifier(id).ok());
+        if sources.is_some_and(|list| list.len() > 1) && version.is_none() {
+            return None;
+        }
+        let finished = data["Played"].as_bool().unwrap_or(false);
+        let ticks = data["PlaybackPositionTicks"]
+            .as_u64()
+            .or(finished.then_some(0))?;
+        Some(Self {
+            position: ticks / 10_000_000,
+            duration: runtime(item, version).unwrap_or_default() as f64 / 10_000_000.0,
+            finished,
+            updated: data["LastPlayedDate"].as_str().map(str::to_owned),
+            version: version.map(str::to_owned),
+        })
+    }
+}
+
+impl Feature {
+    /// 只返回展示所需的元数据，远端地址及鉴权信息由 Rust 管理。
+    fn from_item(item: &Value) -> Self {
+        let genres = item["GenreItems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(item["Genres"].as_array().into_iter().flatten())
+            .filter_map(|genre| genre["Name"].as_str().or(genre.as_str()).map(str::to_owned))
+            .fold(Vec::new(), |mut names, name| {
+                if names.len() < 3 && !names.contains(&name) {
+                    names.push(name);
+                }
+                names
+            });
+        Self {
+            credits: Vec::new(),
+            series_name: item["SeriesName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned),
+            season_number: item["ParentIndexNumber"].as_u64(),
+            parts: match item["Type"].as_str() {
+                Some("Series") => item["ChildCount"]
+                    .as_u64()
+                    .max(item["RecursiveItemCount"].as_u64())
+                    .max(item["UserData"]["UnplayedItemCount"].as_u64()),
+                Some("Movie") => item["MediaSources"]
+                    .as_array()
+                    .map(|list| list.len() as u64),
+                _ => None,
+            }
+            .filter(|count| *count > 1),
+            remote: RemoteProgress::parse(item),
+            tags: [&item["ImageTags"]["Primary"], &item["BackdropImageTags"][0]].map(|value| {
+                value
+                    .as_str()
+                    .and_then(|tag| identifier(tag).ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+            overview: item["Overview"].as_str().unwrap_or_default().into(),
+            genres,
+            rating: item["CommunityRating"]
+                .as_f64()
+                .filter(|score| *score > 0.0),
+            minutes: runtime(item, None)
+                .map(|ticks| ticks / 600_000_000)
+                .filter(|minutes| *minutes > 0),
+            cover: item["ImageTags"]["Primary"].as_str().is_some(),
+            backdrop: item["BackdropImageTags"]
+                .as_array()
+                .is_some_and(|tags| !tags.is_empty()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CheckIn {
+    pub transcoding: bool,
+    pub key: String,
+    pub version: String,
+    pub session: String,
+    pub position: f64,
+    pub paused: bool,
+    pub event: &'static str,
+}
+
+pub enum Target {
+    File(String),
+    Network(Box<RequestBuilder>, Vec<Sidecar>, Vec<Version>),
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Version {
+    #[serde(skip)]
+    pub session: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub active: bool,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub bitrate: Option<u64>,
+    pub codec: Option<String>,
+}
+
+/// 以服务端稳定标识选原片；记忆的版本已被移除时回退到第一份可用原片。
+fn choose_version<'a>(
+    body: &'a Value,
+    preferred: Option<&str>,
+) -> Result<(&'a Value, Vec<Version>)> {
+    let sources = body["MediaSources"].as_array().ok_or("protocol")?;
+    let valid = sources.iter().filter(|source| {
+        source["Id"]
+            .as_str()
+            .is_some_and(|id| identifier(id).is_ok())
+    });
+    let selected = valid
+        .clone()
+        .find(|source| source["Id"].as_str() == preferred)
+        .or_else(|| valid.clone().next())
+        .ok_or("missing")?;
+    let versions = valid
+        .enumerate()
+        .map(|(index, source)| {
+            let label = source["DisplayTitle"]
+                .as_str()
+                .or(source["Name"].as_str())
+                .unwrap_or_default();
+            let video = source["MediaStreams"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|stream| stream["Type"] == "Video")
+                .unwrap_or(&Value::Null);
+            let width = video["Width"].as_u64().or_else(|| source["Width"].as_u64());
+            let height = video["Height"]
+                .as_u64()
+                .or_else(|| source["Height"].as_u64());
+            let bitrate = source["Bitrate"]
+                .as_u64()
+                .or_else(|| video["BitRate"].as_u64());
+            let codec = video["Codec"].as_str().map(str::to_ascii_uppercase);
+            let resolution = height
+                .filter(|value| *value > 0)
+                .map(|value| format!(" · {value}p"))
+                .unwrap_or_default();
+            Version {
+                width,
+                height,
+                bitrate,
+                codec,
+                session: body["PlaySessionId"]
+                    .as_str()
+                    .and_then(|id| identifier(id).ok())
+                    .map(str::to_owned),
+                id: source["Id"].as_str().unwrap_or_default().into(),
+                title: format!("#{} {}{}", index + 1, label, resolution),
+                active: source["Id"] == selected["Id"],
+            }
+        })
+        .collect();
+    Ok((selected, versions))
+}
+
+#[derive(Clone, Serialize)]
+pub struct Sidecar {
+    pub title: String,
+    pub lang: String,
+    pub forced: bool,
+    #[serde(skip)]
+    format: String,
+    #[serde(skip)]
+    urls: Vec<Url>,
+}
+
+/// 文本字幕按服务格式读取，位图字幕和未知格式不尝试强制转换。
+pub(crate) fn subtitle_format(codec: &str) -> Option<&'static str> {
+    match codec.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => Some("srt"),
+        "ass" | "ssa" => Some("ass"),
+        "vtt" | "webvtt" => Some("vtt"),
+        _ => None,
+    }
+}
+
+/// 只构造同源的标准字幕接口，忽略远端元数据中不可信的任意下载路径。
+fn fn_subtitles(root: &str, id: &str, source: &Value) -> Vec<Sidecar> {
+    let Some(media_id) = source["Id"]
+        .as_str()
+        .and_then(|value| identifier(value).ok())
+    else {
+        return Vec::new();
+    };
+    source["MediaStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|stream| {
+            if stream["Type"] != "Subtitle" || stream["IsExternal"] != true {
+                return None;
+            }
+            let index = stream["Index"].as_u64()?;
+            let format = subtitle_format(stream["Codec"].as_str()?)?;
+            let lang = stream["Language"].as_str().unwrap_or_default();
+            let title = stream["DisplayTitle"]
+                .as_str()
+                .or(stream["Title"].as_str())
+                .unwrap_or(format);
+            let base = format!("{root}Videos/{id}/{media_id}/Subtitles/{index}");
+            let urls = [
+                format!("{base}/0/Stream.{format}"),
+                format!("{base}/Stream.{format}"),
+            ]
+            .into_iter()
+            .filter_map(|address| Url::parse(&address).ok())
+            .collect();
+            Some(Sidecar {
+                title: title.into(),
+                lang: lang.into(),
+                forced: stream["IsForced"] == true,
+                format: format.into(),
+                urls,
+            })
+        })
+        .take(32)
+        .collect()
+}
+
+/// 同目录命名必须从完整片名加分隔符开始，避免把第十集字幕挂给第一集。
+fn dav_sidecar(base: &Url, stem: &str, href: &str) -> Option<Sidecar> {
+    let url = dav_url(base.as_str(), href).ok()?;
+    let name = percent_decode_str(url.path_segments()?.next_back()?)
+        .decode_utf8()
+        .ok()?;
+    let file = Path::new(name.as_ref());
+    let format = subtitle_format(file.extension()?.to_str()?)?;
+    let label = file.file_stem()?.to_str()?.to_lowercase();
+    let tail = label.strip_prefix(&stem.to_lowercase())?;
+    if !tail.is_empty() && !tail.starts_with(['.', ' ', '-', '_']) {
+        return None;
+    }
+    let lang = tail
+        .trim_matches(['.', ' ', '-', '_'])
+        .split('.')
+        .next()
+        .unwrap_or_default();
+    Some(Sidecar {
+        title: name.to_string(),
+        lang: lang.into(),
+        forced: tail.contains("forced"),
+        format: format.into(),
+        urls: vec![url],
+    })
+}
+
+/// 区分服务器、授权与网络错误，绝不传播底层的含路径错误文本。
+pub async fn send(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await.map_err(|_| "network")?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err("auth".into()),
+        StatusCode::NOT_FOUND => Err("missing".into()),
+        status if status.is_success() => Ok(response),
+        _ => Err("server".into()),
+    }
+}
+
+/// 禁止隐式代理和重定向携带源授权，原片只限定单次读超时。
+pub fn client() -> Result<Client> {
+    static HTTP: LazyLock<Result<Client>> = LazyLock::new(|| {
+        Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| "network".into())
+    });
+    HTTP.clone()
+}
+
+/// 限制元数据体积，流式播放不经过本函数。
+pub(crate) async fn document(request: RequestBuilder) -> Result<Vec<u8>> {
+    let mut response = send(request.timeout(Duration::from_secs(15))).await?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "network")? {
+        if data.len() + chunk.len() > 16 * 1024 * 1024 {
+            return Err("tooLarge".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// 读取 JSON 协议体，格式异常不能误报成空片库。
+pub(crate) async fn json_body(request: RequestBuilder) -> Result<Value> {
+    serde_json::from_slice(&document(request).await?).map_err(|_| "protocol".into())
+}
+
+/// 统一过滤常用视频扩展名，避免将字幕、清单或任意协议当作视频。
+pub fn media(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "mkv"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "mpg"
+            | "mpeg"
+            | "flv"
+            | "wmv"
+    )
+}
+
+/// 固定服务根路径，登录和签名信息不得混入持久化地址。
+fn endpoint(raw: &str, directory: bool) -> Result<Url> {
+    let mut url = Url::parse(raw.trim()).map_err(|_| "invalid")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid".into());
+    }
+    if directory && !url.path().ends_with('/') {
+        url.path_segments_mut().map_err(|_| "invalid")?.push("");
+    }
+    Ok(url)
+}
+
+/// 只接受服务端的不透明标识，不能拼接额外路径或查询参数。
+pub(crate) fn identifier(value: &str) -> Result<&str> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("protocol".into());
+    }
+    Ok(value)
+}
+
+/// 读取不可缺少的协议字符串字段。
+fn required(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "protocol".into())
+}
+
+impl Source {
+    /// 各协议使用各自的鉴权头，媒体地址和查询参数不携带令牌。
+    pub(crate) fn media_request(&self, request: RequestBuilder, secret: &str) -> RequestBuilder {
+        let identity = format!(
+            r#"Client="WaveFlow", Device="{}", DeviceId="{}", Version="{}""#,
+            std::env::consts::OS,
+            self.id,
+            env!("CARGO_PKG_VERSION")
+        );
+        let request = match self.kind {
+            Kind::Jellyfin => {
+                let mut value = format!("MediaBrowser {identity}");
+                if !secret.is_empty() {
+                    value.push_str(&format!(r#", Token="{secret}""#));
+                }
+                return request.header("Authorization", value);
+            }
+            Kind::Emby if !secret.is_empty() => request.header(
+                "Authorization",
+                format!(r#"Emby UserId="{}", {identity}"#, self.account),
+            ),
+            Kind::Emby => request.header("Authorization", format!("Emby {identity}")),
+            Kind::Fn => request.header("X-Emby-Authorization", format!("MediaBrowser {identity}")),
+            _ => return request,
+        };
+        if secret.is_empty() {
+            return request;
+        }
+        request.header("X-Emby-Token", secret)
+    }
+
+    /// 新建来源，媒体服务器只保留会话凭据，WebDAV 使用独立的凭据条目。
+    pub async fn connect(input: Input) -> Result<(Self, String)> {
+        if input.name.trim().is_empty() || input.endpoint.trim().is_empty() {
+            return Err("invalid".into());
+        }
+        let address = match input.kind {
+            Kind::Local => input.endpoint.trim().to_owned(),
+            _ => endpoint(&input.endpoint, input.kind != Kind::Http)?.to_string(),
+        };
+        let mut source = Self {
+            id: Uuid::new_v4().to_string(),
+            name: input.name.trim().to_owned(),
+            kind: input.kind,
+            endpoint: address,
+            account: String::new(),
+            secured: false,
+        };
+        let secret = match source.kind {
+            Kind::Fn | Kind::Emby | Kind::Jellyfin => {
+                let (account, secret) = source.sign_in(&input.username, &input.password).await?;
+                source.account = account;
+                secret
+            }
+            Kind::Dav if !input.username.is_empty() => {
+                format!(
+                    "Basic {}",
+                    STANDARD.encode(format!("{}:{}", input.username, input.password))
+                )
+            }
+            _ => String::new(),
+        };
+        source.secured = !secret.is_empty();
+        Ok((source, secret))
+    }
+
+    /// 登录仅使用已验证的服务器根地址和当前来源的设备标识。
+    pub(crate) async fn sign_in(&self, username: &str, password: &str) -> Result<(String, String)> {
+        if !self.kind.is_media_server() || username.trim().is_empty() || password.is_empty() {
+            return Err("invalid".into());
+        }
+        let request = self
+            .media_request(
+                client()?.post(format!("{}Users/AuthenticateByName", self.endpoint)),
+                "",
+            )
+            .json(&json!({"Username":username,"Pw":password}));
+        let response = json_body(request).await?;
+        let account = identifier(required(&response["User"]["Id"])?)?;
+        Ok((account.into(), required(&response["AccessToken"])?.into()))
+    }
+
+    /// 读取当前层，文件系统操作放到阻塞线程，避免离线共享阻塞其他来源。
+    pub async fn browse(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
+        match self.kind {
+            Kind::Local => {
+                let root = self.endpoint.clone();
+                let key = key.to_owned();
+                tokio::task::spawn_blocking(move || local_items(&root, &key))
+                    .await
+                    .map_err(|_| "storage")?
+            }
+            Kind::Fn | Kind::Emby | Kind::Jellyfin => self.media_items(secret, key).await,
+            Kind::Dav => {
+                let url = dav_url(&self.endpoint, key)?;
+                let request = client()?.request(Method::from_bytes(b"PROPFIND").unwrap(),url.clone())
+                    .header("Depth","1").header("Content-Type","application/xml")
+                    .body(r#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>"#);
+                let data = document(with_auth(request, secret)).await?;
+                dav_items(&url, &data)
+            }
+            Kind::Http => Ok(vec![Item {
+                feature: None,
+                key: "stream".into(),
+                name: self.name.clone(),
+                folder: false,
+                detail: "HTTP".into(),
+            }]),
+        }
+    }
+
+    /// 飞牛按媒体库、剧、季逐层取数，不使用会返回空列表的全局递归过滤。
+    async fn media_items(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
+        let user = &self.account;
+        let parts: Vec<_> = key.split(':').collect();
+        let route = match parts.as_slice() {
+            [""] if self.kind == Kind::Jellyfin => format!("UserViews?userId={user}"),
+            [""] => format!("Users/{user}/Views"),
+            ["folder", id] if self.kind == Kind::Jellyfin => format!(
+                "Items?UserId={user}&ParentId={}&Limit=200&Fields=MediaSources,Overview,Genres,ChildCount&EnableUserData=true",
+                identifier(id)?
+            ),
+            ["folder", id] => format!(
+                "Users/{user}/Items?ParentId={}&Limit=200&Fields=MediaSources,Overview,Genres,UserData,ChildCount,RecursiveItemCount",
+                identifier(id)?
+            ),
+            ["series", id] => format!("Shows/{}/Seasons?UserId={user}", identifier(id)?),
+            ["season", show, id] if self.kind == Kind::Jellyfin => format!(
+                "Shows/{}/Episodes?UserId={user}&SeasonId={}&Fields=MediaSources,Overview,Genres&EnableUserData=true",
+                identifier(show)?,
+                identifier(id)?
+            ),
+            ["season", show, id] => format!(
+                "Shows/{}/Episodes?UserId={user}&SeasonId={}&Fields=MediaSources,Overview,Genres,UserData",
+                identifier(show)?,
+                identifier(id)?
+            ),
+            _ => return Err("invalid".into()),
+        };
+        let http = client()?;
+        let mut offset = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        loop {
+            let mut request = http.get(format!("{}{route}", self.endpoint));
+            if offset > 0 {
+                request = request.query(&[("StartIndex", offset)]);
+            }
+            let body = json_body(self.media_request(request, secret)).await?;
+            let list = body["Items"].as_array().ok_or("protocol")?;
+            let before = seen.len();
+            for item in list {
+                let id = identifier(required(&item["Id"])?)?;
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let name = required(&item["Name"])?.to_string();
+                let kind = item["Type"].as_str().unwrap_or_default();
+                let key = match kind {
+                    "Series" => format!("series:{id}"),
+                    "Season" if parts.len() == 2 => format!("season:{}:{id}", parts[1]),
+                    "Movie" | "Episode" | "Video" => format!("video:{id}"),
+                    _ if item["IsFolder"] == true || key.is_empty() => format!("folder:{id}"),
+                    _ => continue,
+                };
+                let detail = item_detail(item, kind);
+                items.push(Item {
+                    feature: Some(Feature::from_item(item)),
+                    folder: !key.starts_with("video:"),
+                    key,
+                    name,
+                    detail,
+                });
+            }
+            offset += list.len() as u64;
+            if parts[0] != "folder"
+                || list.is_empty()
+                || offset >= body["TotalRecordCount"].as_u64().unwrap_or(offset)
+            {
+                break;
+            }
+            if seen.len() == before || offset >= 50_000 {
+                return Err("tooLarge".into());
+            }
+        }
+        Ok(items)
+    }
+
+    /// 只读可见剧集的前几项，仅区分单部、两部、三部及以上，不拉取整季详情。
+    pub async fn series_depth(&self, secret: &str, key: &str) -> Result<u8> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let series = identifier(key.strip_prefix("series:").ok_or("invalid")?)?;
+        let user = identifier(&self.account)?;
+        let http = client()?;
+        let request = |route: &str| {
+            self.media_request(
+                http.get(format!("{}Shows/{series}/{route}", self.endpoint))
+                    .query(&[("UserId", user), ("Limit", "3")])
+                    .timeout(Duration::from_secs(4)),
+                secret,
+            )
+        };
+        let body = json_body(request("Seasons")).await?;
+        let seasons = body["Items"].as_array().ok_or("protocol")?;
+        if seasons.len() != 1 {
+            return Ok(seasons.len().min(3) as u8);
+        }
+        let season = identifier(required(&seasons[0]["Id"])?)?;
+        let body = json_body(request("Episodes").query(&[("SeasonId", season)])).await?;
+        let entries = body["Items"].as_array().ok_or("protocol")?;
+        Ok(entries.len().min(3) as u8)
+    }
+
+    /// 按服务器路由获取元数据，不把原始响应传给界面。
+    pub(crate) async fn media_metadata(&self, secret: &str, id: &str) -> Result<Value> {
+        let user = identifier(&self.account)?;
+        let id = identifier(id)?;
+        let route = match self.kind {
+            Kind::Jellyfin => format!("Items/{id}?UserId={user}"),
+            _ => format!("Users/{user}/Items/{id}"),
+        };
+        let request = client()?.get(format!("{}{route}", self.endpoint));
+        json_body(self.media_request(request, secret)).await
+    }
+
+    /// 只取片库已知的电影原名或剧级原名，在本地核验不同语言的发布名。
+    pub async fn original_title(&self, secret: &str, key: &str) -> Result<String> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
+        let item = self.media_metadata(secret, id).await?;
+        if item["Id"] != id {
+            return Err("protocol".into());
+        }
+        let metadata = match item["Type"].as_str() {
+            Some("Movie") => item,
+            Some("Episode") => {
+                let series_id = required(&item["SeriesId"])?;
+                let series = self.media_metadata(secret, series_id).await?;
+                if series["Type"] != "Series" || series["Id"] != series_id {
+                    return Err("protocol".into());
+                }
+                series
+            }
+            _ => return Err("missing".into()),
+        };
+        Ok(required(&metadata["OriginalTitle"])?.to_owned())
+    }
+
+    /// 按需补齐单片简介和账户进度，不向前端传递原片路径或会话标识。
+    pub async fn item_details(&self, secret: &str, key: &str) -> Result<(Feature, Vec<Version>)> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
+        let body = self.media_metadata(secret, id).await?;
+        if body["Id"] != id {
+            return Err("protocol".into());
+        }
+        let versions = choose_version(&body, None)
+            .map(|(_, list)| list)
+            .unwrap_or_default();
+        let mut feature = Feature::from_item(&body);
+        feature.credits = body["People"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|person| {
+                let director = match person["Type"].as_str()? {
+                    "Director" => true,
+                    "Actor" => false,
+                    _ => return None,
+                };
+                Some(Credit {
+                    name: required(&person["Name"]).ok()?.to_owned(),
+                    role: person["Role"].as_str().unwrap_or_default().to_owned(),
+                    director,
+                    id: person["Id"]
+                        .as_str()
+                        .and_then(|id| identifier(id).ok())
+                        .map(str::to_owned),
+                    tag: person["PrimaryImageTag"]
+                        .as_str()
+                        .and_then(|tag| identifier(tag).ok())
+                        .map(str::to_owned),
+                })
+            })
+            .take(60)
+            .collect();
+        Ok((feature, versions))
+    }
+
+    /// 仅向当前来源提交播放会话，禁止任意路径；拒绝把登录页面当作成功。
+    pub async fn check_in(&self, secret: &str, event: &CheckIn) -> Result<()> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let suffix = match event.event {
+            "Start" => "",
+            "Stop" => "/Stopped",
+            "Pause" | "Unpause" | "TimeUpdate" => "/Progress",
+            _ => return Err("invalid".into()),
+        };
+        let mut payload = json!({
+            "ItemId": identifier(event.key.strip_prefix("video:").ok_or("invalid")?)?,
+            "MediaSourceId": identifier(&event.version)?,
+            "PlaySessionId": identifier(&event.session)?,
+            "PositionTicks": (event.position * 10_000_000.0).round() as u64,
+            "IsPaused": event.paused,
+            "CanSeek": true,
+            "PlayMethod": if event.transcoding { "Transcode" } else { "DirectPlay" }
+        });
+        if suffix == "/Progress" {
+            payload["EventName"] = event.event.into();
+        }
+        let request = client()?
+            .post(format!("{}Sessions/Playing{suffix}", self.endpoint))
+            .timeout(Duration::from_secs(3))
+            .json(&payload);
+        let response = send(self.media_request(request, secret)).await?;
+        if response
+            .headers()
+            .get("content-type")
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))
+        {
+            return Err("protocol".into());
+        }
+        Ok(())
+    }
+
+    /// 限于当前服务器的标准图片接口，拒绝 HTML、SVG 和无法识别的响应。
+    pub async fn artwork(&self, secret: &str, key: &str, wide: bool, tag: &str) -> Result<Vec<u8>> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let id = identifier(key.rsplit(':').next().ok_or("invalid")?)?;
+        let suffix = if wide { "Backdrop" } else { "Primary" };
+        let request = client()?
+            .get(format!("{}Items/{id}/Images/{suffix}", self.endpoint))
+            .query(&[
+                ("tag", identifier(tag)?),
+                ("maxWidth", if wide { "1600" } else { "420" }),
+                ("quality", "90"),
+            ]);
+        let data = document(self.media_request(request, secret)).await?;
+        checked_artwork(data)
+    }
+
+    /// 仅在开始播放后查询 WebDAV 同目录字幕，不扫描整个服务器。
+    pub async fn dav_subtitles(&self, secret: &str, key: &str) -> Result<Vec<Sidecar>> {
+        if self.kind != Kind::Dav {
+            return Ok(Vec::new());
+        }
+        let url = dav_url(&self.endpoint, key)?;
+        let parent = url.join(".").map_err(|_| "invalid")?;
+        let name = percent_decode_str(url.path())
+            .decode_utf8()
+            .map_err(|_| "invalid")?;
+        let stem = Path::new(name.as_ref())
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .ok_or("invalid")?;
+        let request = client()?
+            .request(Method::from_bytes(b"PROPFIND").unwrap(), parent.clone())
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml")
+            .body(r#"<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#);
+        let xml = document(with_auth(request, secret)).await?;
+        let list: Listing = quick_xml::de::from_reader(xml.as_slice()).map_err(|_| "protocol")?;
+        Ok(list
+            .response
+            .iter()
+            .filter_map(|resource| dav_sidecar(&parent, stem, &resource.href))
+            .take(32)
+            .collect())
+    }
+
+    /// 只从来源实例自己的主机下载字幕；返回的临时文件与播放会话共存。
+    pub async fn materialize(&self, secret: &str, sidecar: &Sidecar) -> Result<NamedTempFile> {
+        let base = endpoint(&self.endpoint, true)?;
+        for url in &sidecar.urls {
+            if base.origin() != url.origin() || !url.path().starts_with(base.path()) {
+                return Err("invalid".into());
+            }
+            let request = client()?.get(url.clone());
+            let authorized = match self.kind {
+                Kind::Fn | Kind::Emby | Kind::Jellyfin => self.media_request(request, secret),
+                Kind::Dav => with_auth(request, secret),
+                _ => return Err("invalid".into()),
+            };
+            let Ok(data) = document(authorized).await else {
+                continue;
+            };
+            let prefix = String::from_utf8_lossy(&data[..data.len().min(512)]).to_ascii_lowercase();
+            if data.is_empty()
+                || data.len() > 4 * 1024 * 1024
+                || prefix.contains("<html")
+                || prefix.contains("<!doctype")
+            {
+                continue;
+            }
+            let mut file = Builder::new()
+                .prefix("waveflow-")
+                .suffix(&format!(".{}", sidecar.format))
+                .tempfile()
+                .map_err(|_| "storage")?;
+            file.write_all(&data).map_err(|_| "storage")?;
+            return Ok(file);
+        }
+        Err("missing".into())
+    }
+
+    /// 点击播放时才解析原片。飞牛的影片 ID 与媒体源 ID 不可混用。
+    pub async fn resolve(&self, secret: &str, key: &str, version: Option<&str>) -> Result<Target> {
+        let http = client()?;
+        let request = match self.kind {
+            Kind::Local => {
+                let root = self.endpoint.clone();
+                let key = key.to_owned();
+                let path = tokio::task::spawn_blocking(move || local_path(&root, &key))
+                    .await
+                    .map_err(|_| "storage")??;
+                if !media(&path) {
+                    return Err("invalid".into());
+                }
+                return Ok(Target::File(path.to_string_lossy().into_owned()));
+            }
+            Kind::Fn | Kind::Emby | Kind::Jellyfin => {
+                let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
+                let request = http
+                    .get(format!("{}Items/{id}/PlaybackInfo", self.endpoint))
+                    .query(&[("UserId", &self.account)]);
+                let body = json_body(self.media_request(request, secret)).await?;
+                let (selected, mut versions) = choose_version(&body, version)?;
+                if matches!(self.kind, Kind::Emby | Kind::Jellyfin) {
+                    for entry in &mut versions {
+                        if entry.active && entry.session.is_none() {
+                            entry.session = Some(Uuid::new_v4().simple().to_string());
+                        }
+                    }
+                }
+                let source = required(&selected["Id"])?;
+                let subtitles = fn_subtitles(&self.endpoint, id, selected);
+                let mut stream = self
+                    .media_request(
+                        http.get(format!("{}Videos/{id}/stream", self.endpoint)),
+                        secret,
+                    )
+                    .query(&[("Static", "true"), ("MediaSourceId", source)]);
+                if matches!(self.kind, Kind::Emby | Kind::Jellyfin)
+                    && let Some(session) = versions
+                        .iter()
+                        .find(|entry| entry.active)
+                        .and_then(|entry| entry.session.as_deref())
+                {
+                    stream = stream.query(&[("PlaySessionId", session)]);
+                }
+                return Ok(Target::Network(Box::new(stream), subtitles, versions));
+            }
+            Kind::Dav => with_auth(http.get(dav_url(&self.endpoint, key)?), secret),
+            Kind::Http => http.get(&self.endpoint),
+        };
+        Ok(Target::Network(Box::new(request), Vec::new(), Vec::new()))
+    }
+}
+
+/// 统一校验封面文件头，拒绝伪装成图片的文档与脚本。
+pub(crate) fn checked_artwork(data: Vec<u8>) -> Result<Vec<u8>> {
+    if data.starts_with(&[255, 216, 255])
+        || data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
+    {
+        return Ok(data);
+    }
+    Err("protocol".into())
+}
+
+/// 验证最终路径位于来源根目录内，拒绝越界链接和父目录跳转。
+pub(crate) fn local_path(root: &str, key: &str) -> Result<std::path::PathBuf> {
+    let root = Path::new(root).canonicalize().map_err(|_| "missing")?;
+    let path = root.join(key).canonicalize().map_err(|_| "missing")?;
+    if !path.starts_with(&root) {
+        return Err("invalid".into());
+    }
+    Ok(path)
+}
+
+/// 只列出一级目录和支持的视频，跳过无权限及符号链接。
+fn local_items(root: &str, key: &str) -> Result<Vec<Item>> {
+    let directory = local_path(root, key)?;
+    let mut items = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|_| "missing")?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() && (!kind.is_file() || !media(&entry.path())) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = Path::new(key).join(&name);
+        items.push(Item {
+            feature: None,
+            key: child.to_string_lossy().into_owned(),
+            name,
+            folder: kind.is_dir(),
+            detail: String::new(),
+        });
+    }
+    items.sort_by_key(|item| (!item.folder, item.name.to_lowercase()));
+    Ok(items)
+}
+
+/// 匿名 WebDAV 不发送空授权头。
+fn with_auth(request: RequestBuilder, secret: &str) -> RequestBuilder {
+    if secret.is_empty() {
+        return request;
+    }
+    request.header("Authorization", secret)
+}
+
+/// 请求前重新验证 DAV 的来源与路径，防止服务端链接把凭据带往其他主机。
+fn dav_url(root: &str, key: &str) -> Result<Url> {
+    let base = endpoint(root, true)?;
+    let target = base.join(key).map_err(|_| "invalid")?;
+    let clean = endpoint(target.as_str(), false)?;
+    if clean.origin() != base.origin() || !clean.path().starts_with(base.path()) {
+        return Err("invalid".into());
+    }
+    Ok(clean)
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    #[serde(default)]
+    response: Vec<Resource>,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    href: String,
+    #[serde(default)]
+    propstat: Vec<Properties>,
+}
+
+#[derive(Deserialize)]
+struct Properties {
+    prop: Property,
+}
+
+#[derive(Deserialize)]
+struct Property {
+    resourcetype: Option<ResourceType>,
+}
+
+#[derive(Deserialize)]
+struct ResourceType {
+    collection: Option<()>,
+}
+
+/// 过滤当前目录自身和站外资源；只解码显示名称，保留可请求的原始路径。
+fn dav_items(base: &Url, xml: &[u8]) -> Result<Vec<Item>> {
+    let response: Listing = quick_xml::de::from_reader(xml).map_err(|_| "protocol")?;
+    let mut items = Vec::new();
+    for entry in response.response {
+        let Ok(mut url) = dav_url(base.as_str(), &entry.href) else {
+            continue;
+        };
+        if url.path().trim_end_matches('/') == base.path().trim_end_matches('/') {
+            continue;
+        }
+        let folder = url.path().ends_with('/')
+            || entry.propstat.iter().any(|stat| {
+                stat.prop
+                    .resourcetype
+                    .as_ref()
+                    .is_some_and(|kind| kind.collection.is_some())
+            });
+        if folder && !url.path().ends_with('/') {
+            url.path_segments_mut().map_err(|_| "invalid")?.push("");
+        }
+        let part = url
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let name = percent_decode_str(part).decode_utf8_lossy().into_owned();
+        if folder || media(Path::new(&name)) {
+            items.push(Item {
+                feature: None,
+                key: url.path().into(),
+                name,
+                folder,
+                detail: String::new(),
+            });
+        }
+    }
+    items.sort_by_key(|item| (!item.folder, item.name.to_lowercase()));
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 剧名和季号与显示标题分开取，单个文件或普通目录不展示堆叠。
+    #[test]
+    fn series_context() {
+        let episode = Feature::from_item(
+            &json!({"Type":"Episode","SeriesName":"Sample","ParentIndexNumber":3,"Name":"#02"}),
+        );
+        assert_eq!(episode.series_name.as_deref(), Some("Sample"));
+        assert_eq!(episode.season_number, Some(3));
+        for (kind, count, expected) in [
+            ("Series", 1, None),
+            ("Series", 5, Some(5)),
+            ("Folder", 9, None),
+        ] {
+            assert_eq!(
+                Feature::from_item(&json!({"Type":kind,"ChildCount":count})).parts,
+                expected
+            );
+        }
+    }
+
+    /// 影片优先使用年份，集号零仍是有效的特别篇编号。
+    #[test]
+    fn display_year_or_episode() {
+        let item = json!({"IndexNumber":0, "ProductionYear":2014, "PremiereDate":"2015-02-03"});
+        assert_eq!(item_detail(&item, "Movie"), "2014");
+        assert_eq!(item_detail(&item, "Episode"), "#00");
+        assert_eq!(
+            item_detail(&json!({"PremiereDate":"2020-02-03"}), "Series"),
+            "2020"
+        );
+        assert_eq!(item_detail(&json!({"ProductionYear":0}), "Movie"), "");
+    }
+
+    /// 验证时间单位、多版本归属以及播放会话不进入 WebView。
+    #[test]
+    fn remote_progress_is_version_scoped() {
+        let mut body = json!({
+            "MediaSources":[{"Id":"A","RunTimeTicks":900_000_000}],"PlaySessionId":"hidden","Genres":["Drama"],
+            "RunTimeTicks":90_000_000,"UserData":{"PlaybackPositionTicks":123_400_000}
+        });
+        let feature = Feature::from_item(&body);
+        assert_eq!(feature.genres, ["Drama"]);
+        let remote = feature.remote.unwrap();
+        assert_eq!(remote.position, 12);
+        assert_eq!(remote.duration, 90.0);
+        assert_eq!(remote.version.as_deref(), Some("A"));
+        body["UserData"] = json!({"Played":true});
+        assert!(RemoteProgress::parse(&body).unwrap().finished);
+        body["MediaSources"] = json!([{"Id":"B"},{"Id":"A"}]);
+        assert!(RemoteProgress::parse(&body).is_none());
+        let (_, versions) = choose_version(&body, None).unwrap();
+        assert!(!serde_json::to_string(&versions).unwrap().contains("hidden"));
+    }
+
+    /// 只转交无凭据的画质参数，视频轨提供编码，优先读整个媒体源的码率。
+    #[test]
+    fn version_metadata() {
+        let body = json!({"MediaSources":[{"Id":"A","Bitrate":8560000,"MediaStreams":[
+            {"Type":"Audio","Codec":"aac"},{"Type":"Video","Width":3840,"Height":1920,"Codec":"hevc","BitRate":8000000}
+        ]}]});
+        let (_, versions) = choose_version(&body, None).unwrap();
+        let first = &versions[0];
+        assert_eq!((first.width, first.height), (Some(3840), Some(1920)));
+        assert_eq!(first.bitrate, Some(8560000));
+        assert_eq!(first.codec.as_deref(), Some("HEVC"));
+    }
+
+    /// 版本列表顺序变更后仍应按 ID 选中；缺失时回退并返回真实选中状态。
+    #[test]
+    fn stable_version_selection() {
+        let body = json!({"MediaSources":[{"Id":"A"},{"Id":"B","DisplayTitle":"Director"}]});
+        let (selected, versions) = choose_version(&body, Some("B")).unwrap();
+        assert_eq!(selected["Id"], "B");
+        assert!(versions[1].active && !versions[0].active);
+        assert_eq!(choose_version(&body, Some("removed")).unwrap().0["Id"], "A");
+        assert!(choose_version(&json!({"MediaSources":[]}), None).is_err());
+    }
+
+    /// 同前缀不同集号、非字幕文件和跨站路径都不能纳入候选。
+    #[test]
+    fn dav_subtitles_bound_to_video() {
+        let root = endpoint("https://example.org/dav/", true).unwrap();
+        let sidecar = dav_sidecar(&root, "S01E1", "S01E1.zh-Hans.srt").unwrap();
+        assert_eq!(sidecar.lang, "zh-hans");
+        for href in [
+            "S01E10.zh.srt",
+            "S01E1.nfo",
+            "../S01E1.ass",
+            "https://other.example/S01E1.ass",
+        ] {
+            assert!(dav_sidecar(&root, "S01E1", href).is_none());
+        }
+    }
+
+    /// 排除内嵌轨、图片轨和未标明类型的轨道，保留真实索引。
+    #[test]
+    fn external_text_only() {
+        let body = json!({"Id":"stream-A","MediaStreams":[
+            {"Type":"Subtitle","Index":1,"IsExternal":false,"Codec":"srt"},
+            {"Type":"Subtitle","Index":2,"IsExternal":true,"Codec":"pgssub"},
+            {"Type":"Subtitle","Index":8,"IsExternal":true,"Codec":"subrip","Language":"zho"}
+        ]});
+        let subtitles = fn_subtitles("https://example.org/api/", "film", &body);
+        assert_eq!(subtitles.len(), 1);
+        assert_eq!(
+            subtitles[0].urls[0].path(),
+            "/api/Videos/film/stream-A/Subtitles/8/0/Stream.srt"
+        );
+    }
+
+    /// 同时覆盖命名空间、自身目录、编码、跨站过滤和返回无尾斜杠的集合。
+    #[test]
+    fn dav_directory() {
+        let root = endpoint("https://example.org/library", true).unwrap();
+        let xml = br#"<D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/library/</D:href></D:response>
+        <D:response><D:href>/library/S01</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        <D:response><D:href>/library/a%20b.MKV</D:href></D:response>
+        <D:response><D:href>https://other.example/library/a.mp4</D:href></D:response>
+        <D:response><D:href>/library/a.srt</D:href></D:response>
+        </D:multistatus>"#;
+        let items = dav_items(&root, xml).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].key, "/library/S01/");
+        assert_eq!(items[1].name, "a b.MKV");
+        assert!(dav_url(root.as_str(), "../private").is_err());
+        assert!(dav_url(root.as_str(), "//someone@example.org/library/").is_err());
+    }
+
+    /// 禁止将敏感查询参数、用户名密码和脚本地址写入本地来源配置。
+    #[test]
+    fn safe_address() {
+        for value in [
+            "https://user:pw@localhost",
+            "http://localhost/?token=secret",
+            "file:///tmp",
+        ] {
+            assert!(endpoint(value, false).is_err());
+        }
+    }
+
+    /// 临时目录内只显示视频和目录，拒绝读取来源外的数据。
+    #[test]
+    fn local_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        fs::create_dir(dir.path().join("Season")).unwrap();
+        fs::write(dir.path().join("a.mkv"), []).unwrap();
+        fs::write(dir.path().join("a.txt"), []).unwrap();
+        let items = local_items(root, "").unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].folder);
+        assert!(local_items(root, "..").is_err());
+    }
+}

@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest'
+import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeOrder, followingEpisode, groupMedia, localSeasons, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, selectionFor, visibleItems, type Track } from './domain'
+import { interfaceLocale, messages } from './locale'
+
+describe('player',()=>{
+  it('formats bibliographic and unknown language tags without losing track variants',()=>{
+    const names=new Intl.DisplayNames(['en'],{type:'language'})
+    expect(['eng','bul','fre','ger','ita','rum','spa','tur'].map(code=>languageName(code,names))).toEqual(
+      ['English','Bulgarian','French','German','Italian','Romanian','Spanish','Turkish'])
+    expect(languageName('zh_Hant',names)).toContain('Traditional')
+    expect(languageName('und',names)).toBe('')
+    expect(trackLanguage({lang:'por',title:'Brazilian',forced:false},names)).toMatch(/Brazil/)
+    expect(trackLanguage({lang:'por',title:'Director commentary',forced:false},names)).toBe('Portuguese')
+    expect(languageName('中英双语',names)).toBe('中英双语')
+  })
+  it('keeps the UI locale, next-title preferences and per-file choices independent',()=>{
+    expect(['zh-HK','zh-Hant-TW','zh-TW','zh-Hans','en-US'].map(interfaceLocale)).toEqual(['zh-TW','zh-TW','zh-TW','zh-CN','en'])
+    const base:Track={id:1,kind:'audio',title:'',lang:'eng',forced:false,selected:true}
+    const tracks:Track[]=[base,{...base,id:2,lang:'jpn'},{...base,kind:'sub',lang:'chs'},{...base,kind:'sub',lang:'zh-Hant',id:2}]
+    expect(resolveTrack(tracks,'audio',null,'ja')).toBe(2)
+    expect(resolveTrack(tracks,'audio','1','ja')).toBe(1)
+    expect(resolveTrack(tracks,'sub',null,'zh-Hant')).toBe(2)
+    expect(resolveTrack(tracks,'sub',null,'off')).toBe(0)
+    expect(resolveTrack(tracks,'sub','1','off')).toBe(1)
+    expect(preferredSidecar([base],null,tracks,'en')).toBe(0)
+    expect(preferredSidecar([base],null,tracks,'off')).toBeUndefined()
+  })
+  it('uses a full server track only when no explicit choice overrides it',()=>{
+    const entries=[{title:'简体',lang:'zho',forced:false}]
+    expect(preferredSidecar(entries,null,[])).toBe(0)
+    expect(preferredSidecar(entries,'0',[])).toBeUndefined()
+    expect(preferredSidecar(entries,null,[{...entries[0],kind:'sub',id:1,selected:true}])).toBeUndefined()
+  })
+  it('distinguishes full Chinese subtitles from signs and forced tracks',()=>{
+    const base:Track={id:1,kind:'sub',lang:'zho',title:'',forced:true,selected:true}
+    const forced=[base,{...base,id:2,forced:false,title:'简体 · 标牌'}]
+    expect(preferredSubtitle(forced)).toBeUndefined()
+    expect(resolveTrack(forced,'sub','0')).toBe(0)
+    expect(resolveTrack(forced,'sub','1')).toBe(1)
+    expect(resolveTrack(forced,'audio','1')).toBeUndefined()
+    expect(preferredSubtitle([...forced,{...base,id:3,forced:false,title:'繁體'},{...base,id:4,forced:false,title:'简体'}])?.id).toBe(4)
+  })
+  it('formats invalid, minute and hour positions',()=>{
+    expect([NaN,-3,60.4,3601,360000].map(clock)).toEqual(['00:00','00:00','01:00','01:00:01','100:00:00'])
+  })
+  it('does not resume a completed video or accidental play',()=>{
+    expect([0,3,5,19.9,96,100].map(value=>checkpoint(value,100))).toEqual([0,0,5,19,0,0])
+    expect(checkpoint(55,0)).toBe(0)
+  })
+  it('leaves input and browser commands alone',()=>{
+    expect(allowsShortcut('SELECT',false)).toBe(false)
+    expect(allowsShortcut('DIV',true)).toBe(false)
+    expect(allowsShortcut('BODY',false)).toBe(true)
+  })
+})
+describe('library',()=>{
+  it('keeps special, missing and unnumbered local seasons distinct',()=>{
+    const entries=['S03E10','S00E01','S01E02','E03','S01E01','S03E02'].map(detail=>({detail,name:detail,key:detail,folder:false}))
+    const split=localSeasons(entries)
+    expect(split.options.map(season=>season.detail)).toEqual(['00','01','03','other'])
+    expect(split.first.detail).toBe('01')
+    const series={...entries[0],key:'["show","test",null]',name:'Test',folder:true}
+    const queue=episodeOrder(split.groups.get(split.first.key)!).map(item=>selectionFor(item,'local',[series,split.first]))
+    expect(followingEpisode(queue,0)?.episode).toBe(2)
+    expect(queue[0].season).toBe(series.key+':01')
+  })
+  it('同名剧和季不重复显示，保留实际季号供字幕匹配',()=>{
+    const series={key:'series:abc',folder:true,name:'示例',detail:'2024'}
+    const season={...series,key:'season:abc:opaque',detail:'#03'}
+    const episode={key:'video:1',name:'归途',folder:false,detail:'#10'}
+    expect(selectionFor(episode,'demo',[series,season])).toMatchObject({name:'示例 · #10 · 归途',seasonNumber:3,episode:10})
+  })
+  it('orders named episodes, never auto-plays across unrelated seasons, gaps or alternate cuts',()=>{
+    const trail=[{key:'season:demo:01',folder:true,name:'Season 1',detail:'#01'}]
+    const items=['#10','#02','#01'].map((detail,index)=>({name:'ABC'[index],key:String(index),detail,folder:false}))
+    const queue=episodeOrder(items).map(item=>selectionFor(item,'demo',trail))
+    expect(queue.map(entry=>entry.episode)).toEqual([1,2,10])
+    expect(followingEpisode(queue,0)?.episode).toBe(2)
+    expect(followingEpisode(queue,1)).toBeUndefined()
+    expect(followingEpisode([...queue.slice(0,2),queue[1]],0)).toBeUndefined()
+    expect(followingEpisode([queue[0],{...queue[1],season:'other'}],0)).toBeUndefined()
+    expect(followingEpisode(items.map(item=>selectionFor(item,'demo',[])),0)).toBeUndefined()
+  })
+  it('groups seasons and versions without merging different release years',()=>{
+    const entries=[1,3,null,null,null].map((season,index)=>({
+      title:'Example',season,episode:null,year:index===4?2023:2021,
+      item:{key:String(index),name:'file'+index,folder:false,detail:''}
+    }))
+    const {listing,groups}=groupMedia(entries)
+    expect(listing).toHaveLength(3)
+    expect(groups.get(listing[0].key)?.map(entry=>entry.key)).toEqual(['0','1'])
+    expect(listing.map(item=>item.parts)).toEqual([2,2,undefined])
+    expect(listing[2].folder).toBe(false)
+  })
+  it('keeps the newest browse response',()=>{
+    const begin=requestGate()
+    const slow=begin()
+    const fast=begin()
+    expect(slow()).toBe(false)
+    expect(fast()).toBe(true)
+  })
+  it('filters and orders episodes numerically',()=>{
+    const items=['EP10','ep2','other','EP0'].map(name=>({key:name,name,folder:name==='EP0',detail:''}))
+    expect(visibleItems(items,'Ep').map(item=>item.name)).toEqual(['EP0','ep2','EP10'])
+  })
+  it('maintains matching translation keys',()=>{
+    for (const language of Object.values(messages)) {
+      expect(Object.keys(language).sort()).toEqual(Object.keys(messages.en).sort())
+      expect(Object.keys(language.error).sort()).toEqual(Object.keys(messages.en.error).sort())
+    }
+  })
+})
+
+it('crosses only into a unique first episode of the next regular season of the same show',()=>{
+  const last={name:'Show',id:'library',key:'e9',seasonNumber:1,episode:9,season:'season:show:one'}
+  const next={...last,key:'e10',seasonNumber:2,episode:1,season:'season:show:two'}
+  expect(followingEpisode([last,next],0)).toBe(next)
+  expect(followingEpisode([last,next,next],0)).toBeUndefined()
+  for (const wrong of [{season:'season:other:two'},{seasonNumber:3},{episode:2},{id:'other'}]) {
+    expect(followingEpisode([last,{...next,...wrong}],0)).toBeUndefined()
+  }
+  expect(followingEpisode([{...last,season:'["show","test"]:01'},{...next,season:'["show","test"]:02'}],0)?.episode).toBe(1)
+})
