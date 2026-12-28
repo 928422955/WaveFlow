@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <application android:label="WaveFlow Preview" tools:replace="android:label">
+    <application android:label="${appLabel}" tools:replace="android:label">
         <provider
             android:name=".PreviewFileProvider"
             android:authorities="${applicationId}.updates"

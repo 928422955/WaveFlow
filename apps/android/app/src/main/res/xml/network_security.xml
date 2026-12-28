@@ -1,3 +1,6 @@
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">media.waveflow.invalid</domain>
+    </domain-config>
 </network-security-config>

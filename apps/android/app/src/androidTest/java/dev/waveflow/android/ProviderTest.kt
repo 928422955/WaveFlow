@@ -19,6 +19,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -30,6 +31,28 @@ class ProviderTest {
 
     private val bytes = ByteArray(96 * 1024) { (it % 251).toByte() }
 
+    /** 只允许私网明文地址，发现返回的地址必须与响应设备一致。 */
+    @Test
+    fun addressPolicy() {
+        assertEquals("http://192.168.1.2:8005/", mediaAddress("192.168.1.2", Provider.FN).toString())
+        assertEquals("http://10.1.2.3:8096/", mediaAddress("10.1.2.3", Provider.JELLYFIN).toString())
+        assertEquals("http://172.16.1.9:9000/emby", mediaAddress("172.16.1.9:9000/emby", Provider.EMBY).toString())
+        assertEquals("https://example.org/", mediaAddress("example.org", Provider.FN).toString())
+        assertEquals("https://192.168.1.9/", mediaAddress("192.168.1.9:443", Provider.FN).toString())
+        assertEquals("https://10.1.2.3:8920/", mediaAddress("10.1.2.3:8920", Provider.JELLYFIN).toString())
+        assertEquals("https://10.1.2.3:8005/", mediaAddress("https://10.1.2.3:8005", Provider.FN).toString())
+        assertEquals("http://10.1.2.3:8443/", mediaAddress("http://10.1.2.3:8443", Provider.FN).toString())
+        assertEquals("http://[fd00::1]:8005/", mediaAddress("[fd00::1]", Provider.FN).toString())
+        for (url in listOf("http://8.8.8.8", "http://172.32.1.1", "http://example.org", "http://10.0.0.1.example.org",
+            "http://user:pass@10.0.0.1", "https://example.org/?token=test", "http://169.254.1.1")) {
+            assertNull(mediaAddress(url, Provider.FN))
+        }
+        val reply = """{"Address":"http://192.168.1.2:8005","Name":"Media"}"""
+        assertEquals(LocalServer("Media", "http://192.168.1.2:8005"), announcedServer(reply, "192.168.1.2", Provider.FN))
+        assertNull(announcedServer(reply, "192.168.1.3", Provider.FN))
+        assertNull(announcedServer("invalid", "192.168.1.2", Provider.FN))
+    }
+
     /** 各来源复用同一地址和文件名，只接受符合当前协议的目录请求和原片请求。 */
     private fun server(type: Provider): MockWebServer {
         val server = MockWebServer()
@@ -38,6 +61,9 @@ class ProviderTest {
         server.dispatcher = object : Dispatcher() {
             /** 只模拟当前来源的路由，协议选错时直接拒绝。 */
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Host") != "127.0.0.1:${server.port}") {
+                    return MockResponse().setResponseCode(400)
+                }
                 val path = request.requestUrl?.encodedPath
                 if (path == "/Users/AuthenticateByName" && type.mediaServer) {
                     return MockResponse().setBody("""{"User":{"Id":"tester"},"AccessToken":"fixture"}""")
@@ -93,7 +119,7 @@ class ProviderTest {
                     Provider.HTTP -> "/files/Sample.mp4"
                     else -> "/"
                 }
-                fields[0].performTextInput("http://127.0.0.1:${server.port}$path")
+                fields[0].performTextInput("127.0.0.1:${server.port}$path")
                 if (type != Provider.HTTP) {
                     fields[1].performTextInput("tester")
                     fields[2].performTextInput("sample")

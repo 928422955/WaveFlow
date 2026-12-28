@@ -21,6 +21,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -87,7 +88,9 @@ class FnDownloadTest {
     private fun chooseServer() {
         val app = screen.activity
         screen.onNodeWithText(app.getString(R.string.fn_title)).assertDoesNotExist()
-        screen.onNodeWithContentDescription(app.getString(R.string.source_add)).performClick()
+        val add = app.getString(R.string.source_add)
+        screen.waitUntil(10_000) { screen.onAllNodesWithContentDescription(add).fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithContentDescription(add).performClick()
         click(app.getString(R.string.fn_title))
     }
 
@@ -160,7 +163,7 @@ class FnDownloadTest {
         }
     }
 
-    /** 断开 Wi-Fi 后确认真的切到了蜂窝网，即使手动重试也不发请求。 */
+    /** 切到蜂窝后手动重试须先确认；取消不发请求、不改变断点。 */
     private fun checkCellular(part: File, service: MockWebServer) {
         val context = screen.activity.applicationContext
         val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -176,16 +179,25 @@ class FnDownloadTest {
             }
             val paused = part.length()
             val resume = context.getString(R.string.download_continue)
-            if (screen.onAllNodesWithText(resume).fetchSemanticsNodes().isNotEmpty()) {
-                click(resume)
+            val action = if (screen.onAllNodesWithText(resume).fetchSemanticsNodes().isNotEmpty()) {
+                resume
             } else {
-                click(context.getString(R.string.retry))
+                context.getString(R.string.retry)
             }
+            click(action)
             screen.waitUntil(5_000) {
-                screen.onAllNodesWithText(context.getString(R.string.need_wifi)).fetchSemanticsNodes().isNotEmpty()
+                screen.onAllNodesWithText(context.getString(R.string.cellular_title)).fetchSemanticsNodes().isNotEmpty()
             }
+            click(context.getString(R.string.cancel))
             SystemClock.sleep(1200)
             assertEquals(requests, service.requestCount)
+            assertEquals(paused, part.length())
+            click(action)
+            click(context.getString(R.string.cellular_confirm))
+            screen.waitUntil(15_000) {
+                screen.onAllNodesWithText(context.getString(R.string.changed)).fetchSemanticsNodes().isNotEmpty()
+            }
+            assertTrue(service.requestCount > requests)
             assertEquals(paused, part.length())
         } finally {
             shell("svc wifi enable")
@@ -194,7 +206,6 @@ class FnDownloadTest {
                     active()?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
             }
         }
-        assertEquals(requests, service.requestCount)
     }
 
     /** 整季取消其中一集，核对多版本选择、下载顺序和缺集时的停止行为。 */
@@ -546,14 +557,12 @@ class FnDownloadTest {
                 } else {
                     click(context.getString(R.string.pause_download))
                 }
-                val resumeAction = if (interrupted) { R.string.retry } else { R.string.download_continue }
-                screen.waitUntil(5_000) {
-                    screen.onAllNodesWithText(context.getString(resumeAction)).fetchSemanticsNodes().isNotEmpty()
-                }
                 val part = downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }
                 val saved = part.length()
                 assertTrue(library.videos().none { it.uri !in existing })
-                click(context.getString(resumeAction))
+                if (!interrupted) {
+                    click(context.getString(R.string.download_continue))
+                }
                 screen.waitUntil(10_000) {
                     screen.onAllNodesWithText(context.getString(R.string.changed)).fetchSemanticsNodes().isNotEmpty()
                 }

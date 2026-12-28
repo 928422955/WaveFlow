@@ -1,8 +1,10 @@
 package dev.waveflow.android
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Network
 import android.net.Uri
-import android.security.NetworkSecurityPolicy
+import androidx.core.content.edit
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
@@ -19,7 +21,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.MediaException
 import uniffi.waveflow_mobile.MediaLibrary
@@ -57,8 +58,9 @@ internal class MediaSource(
     private val library: VideoLibrary,
     private val refresh: () -> Unit,
 ) {
+    private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
     private val downloader = OriginalDownload(app, library)
-    private val posters = PosterCache(downloader.transport)
+    val posters = PosterCache(downloader.transport)
     private val posterJobs = mutableSetOf<Job>()
     var provider by mutableStateOf<Provider?>(null)
         private set
@@ -130,6 +132,22 @@ internal class MediaSource(
         return app.videos.mapNotNull { library.copyKey(it, identity)?.item }.toSet()
     }
 
+    /** 每类服务器只记住上次选择或成功连接的地址，不保存直链、账号或密码。 */
+    fun recentAddress(type: Provider): String? = addresses.getString(type.key, null)
+
+    /** 只接受经过校验且由用户点选的发现结果，未选中的广播不落盘。 */
+    fun rememberServer(type: Provider, address: String) {
+        val url = mediaAddress(address, type) ?: return
+        if (type.mediaServer && localAddress(url.host)) {
+            addresses.edit { putString(type.key, url.toString()) }
+        }
+    }
+
+    /** 用户主动移除地址，不影响下载记录。 */
+    fun forgetAddress(type: Provider) {
+        addresses.edit { remove(type.key) }
+    }
+
     /** 原生 HTTP 客户端不受系统明文限制，登录前先检查规范化后的地址。 */
     fun connect(address: String, username: String, password: String) {
         if (offline) {
@@ -139,11 +157,8 @@ internal class MediaSource(
         if (session != null) {
             return
         }
-        val url = address.trim().toHttpUrlOrNull()
-        if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty() ||
-            url.query != null || url.fragment != null ||
-            (!url.isHttps && !NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(url.host))
-        ) {
+        val url = mediaAddress(address, type)
+        if (url == null) {
             error = R.string.secure_address
             return
         }
@@ -157,6 +172,9 @@ internal class MediaSource(
                 path = listOf(Folder("", entries))
                 owner = connection.downloadScope()
                 session = connection
+                if (type != Provider.HTTP && url.host != "127.0.0.1") {
+                    addresses.edit { putString(type.key, url.toString()) }
+                }
             } finally {
                 if (session !== connection) {
                     connection.close()
@@ -220,7 +238,7 @@ internal class MediaSource(
             return
         }
         request {
-            val network = downloader.transport.wifi()
+            val network = downloader.transport.currentNetwork()
             var incomplete = false
             val measured = entries.map { entry ->
                 val key = entry.video.key
@@ -229,8 +247,8 @@ internal class MediaSource(
                     if (remaining[version.id] != null || (choices != null && choices[key] != version.id)) {
                         return@versions version
                     }
-                    if (network != downloader.transport.wifi()) {
-                        throw DownloadError(R.string.need_wifi)
+                    if (network != downloader.transport.currentNetwork()) {
+                        throw DownloadError(R.string.network_changed)
                     }
                     val source = connection.transfer(key, version.id)
                     if ("${source.server}\u0000${source.account}" != identity) {
@@ -277,11 +295,11 @@ internal class MediaSource(
         val identity = owner ?: return
         syncRemaining = null
         request {
-            val network = downloader.transport.wifi()
+            val network = downloader.transport.currentNetwork()
             for (pending in library.pending(app.videos, identity)) {
                 val watch = pending.watch ?: continue
-                if (downloader.transport.wifi() != network) {
-                    throw DownloadError(R.string.need_wifi)
+                if (downloader.transport.currentNetwork() != network) {
+                    throw DownloadError(R.string.network_changed)
                 }
                 val updated = connection.syncProgress(watch) ?: continue
                 library.acknowledge(pending, updated)
@@ -298,10 +316,10 @@ internal class MediaSource(
             return
         }
         request {
-            val network = downloader.transport.wifi()
+            val network = downloader.transport.currentNetwork()
             batch = selected.map { video ->
-                if (network != downloader.transport.wifi()) {
-                    throw DownloadError(R.string.need_wifi)
+                if (network != downloader.transport.currentNetwork()) {
+                    throw DownloadError(R.string.network_changed)
                 }
                 options(connection, video)
             }
@@ -349,17 +367,17 @@ internal class MediaSource(
     }
 
     /** 选定原片即进入下载页，目录和登录会话继续留在内存中。 */
-    fun select(version: Original) {
+    fun select(version: Original, approved: Network? = null) {
         if (loading) {
             return
         }
         val video = editions?.video ?: return
         editions = null
-        enqueue(listOf(video to version))
+        enqueue(listOf(video to version), approved)
     }
 
     /** 多版本必须显式选中，整批确认前不创建任何文件。 */
-    fun selectBatch(choices: Map<String, String>) {
+    fun selectBatch(choices: Map<String, String>, approved: Network? = null) {
         if (loading) {
             return
         }
@@ -368,11 +386,11 @@ internal class MediaSource(
             if (entry.remaining[version.id] == 0L) { null } else { entry.video to version }
         } ?: return
         batch = null
-        enqueue(chosen.filterNotNull())
+        enqueue(chosen.filterNotNull(), approved)
     }
 
     /** 单集和整季共用版本隔离规则，原片变化的旧任务必须单独确认重下。 */
-    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>) {
+    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>, approved: Network?) {
         val identity = owner ?: return
         val directory = folder ?: return
         val label = path.takeLast(2).joinToString(" · ") { it.title }
@@ -391,7 +409,7 @@ internal class MediaSource(
             existing?.copy(captions = mediaServer && captions, info = video.info())
                 ?: Download(id, video.key, video.name, version, episode = episode, captions = mediaServer && captions, info = video.info())
         }
-        start(tasks, restart = false)
+        start(tasks, restart = false, approved = approved)
     }
 
     /** 在请求原片前核对登录身份，绝不向新来源发送旧任务的影片标识。 */
@@ -401,13 +419,13 @@ internal class MediaSource(
     }
 
     /** 仅版本无法校验时提供显式重下，普通重试保留文件。 */
-    fun retry(task: Download) {
-        start(listOf(task), restart = task.error == R.string.changed)
+    fun retry(task: Download, approved: Network? = null) {
+        start(listOf(task), restart = task.error == R.string.changed, approved = approved)
     }
 
     /** 一次仅恢复当前来源下已暂停的任务，版本冲突、其他账号和失败项不自动重试。 */
-    fun resumeAll() {
-        start(downloads.filter { it.error == R.string.download_paused && matches(it) }, restart = false)
+    fun resumeAll(approved: Network? = null) {
+        start(downloads.filter { it.error == R.string.download_paused && matches(it) }, restart = false, approved = approved)
     }
 
     /** 下载页只在任务状态变化后读取分区容量，不跟随每次写入刷新。 */
@@ -469,7 +487,7 @@ internal class MediaSource(
         captionStatus = CaptionStatus(video.uri, R.string.fetching_subtitles)
         captionJob = scope.launch {
             val label = try {
-                val network = downloader.transport.wifi()
+                val network = downloader.transport.currentNetwork()
                 val source = connection.transfer(key.item, key.version)
                 if ("${source.server}\u0000${source.account}" != identity) {
                     throw DownloadError(R.string.wrong_account)
@@ -522,7 +540,7 @@ internal class MediaSource(
     }
 
     /** 下载前重新解析所选版本；认证请求仅在本次传输调用栈内存活。 */
-    private fun start(tasks: List<Download>, restart: Boolean) {
+    private fun start(tasks: List<Download>, restart: Boolean, approved: Network?) {
         val connection = session ?: return
         val identity = owner ?: return
         if (offline || removing || tasks.isEmpty() || running || restoring || !tasks.all(::matches)) {
@@ -534,8 +552,8 @@ internal class MediaSource(
         update(current)
         transfer = scope.launch {
             try {
+                val network = downloader.transport.downloadNetwork(approved)
                 downloader.save(tasks, downloads)
-                val network = downloader.transport.wifi()
                 val system = TransferSlot(app, network)
                 slot = system
                 system.acquire()
@@ -543,12 +561,12 @@ internal class MediaSource(
                     ensureActive()
                     current = task.copy(received = if (restart) { 0 } else { task.received }, error = null)
                     update(current)
-                    if (downloader.transport.wifi() != network) {
-                        throw DownloadError(R.string.need_wifi)
+                    if (downloader.transport.currentNetwork() != network) {
+                        throw DownloadError(R.string.network_changed)
                     }
                     val poster = posters.get(connection, identity, task.item, task.info.tag, network)
-                    if (downloader.transport.wifi() != network) {
-                        throw DownloadError(R.string.need_wifi)
+                    if (downloader.transport.currentNetwork() != network) {
+                        throw DownloadError(R.string.network_changed)
                     }
                     val source = connection.transfer(task.item, task.version.id)
                     val file = downloader.receive(source, task, network, restart) { bytes, length ->

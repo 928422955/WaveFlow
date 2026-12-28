@@ -2,7 +2,15 @@ package dev.waveflow.android
 
 import android.net.Uri
 import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +30,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,7 +57,7 @@ import androidx.compose.ui.unit.sp
 
 /** 根据入库索引展示原片大小；没有记录长度的旧副本不按零字节统计。 */
 @Composable
-private fun videoSize(copies: List<Video>): String {
+internal fun videoSize(copies: List<Video>): String {
     val size = Formatter.formatShortFileSize(LocalContext.current, copies.sumOf { it.bytes })
     if (copies.any { it.bytes <= 0 }) {
         return "≥ $size"
@@ -66,13 +75,29 @@ internal fun SettingsScreen(
     connect: () -> Unit,
 ) {
     val copies = remember(videos) { videos.filter(Video::downloaded) }
-    val free by produceState<Long?>(null, copies, source.running, source.downloads.size) {
-        value = source.freeSpace()
+    var storage by remember { mutableStateOf(false) }
+    BackHandler(enabled = storage) { storage = false }
+    AnimatedContent(
+        targetState = storage, label = "storageNavigation",
+        transitionSpec = {
+            val direction = if (targetState) { 1 } else { -1 }
+            (fadeIn(tween(200)) + slideInHorizontally(tween(280)) { direction * it / 4 })
+                .togetherWith(fadeOut(tween(145)) + slideOutHorizontally(tween(220)) { -direction * it / 6 })
+        },
+    ) { inside ->
+        if (inside) {
+            StorageScreen(source, copies, enabled) { storage = false }
+        } else {
+            Preferences(source, back, connect) { storage = true }
+        }
     }
-    var managing by remember { mutableStateOf(false) }
+}
+
+/** 设置首页只保留入口和正在处理的任务，容量统计进入存储页再读取。 */
+@Composable
+private fun Preferences(source: MediaSource, back: () -> Unit, connect: () -> Unit, storage: () -> Unit) {
     var expanded by remember { mutableStateOf<Boolean?>(null) }
     val visible = expanded ?: (source.running || source.downloads.any(source::matches))
-    val idle = enabled && !source.running && !source.restoring && !source.removing && !source.fetchingCaptions
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)
@@ -91,34 +116,28 @@ internal fun SettingsScreen(
                             icon = provider?.icon ?: R.drawable.ic_server,
                             label = R.string.sources,
                             value = provider?.let { stringResource(it.label) },
-                            click = connect,
+                            tint = provider?.tint ?: Color(0xFF75B6FF), click = connect,
                         )
                     }
                     Row(
                         Modifier.fillMaxWidth().toggleable(source.offline, role = Role.Switch, onValueChange = source::setOffline)
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Icon(painterResource(R.drawable.ic_offline), null, Modifier.size(21.dp), Orange)
+                        SettingIcon(R.drawable.ic_offline, Color(0xFF68DAB8))
                         Text(stringResource(R.string.offline_mode), Modifier.weight(1f), Color.White,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Switch(checked = source.offline, onCheckedChange = null)
                     }
-                    SettingsRow(
-                        icon = R.drawable.ic_download,
-                        label = R.string.manage_copies,
-                        value = videoSize(copies),
-                        enabled = copies.isNotEmpty() && idle,
-                        click = { managing = true },
-                    )
-                    if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
+                    SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
+                }
+            }
+            if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
+                item(key = "updates") {
+                    Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
                         UpdateRow(source)
                     }
-                }
-                free?.let {
-                    Text(stringResource(R.string.space_free, Formatter.formatShortFileSize(LocalContext.current, it)),
-                        Modifier.padding(12.dp), Muted, fontSize = 13.sp)
                 }
             }
             if (source.downloads.isNotEmpty()) {
@@ -144,31 +163,45 @@ internal fun SettingsScreen(
             }
         }
     }
-    if (managing && idle) {
-        ManageCopies(copies, source) { managing = false }
-    }
+}
+
+/** 图标色块区分设置类别，保持统一的点击行高。 */
+@Composable
+internal fun SettingIcon(icon: Int, tint: Color) {
+    Icon(
+        painterResource(icon), null,
+        Modifier.size(34.dp).background(tint.copy(alpha = 0.14f), RoundedCornerShape(11.dp)).padding(7.dp),
+        tint,
+    )
 }
 
 /** 整行可点，优先给设置名称留出空间，次要信息过长时省略。 */
 @Composable
-internal fun SettingsRow(icon: Int, label: Int, value: String?, enabled: Boolean = true, click: () -> Unit) {
+internal fun SettingsRow(
+    icon: Int, label: Int, value: String?, enabled: Boolean = true, tint: Color = Orange,
+    busy: Boolean = false, click: () -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = click).padding(18.dp),
+        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = click).padding(14.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(icon), null, Modifier.size(21.dp), Orange)
+        SettingIcon(icon, tint)
         Text(stringResource(label), Modifier.weight(1f), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (value != null) {
             Text(value, color = Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(16.dp), Muted)
+        if (busy) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        } else {
+            Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(16.dp), Muted)
+        }
     }
 }
 
 /** 按账号隔离的季标识分组；整季和单集都只选中当前列表中的本机副本。 */
 @Composable
-private fun ManageCopies(copies: List<Video>, source: MediaSource, close: () -> Unit) {
+internal fun ManageCopies(copies: List<Video>, source: MediaSource, close: () -> Unit) {
     val checks by produceState<Map<Uri, CopyCheck>>(emptyMap(), copies) {
         value = source.inspectCopies(copies)
     }

@@ -371,10 +371,31 @@ internal class LocalPlayer(
                 "time-pos" -> {
                     if (loaded && confirmed) {
                         acceptPosition(number)
+                        return@post
+                    }
+                    if (confirmPendingPosition()) {
+                        deferredRelease?.run()
                     }
                 }
             }
         }
+    }
+
+    /** 重启通知晚到时以解码器当前时钟为准；旧帧事件和仍在跳转的位置都不能写入历史。 */
+    private fun confirmPendingPosition(): Boolean {
+        val target = pendingSeek ?: return false
+        if (!loaded || closed || engine.getPropertyBoolean("seeking") != false) {
+            return false
+        }
+        val actual = engine.getPropertyInt("time-pos") ?: return false
+        if (actual < 0 || abs(actual - target) > 1) {
+            return false
+        }
+        main.removeCallbacks(seekTimeout)
+        confirmed = true
+        acceptPosition(actual)
+        savePosition()
+        return true
     }
 
     /** 暂停和跳转完成时即时校准，不把未确认的预览位置写入断点。 */
@@ -498,10 +519,13 @@ internal class LocalPlayer(
             return
         }
         closing = true
-        if (pendingSeek != null) {
-            val finish = Runnable { releaseNow(detached) }
+        if (pendingSeek != null && !confirmPendingPosition()) {
+            val finish = Runnable {
+                confirmPendingPosition()
+                releaseNow(detached)
+            }
             deferredRelease = finish
-            main.postDelayed(finish, 250)
+            main.postDelayed(finish, 750)
             return
         }
         releaseNow(detached)

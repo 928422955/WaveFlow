@@ -4,6 +4,7 @@ plugins {
 }
 
 val nativeDir = rootProject.file("native")
+val releaseVersion = providers.gradleProperty("releaseVersion").orNull
 val previewCode = providers.gradleProperty("previewCode").orElse("1").get().toInt()
 require(previewCode in 1..2_100_000_000)
 val bridge = layout.buildDirectory.dir("generated/bridge")
@@ -63,7 +64,10 @@ android {
         create("preview") {
             initWith(getByName("release"))
             applicationIdSuffix = ".preview"
-            versionNameSuffix = "-preview.$previewCode"
+            manifestPlaceholders["appLabel"] = if (releaseVersion == null) { "WaveFlow Preview" } else { "WaveFlow" }
+            if (releaseVersion == null) {
+                versionNameSuffix = "-preview.$previewCode"
+            }
             matchingFallbacks += "release"
             ndk.abiFilters += "x86_64"
         }
@@ -81,7 +85,12 @@ android {
 }
 
 androidComponents.onVariants(androidComponents.selector().withBuildType("preview")) { variant ->
-    variant.outputs.forEach { output -> output.versionCode.set(previewCode) }
+    variant.outputs.forEach { output ->
+        output.versionCode.set(previewCode)
+        if (releaseVersion != null) {
+            output.versionName.set(releaseVersion)
+        }
+    }
 }
 
 androidComponents.onVariants { variant ->

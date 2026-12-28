@@ -31,19 +31,24 @@ class PreviewUpdateTest {
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    private val asset = PreviewAsset(101, 3, digest, listOf("Offline playback"))
+    private val asset = PreviewAsset("0.1.1", 1_001_001, 3, digest, listOf("Offline playback"))
 
     /** 只接受更高编号、可信跳转和当前语言的说明，清单不能重定向到第三方。 */
     @Test
     fun channel() {
         val feed = JSONObject(
-            """{"channel":"android-preview","code":101,"size":3,"digest":"$digest",
+            """{"channel":"stable","version":"0.1.1","code":1001001,"size":3,"digest":"$digest",
                 "notes":{"en":["Offline playback"],"zh":["离线播放"],"zh-Hant":["離線播放"]}}""",
         )
         assertEquals(asset, newestPreview(feed, 100, Locale.US))
         assertEquals(listOf("離線播放"), newestPreview(feed, 99, Locale.TAIWAN)?.notes)
-        assertNull(newestPreview(feed, 101, Locale.US))
-        assertNull(newestPreview(feed, 102, Locale.US))
+        assertNull(newestPreview(feed, asset.code, Locale.US))
+        assertNull(newestPreview(feed, asset.code + 1, Locale.US))
+        val manifest = asset.url.substringBeforeLast('/') + "/android-update.json"
+        assertTrue(taggedManifest(manifest.toHttpUrl()))
+        assertFalse(taggedManifest(manifest.replace("/WaveFlow/", "/another/").toHttpUrl()))
+        assertFalse(taggedManifest(manifest.replace("v0.1.1", "android-preview").toHttpUrl()))
+        assertTrue(runCatching { newestPreview(feed.put("code", 101), 1, Locale.US) }.exceptionOrNull() is IOException)
         assertTrue(runCatching { newestPreview(feed.put("code", 4294967397L), 1, Locale.US) }.exceptionOrNull() is IOException)
         assertTrue(trustedAsset("https://release-assets.githubusercontent.com/download".toHttpUrl()))
         assertFalse(trustedAsset("http://release-assets.githubusercontent.com/download".toHttpUrl()))

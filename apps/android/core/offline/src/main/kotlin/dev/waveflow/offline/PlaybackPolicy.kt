@@ -16,8 +16,8 @@ enum class LocalCopy {
 
 enum class Connection {
     UNAVAILABLE,
-    UNMETERED_WIFI,
-    OTHER,
+    NON_CELLULAR,
+    CELLULAR,
 }
 
 enum class PlaybackIntent {
@@ -57,11 +57,15 @@ fun selectPlayback(
 
     return when (connection()) {
         Connection.UNAVAILABLE -> PlaybackDecision.NO_CONNECTION
-        Connection.UNMETERED_WIFI -> PlaybackDecision.PLAY_REMOTE
-        Connection.OTHER -> PlaybackDecision.CONFIRM_DATA_USE
+        Connection.NON_CELLULAR -> PlaybackDecision.PLAY_REMOTE
+        Connection.CELLULAR -> PlaybackDecision.CONFIRM_DATA_USE
     }
 }
 
-/** 仅放行非计费 Wi-Fi；切网后必须重新判断，不继承在线播放的临时授权。 */
-fun canDownload(connection: Connection, offline: Boolean): Boolean =
-    !offline && connection == Connection.UNMETERED_WIFI
+/** 蜂窝网络需要用户对本次传输确认；离线模式和无网络不能被确认覆盖。 */
+fun canDownload(connection: Connection, offline: Boolean, confirmed: Boolean = false): Boolean =
+    !offline && when (connection) {
+        Connection.NON_CELLULAR -> true
+        Connection.CELLULAR -> confirmed
+        Connection.UNAVAILABLE -> false
+    }

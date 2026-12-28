@@ -61,21 +61,23 @@ class PlaybackPolicyTest {
             )
             assertEquals(
                 PlaybackDecision.CONFIRM_DATA_USE,
-                selectPlayback(episode, emptyMap(), intent) { Connection.OTHER },
+                selectPlayback(episode, emptyMap(), intent) { Connection.CELLULAR },
             )
             assertEquals(
                 PlaybackDecision.PLAY_REMOTE,
-                selectPlayback(episode, emptyMap(), intent) { Connection.UNMETERED_WIFI },
+                selectPlayback(episode, emptyMap(), intent) { Connection.NON_CELLULAR },
             )
         }
     }
 
-    /** 下载只允许在线模式下的非计费 Wi-Fi。 */
+    /** 蜂窝下载须明确确认，确认不能越过离线开关。 */
     @Test
     fun downloadStopsOnNetworkChange() {
-        assertTrue(canDownload(Connection.UNMETERED_WIFI, offline = false))
-        assertFalse(canDownload(Connection.OTHER, offline = false))
+        assertTrue(canDownload(Connection.NON_CELLULAR, offline = false))
+        assertFalse(canDownload(Connection.CELLULAR, offline = false))
+        assertTrue(canDownload(Connection.CELLULAR, offline = false, confirmed = true))
+        assertFalse(canDownload(Connection.CELLULAR, offline = true, confirmed = true))
         assertFalse(canDownload(Connection.UNAVAILABLE, offline = false))
-        assertFalse(canDownload(Connection.UNMETERED_WIFI, offline = true))
+        assertFalse(canDownload(Connection.NON_CELLULAR, offline = true))
     }
 }

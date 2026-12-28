@@ -2,6 +2,9 @@ package dev.waveflow.android
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
@@ -57,24 +60,54 @@ import androidx.compose.ui.unit.sp
 import dev.waveflow.offline.StorageEstimate
 import dev.waveflow.offline.estimateStorage
 
-/** 只在用户选择下载时申请通知权限，拒绝后仍允许在应用内查看进度。 */
+/** 通知权限不影响下载；仅对本次请求所在的蜂窝网络询问是否继续。 */
 @Composable
-private fun rememberDownloadAction(): (() -> Unit) -> Unit {
+private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
     val context = LocalContext.current
-    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val manager = remember { context.getSystemService(ConnectivityManager::class.java) }
+    var pending by remember { mutableStateOf<((Network?) -> Unit)?>(null) }
+    var cellular by remember { mutableStateOf<Network?>(null) }
+    val proceed = {
+        val current = manager.activeNetwork
+        if (current != null && manager.getNetworkCapabilities(current)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+            cellular = current
+        } else {
+            val action = pending
+            pending = null
+            action?.invoke(null)
+        }
+    }
+    cellular?.let { network ->
+        val cancel = {
+            pending = null
+            cellular = null
+        }
+        AlertDialog(
+            onDismissRequest = cancel,
+            title = { Text(stringResource(R.string.cellular_title)) },
+            dismissButton = {
+                TextButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val action = pending
+                    cancel()
+                    action?.invoke(network)
+                }) { Text(stringResource(R.string.cellular_confirm)) }
+            },
+        )
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        val action = pending
-        pending = null
-        action?.invoke()
+        proceed()
     }
     return { action ->
+        pending = action
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            pending = action
             launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            action()
+            proceed()
         }
     }
 }
@@ -141,7 +174,7 @@ internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads:
             folder == null -> SourceLogin(source, type)
             batch != null -> BatchVersions(source, batch) { choices ->
                 begin {
-                    source.selectBatch(choices)
+                    source.selectBatch(choices, it)
                     queued()
                 }
             }
@@ -168,7 +201,7 @@ internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads:
                             (estimate.incomplete || estimate.knownBytes > 0)
                         SourceRow(version.title, estimate.label(source.available), R.drawable.ic_download, allowed) {
                             begin {
-                                source.select(version)
+                                source.select(version, it)
                                 queued()
                             }
                         }
@@ -303,33 +336,83 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var denied by remember { mutableStateOf(false) }
+    var discovering by remember { mutableStateOf(false) }
+    var requestedDiscovery by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val focus = LocalFocusManager.current
-    val connect = {
-        denied = false
-        source.connect(address, username, password)
+    val choose: (String) -> Unit = { selected ->
+        address = selected
         password = ""
+        denied = false
+        discovering = false
+    }
+    val proceed = {
+        denied = false
+        if (requestedDiscovery) {
+            discovering = true
+        } else {
+            source.connect(address, username, password)
+            password = ""
+        }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
-        if (allowed) {
-            connect()
+        if (allowed && !source.offline) {
+            proceed()
         } else {
             denied = true
+        }
+    }
+    var recent by remember(type) { mutableStateOf(source.recentAddress(type)) }
+    val url = remember(address, type) { mediaAddress(address, type) }
+    val start: (Boolean) -> Unit = { discover ->
+        focus.clearFocus()
+        requestedDiscovery = discover
+        val local = url?.host?.let { localAddress(it) || it.endsWith(".local") || '.' !in it } == true
+        if ((discover || local) && Build.VERSION.SDK_INT >= 37 &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else {
+            proceed()
+        }
+    }
+    if (discovering && !source.offline) {
+        val known = url ?: recent?.let { mediaAddress(it, type) }
+        ServerDiscoverySheet(type, known, dismiss = { discovering = false }) { selected ->
+            source.rememberServer(type, selected)
+            recent = source.recentAddress(type)
+            choose(selected)
         }
     }
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Icon(painterResource(type.icon), null, Modifier.size(48.dp), type.tint)
+        ServerShortcuts(
+            source, type, recent,
+            forget = {
+                source.forgetAddress(type)
+                recent = null
+            },
+            discover = { start(true) }, choose = choose,
+        )
         val direct = type == Provider.HTTP
         val addressLabel = if (direct) { R.string.http_address } else { R.string.server_address }
         OutlinedTextField(
             address, { address = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
             label = { Text(stringResource(addressLabel)) },
-            placeholder = { Text("https://nas.example.com") },
+            placeholder = { Text(if (type.mediaServer) { "192.168.1.20" } else { "https://nas.example.com" }) },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
         )
+        if (url != null && "://" !in address && (localAddress(url.host) || '.' in url.host)) {
+            Text(
+                url.toString().removeSuffix("/"), color = type.tint, fontSize = 13.sp,
+                maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            )
+        }
+        if (url != null && !url.isHttps && url.host != "127.0.0.1") {
+            Text(stringResource(R.string.local_http), color = Muted, fontSize = 13.sp)
+        }
         if (!direct) {
             OutlinedTextField(
                 username, { username = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
@@ -346,16 +429,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             Text(stringResource(R.string.local_permission), color = MaterialTheme.colorScheme.error)
         }
         Button(
-            onClick = {
-                focus.clearFocus()
-                if (Build.VERSION.SDK_INT >= 37 &&
-                    context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                } else {
-                    connect()
-                }
-            },
+            onClick = { start(false) },
             enabled = !source.loading && address.isNotBlank() &&
                 (!type.mediaServer || (username.isNotBlank() && password.isNotEmpty())),
             modifier = Modifier.fillMaxWidth(),
@@ -367,7 +441,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
 
 /** 目录、影片和版本行共享点击区域，长片名最多两行。 */
 @Composable
-private fun SourceRow(title: String, detail: String, icon: Int, enabled: Boolean, select: () -> Unit) {
+internal fun SourceRow(title: String, detail: String, icon: Int, enabled: Boolean, select: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp))
             .clickable(enabled = enabled, onClick = select).padding(16.dp),
@@ -427,7 +501,7 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
                     onClick = {
                         when {
                             task.error == null -> source.pause()
-                            matches -> begin { source.retry(task) }
+                            matches -> begin { source.retry(task, it) }
                             else -> connect()
                         }
                     },

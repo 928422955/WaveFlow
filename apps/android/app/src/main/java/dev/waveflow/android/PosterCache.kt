@@ -23,6 +23,8 @@ internal class PosterCache(private val transport: WifiTransfer) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
 
+    val allocatedBytes get() = images.size().toLong()
+
     /** 复用同一账号、条目和图片版本；同键串行，切换来源后不可命中旧图。 */
     suspend fun get(
         connection: MediaLibrary,
@@ -48,7 +50,7 @@ internal class PosterCache(private val transport: WifiTransfer) {
             val result = withTimeoutOrNull(6000) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val network = required ?: transport.wifi()
+                        val network = required ?: transport.currentNetwork()
                         val builder = Request.Builder().url(request.address)
                         for ((name, value) in request.headers) {
                             builder.header(name, value)

@@ -1,12 +1,14 @@
 package dev.waveflow.android
 
 import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.Network
 import android.net.NetworkCapabilities
 import dev.waveflow.offline.Connection
 import dev.waveflow.offline.canDownload
 import java.io.IOException
 import java.net.Proxy
+import java.net.UnknownHostException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
@@ -19,7 +21,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
-internal class WifiSession(private val client: OkHttpClient, private val allowed: () -> Boolean) {
+private const val LOCAL_MEDIA_HOST = "media.waveflow.invalid"
+
+internal class WifiSession(
+    private val client: OkHttpClient,
+    private val networkError: Int,
+    private val allowed: () -> Boolean,
+) {
     @Volatile private var stopped = false
     @Volatile private var active: Call? = null
 
@@ -34,13 +42,38 @@ internal class WifiSession(private val client: OkHttpClient, private val allowed
     suspend fun checkNetwork() {
         currentCoroutineContext().ensureActive()
         if (stopped || !allowed()) {
-            throw DownloadError(R.string.need_wifi)
+            throw DownloadError(networkError)
         }
+    }
+
+    /** 系统只为本地媒体保留一个明文域。将它固定到校验过的内网 IP，不查询 DNS，保留服务器的 Host。 */
+    private fun mediaCall(request: Request): Call {
+        val url = request.url
+        if (url.isHttps) {
+            return client.newCall(request)
+        }
+        if (!localAddress(url.host) || url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            throw DownloadError(R.string.secure_address)
+        }
+        val address = InetAddresses.parseNumericAddress(url.host)
+        val local = client.newBuilder().dns(object : Dns {
+            /** 解析器只服务于本次请求，不允许别的域名复用目标。 */
+            override fun lookup(hostname: String) = if (hostname == LOCAL_MEDIA_HOST) {
+                listOf(address)
+            } else {
+                throw UnknownHostException()
+            }
+        }).build()
+        val pinned = request.newBuilder()
+            .url(url.newBuilder().host(LOCAL_MEDIA_HOST).build())
+            .header("Host", url.toUri().rawAuthority)
+            .build()
+        return local.newCall(pinned)
     }
 
     /** 同一会话内字幕和视频按顺序读取，每次发送前重新检查网络。 */
     suspend fun <Result> read(request: Request, consume: suspend (Response) -> Result): Result {
-        val call = client.newCall(request)
+        val call = mediaCall(request)
         active = call
         try {
             checkNetwork()
@@ -57,24 +90,25 @@ internal class WifiSession(private val client: OkHttpClient, private val allowed
 internal class WifiTransfer(private val app: WaveFlowApp) {
     private val manager = app.getSystemService(ConnectivityManager::class.java)
 
-    /** 首次请求与网络变化都使用相同的流量规则。 */
-    private fun allowed(caps: NetworkCapabilities): Boolean =
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-            !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-
-    /** 未知网络、VPN、热点计费和蜂窝都不作为可下载的 Wi-Fi。 */
-    fun wifi(): Network {
-        val network = manager.activeNetwork ?: throw DownloadError(R.string.need_wifi)
-        val caps = manager.getNetworkCapabilities(network) ?: throw DownloadError(R.string.need_wifi)
-        val connection = if (allowed(caps)) {
-            Connection.UNMETERED_WIFI
-        } else {
-            Connection.OTHER
+    /** 普通目录、图片和字幕使用当前网络，离线模式不允许请求。 */
+    fun currentNetwork(): Network {
+        if (app.offline) {
+            throw DownloadError(R.string.network_changed)
         }
-        if (!canDownload(connection, offline = app.offline)) {
-            throw DownloadError(R.string.need_wifi)
+        return manager.activeNetwork ?: throw DownloadError(R.string.network_changed)
+    }
+
+    /** 大文件需绑定用户确认时的蜂窝网络，热点和普通 Wi-Fi 均不按计费标志拦截。 */
+    fun downloadNetwork(approved: Network? = null): Network {
+        val network = currentNetwork()
+        val caps = manager.getNetworkCapabilities(network) ?: throw DownloadError(R.string.network_changed)
+        val connection = if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            Connection.CELLULAR
+        } else {
+            Connection.NON_CELLULAR
+        }
+        if (!canDownload(connection, app.offline, approved == network)) {
+            throw DownloadError(R.string.network_changed)
         }
         return network
     }
@@ -90,12 +124,30 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
         session.read(request, consume)
     }
 
-    /** 共享 Wi-Fi 绑定与取消生命周期，单独下载字幕时不创建视频请求。 */
-    suspend fun <Result> withClient(network: Network, block: suspend (WifiSession) -> Result): Result = coroutineScope {
+    /** 网络切换后不再使用旧会话，影片和字幕共用同一条网络。 */
+    suspend fun <Result> withClient(network: Network, block: suspend (WifiSession) -> Result): Result =
+        boundClient(network, R.string.network_changed, { true }, block)
+
+    /** 清单可用任意在线网络；下载时只认可用户点击按钮时同意的流量范围。 */
+    suspend fun <Result> updateClient(allowCellular: Boolean, block: suspend (WifiSession) -> Result): Result {
+        val network = manager.activeNetwork ?: throw DownloadError(R.string.update_no_network)
+        return boundClient(network, R.string.update_connect, { caps ->
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                (allowCellular || !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+        }, block)
+    }
+
+    /** 会话绑定当前网络；切网或离开页面时停止传输，不自动改用其他网络。 */
+    private suspend fun <Result> boundClient(
+        network: Network,
+        networkError: Int,
+        permitted: (NetworkCapabilities) -> Boolean,
+        block: suspend (WifiSession) -> Result,
+    ): Result = coroutineScope {
         val client = OkHttpClient.Builder()
             .socketFactory(network.socketFactory)
             .dns(object : Dns {
-                /** 解析域名也使用已获准的 Wi-Fi，不走默认蜂窝网络。 */
+                /** 域名解析和请求使用同一个获准网络。 */
                 override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
             })
             .proxy(Proxy.NO_PROXY)
@@ -103,7 +155,9 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .build()
-        val session = WifiSession(client) { wifi() == network }
+        val session = WifiSession(client, networkError) {
+            !app.offline && manager.activeNetwork == network && manager.getNetworkCapabilities(network)?.let(permitted) == true
+        }
         val callback = object : ConnectivityManager.NetworkCallback() {
             /** 原网络丢失时关闭请求，断点留待手动继续。 */
             override fun onLost(lost: Network) {
@@ -112,9 +166,9 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
                 }
             }
 
-            /** 默认网络变化或变为计费时立即阻止剩余传输。 */
+            /** 默认网络变化或不再满足本次策略时立即中止传输。 */
             override fun onCapabilitiesChanged(current: Network, caps: NetworkCapabilities) {
-                if (current != network || !allowed(caps)) {
+                if (current != network || !permitted(caps)) {
                     session.cancel()
                 }
             }

@@ -1,20 +1,20 @@
 {
   "zh": [
-    "横滑画面或拖动进度条，预览附近画面和跳转时间",
-    "竖屏预览优先放在黑边，拖动时隐藏播放按钮",
-    "修复取消拖动仍然跳转、暂停回到片头后断点未清除的问题",
-    "缩短轻点响应时间，减少黑边渲染和退出播放时的片库刷新"
+    "飞牛影视、Emby 和 Jellyfin 支持查找局域网设备，点选即可填入地址",
+    "记住最近使用的服务器，支持直接填写内网 IP",
+    "Android 和 Windows 使用同一个发行版本",
+    "新增存储管理和缓存清理，下载使用蜂窝网络时可确认继续"
   ],
   "zh-Hant": [
-    "橫滑畫面或拖曳進度列，預覽附近畫面和跳轉時間",
-    "直向預覽優先放在黑邊，拖曳時隱藏播放按鈕",
-    "修正取消拖曳仍然跳轉、暫停回到片頭後未清除續播位置的問題",
-    "縮短輕點反應時間，減少黑邊繪製和離開播放時的媒體庫更新"
+    "飛牛影視、Emby 和 Jellyfin 支援尋找區域網路裝置，點選即可填入位址",
+    "記住最近使用的伺服器，支援直接填寫內網 IP",
+    "Android 和 Windows 使用同一個發行版本",
+    "新增儲存空間管理和快取清理，使用行動數據下載時可確認繼續"
   ],
   "en": [
-    "Drag across the video or timeline to preview nearby frames and the target time",
-    "Previews use the top black bar when space allows. Playback buttons fade out while scrubbing.",
-    "Cancelling a drag preserves your position. Seeking to the start while paused clears your resume point.",
-    "Faster tap response, less rendering in black bars and fewer library updates when leaving playback"
+    "Find nearby FN Media, Emby and Jellyfin servers and tap to fill in the address",
+    "Reuse recent servers or enter a private IP address without a URL scheme",
+    "Android and Windows share the same release version",
+    "Manage storage and clear cache. Confirm downloads over mobile data."
   ]
 }

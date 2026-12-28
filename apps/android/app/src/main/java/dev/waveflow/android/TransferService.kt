@@ -58,13 +58,12 @@ internal class TransferSlot(private val app: WaveFlowApp, val network: Network) 
             NotificationChannel(CHANNEL, app.getString(R.string.downloads), NotificationManager.IMPORTANCE_LOW),
         )
         if (Build.VERSION.SDK_INT >= 34) {
-            val wifi = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            val required = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             val job = JobInfo.Builder(JOB_ID, ComponentName(app, TransferService::class.java))
-                .setRequiredNetwork(wifi)
+                .setRequiredNetwork(required)
                 .setUserInitiated(true)
                 .setExtras(PersistableBundle().apply { putString(SLOT, id) })
                 .build()
@@ -73,7 +72,7 @@ internal class TransferSlot(private val app: WaveFlowApp, val network: Network) 
             }
         } else {
             val request = OneTimeWorkRequestBuilder<TransferWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setInputData(workDataOf(SLOT to id))
                 .build()
             worker = request.id
@@ -140,7 +139,7 @@ class PauseReceiver : BroadcastReceiver() {
 class TransferService : JobService() {
     private var active: TransferSlot? = null
 
-    /** 只接受仍在内存中等待的会话和同一个 Wi-Fi。 */
+    /** 只接受仍在内存中等待的会话和发起传输的网络。 */
     @RequiresApi(34)
     override fun onStartJob(params: JobParameters): Boolean {
         val source = (application as WaveFlowApp).source
@@ -149,7 +148,7 @@ class TransferService : JobService() {
             return false
         }
         if (params.network != slot.network) {
-            slot.ready.completeExceptionally(DownloadError(R.string.need_wifi))
+            slot.ready.completeExceptionally(DownloadError(R.string.network_changed))
             return false
         }
         active = slot

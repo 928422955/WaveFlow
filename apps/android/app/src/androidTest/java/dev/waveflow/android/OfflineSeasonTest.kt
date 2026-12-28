@@ -16,9 +16,11 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -97,6 +99,23 @@ class OfflineSeasonTest {
         val preserved = library.videos().filterNot { it.uri.toString() in keys }.map { it.uri }.toSet()
         screen.onNodeWithContentDescription(context.getString(R.string.settings)).performClick()
         screen.onNodeWithText(context.getString(R.string.offline_mode)).assertIsOn()
+        val updates = File(context.cacheDir, "updates").apply { mkdirs() }
+        val temporary = File.createTempFile("update-", ".part", updates)
+        val retained = File.createTempFile("unrelated-", ".part", updates)
+        try {
+            temporary.writeBytes(ByteArray(1024))
+            screen.onNodeWithText(context.getString(R.string.storage_title)).performClick()
+            val clear = context.getString(R.string.cache_clear, Formatter.formatShortFileSize(context, 1024L))
+            screen.waitUntil(5_000) { screen.onAllNodesWithText(clear).fetchSemanticsNodes().isNotEmpty() }
+            screen.onNodeWithText(clear).performScrollTo().performClick()
+            screen.waitUntil(5_000) { !temporary.exists() }
+            assertTrue(retained.exists())
+            assertTrue(first.poster.exists())
+            assertTrue(copies.all { library.hasCopy(File(requireNotNull(it.uri.path))) })
+        } finally {
+            temporary.delete()
+            retained.delete()
+        }
         screen.onNodeWithText(context.getString(R.string.manage_copies)).performClick()
         val season = requireNotNull(first.episode).label
         val captions = context.getString(R.string.local_tracks, 1)

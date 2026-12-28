@@ -54,7 +54,7 @@ class LiveOriginalTest {
         check(!app.offline && !app.source.running)
         val library = app.library
         val downloader = OriginalDownload(app, library)
-        val wifi = downloader.transport.wifi()
+        val wifi = downloader.transport.downloadNetwork()
         check(StorageEstimate(expected, false).fits(downloader.available()))
         val (task, request) = runBlocking {
             val connection = connectSource("http", "http://10.0.2.2:$resource", "", "")

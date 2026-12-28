@@ -210,8 +210,8 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         restart: Boolean,
         progress: (Long, Long) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        if (network != transport.wifi()) {
-            throw DownloadError(R.string.need_wifi)
+        if (network != transport.currentNetwork()) {
+            throw DownloadError(R.string.network_changed)
         }
         val media = MediaKey(source.server, source.account, task.item, task.version.id)
         val name = downloadId("${source.server}\u0000${source.account}", task.item, task.version.id)

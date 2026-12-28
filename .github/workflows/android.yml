@@ -14,6 +14,10 @@ on:
       - 'crates/waveflow-core/src/sources.rs'
       - '.github/workflows/android.yml'
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      ANDROID_PREVIEW_SIGNING:
+        required: true
 
 permissions:
   contents: read
@@ -49,11 +53,22 @@ jobs:
           rustup target add aarch64-linux-android x86_64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
           cargo test --manifest-path native/Cargo.toml --locked --lib
-      - name: Allocate preview version
+      - name: Derive Android version
         id: version
         run: |
-          test "$GITHUB_RUN_ATTEMPT" -lt 100
-          echo "code=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version=$(jq -er .version ../desktop/src-tauri/tauri.conf.json)
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+            [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]
+            code=$((1000000 + BASH_REMATCH[1]*1000000 + BASH_REMATCH[2]*1000 + BASH_REMATCH[3]))
+            echo "ORG_GRADLE_PROJECT_releaseVersion=$version" >> "$GITHUB_ENV"
+          else
+            (( GITHUB_RUN_ATTEMPT < 100 ))
+            code=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+            (( code < 1000000 ))
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Lint and assemble APKs
         run: |
           JAVA_HOME="$JAVA_HOME_17_X64" bash gradlew -PpreviewCode=${{ steps.version.outputs.code }} \
@@ -78,7 +93,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
       - name: Pass unsigned Preview to signing job
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: unsigned-preview-${{ steps.version.outputs.code }}
@@ -87,18 +102,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  publish:
-    if: github.repository == '928422955/WaveFlow' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  sign:
+    if: github.repository == '928422955/WaveFlow' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       actions: read
-      contents: write
+      contents: read
     env:
       CODE: ${{ needs.verify.outputs.code }}
       GH_REPO: ${{ github.repository }}
-      CHANNEL: android-preview
     steps:
       - name: Retrieve this run's APK without checking out project code
         env:
@@ -106,7 +120,11 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" -n "unsigned-preview-$CODE"
           test -f app-preview-unsigned.apk
-          echo "APK=WaveFlow-android-$CODE.apk" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "APK=WaveFlow_${GITHUB_REF_NAME#v}_android.apk" >> "$GITHUB_ENV"
+          else
+            echo "APK=WaveFlow-android-$CODE.apk" >> "$GITHUB_ENV"
+          fi
       - name: Sign Preview and verify package, version and alignment
         env:
           SIGNING: ${{ secrets.ANDROID_PREVIEW_SIGNING }}
@@ -131,48 +149,17 @@ jobs:
           "$tools/zipalign" -c -P 16 4 "$APK"
           "$tools/aapt" dump badging "$APK" > badging.txt
           grep -Fq "package: name='dev.waveflow.android.preview' versionCode='$CODE'" badging.txt
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            grep -Fq "versionName='${GITHUB_REF_NAME#v}'" badging.txt
+          fi
           if grep -q 'application-debuggable' badging.txt; then
             exit 1
           fi
       - name: Archive signed APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: android-preview-${{ env.CODE }}
+          name: WaveFlow-${{ github.ref_name }}-android
           path: WaveFlow-android-${{ env.CODE }}.apk
           retention-days: 14
           compression-level: 0
           if-no-files-found: error
-      - name: Publish to the Android prerelease only
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GH_REPO/releases/tags/$CHANNEL"
-          gh api -H "Accept: application/vnd.github.raw+json" \
-            "repos/$GH_REPO/contents/apps/android/preview-notes.json?ref=$GITHUB_SHA" > notes.json
-          jq -e '[.zh, ."zh-Hant", .en] | all(type == "array" and length > 0 and length <= 5 and all(type == "string" and length > 0 and length <= 120))' notes.json > /dev/null
-          printf '下载 [WaveFlow Preview #%s](https://github.com/%s/releases/download/%s/%s) · 安装后在「设置 → 检查更新」升级。\n\n' "$CODE" "$GH_REPO" "$CHANNEL" "$APK" > notes.md
-          jq -r '.zh[] | "- " + .' notes.json >> notes.md
-          title="WaveFlow Android Preview #$CODE"
-          if gh api "$api" > channel.json; then
-            jq -e '.prerelease and (.draft | not) and (.immutable | not)' channel.json > /dev/null
-            newest=$(jq '[.assets[].name | capture("^WaveFlow-android-(?<code>[0-9]+)[.]apk$").code | tonumber] | max // 0' channel.json)
-            if (( CODE <= newest )); then
-              exit 0
-            fi
-            gh release upload "$CHANNEL" "$APK"
-          else
-            gh release create "$CHANNEL" "$APK" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "$title" --notes-file notes.md
-          fi
-          gh api "$api" > channel.json
-          digest="sha256:$(sha256sum "$APK" | cut -d' ' -f1)"
-          jq -e --arg apk "$APK" --arg digest "$digest" 'any(.assets[]; .name == $apk and .digest == $digest)' channel.json
-          jq -n --argjson code "$CODE" --argjson size "$(stat -c %s "$APK")" --arg digest "$digest" \
-            --slurpfile notes notes.json '{channel:"android-preview",code:$code,size:$size,digest:$digest,notes:$notes[0]}' > update.json
-          gh release upload "$CHANNEL" update.json --clobber
-          gh release edit "$CHANNEL" --prerelease --latest=false --title "$title" --notes-file notes.md
-          jq -r '[.assets[].name | select(test("^WaveFlow-android-[0-9]+[.]apk$"))] | sort_by(split("-")[-1] | split(".")[0] | tonumber) | reverse | .[3:][]' channel.json |
-            while read -r obsolete; do
-              gh release delete-asset "$CHANNEL" "$obsolete" --yes
-            done

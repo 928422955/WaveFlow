@@ -2,9 +2,12 @@ package dev.waveflow.android
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.provider.Settings
 import android.text.format.Formatter
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
@@ -29,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,7 +59,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONException
 
-/** 仅测试通道显示更新入口；离开设置或切换离线时，随页面取消网络操作。 */
+/** 正式版和测试包共用版本入口；离开设置或切换离线时，随页面取消网络操作。 */
 @Composable
 internal fun UpdateRow(source: MediaSource) {
     val context = LocalContext.current
@@ -63,11 +67,17 @@ internal fun UpdateRow(source: MediaSource) {
     val updater = remember { PreviewUpdate(context.applicationContext as WaveFlowApp) }
     var asset by remember { mutableStateOf<PreviewAsset?>(null) }
     var ready by remember { mutableStateOf<File?>(null) }
-    var status by remember { mutableIntStateOf(R.string.update_check) }
+    val network = remember { context.getSystemService(ConnectivityManager::class.java) }
+    var cellular by remember { mutableStateOf(false) }
     var opened by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
     var progress by remember { mutableIntStateOf(-1) }
     var error by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(opened, progress < 0) {
+        if (opened && progress < 0) {
+            cellular = network.getNetworkCapabilities(network.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        }
+    }
     val install = {
         val file = ready
         when {
@@ -96,7 +106,7 @@ internal fun UpdateRow(source: MediaSource) {
     val action: () -> Unit = {
         error = null
         when {
-            source.running || source.removing -> error = R.string.update_busy
+            asset != null && (source.running || source.removing) -> error = R.string.update_busy
             ready != null && !context.packageManager.canRequestPackageInstalls() -> {
                 try {
                     permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
@@ -111,16 +121,18 @@ internal fun UpdateRow(source: MediaSource) {
                         val update = asset
                         if (update == null) {
                             asset = updater.check()
-                            status = R.string.update_latest
+                            if (asset == null) {
+                                Toast.makeText(context, R.string.update_latest, Toast.LENGTH_SHORT).show()
+                            }
                             opened = asset != null
                         } else {
                             progress = 0
-                            ready = updater.download(update) { progress = it }
+                            ready = updater.download(update, cellular) { progress = it }
                         }
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (failure: DownloadError) {
-                        error = if (failure.label == R.string.need_wifi) { R.string.update_wrong_network } else { failure.label }
+                        error = failure.label
                     } catch (failure: IOException) {
                         Log.w("PreviewUpdate", failure.javaClass.simpleName)
                         error = when (failure) {
@@ -143,13 +155,13 @@ internal fun UpdateRow(source: MediaSource) {
     val label = when {
         update != null -> R.string.update_title
         job != null -> R.string.update_checking
-        else -> status
+        else -> R.string.update_check
     }
     SettingsRow(
         icon = R.drawable.ic_arrow_down_up,
         label = label,
-        value = update?.let { "#${it.code}" } ?: "Preview #${BuildConfig.VERSION_CODE}",
-        enabled = job == null,
+        value = update?.version ?: BuildConfig.VERSION_NAME,
+        enabled = job == null, tint = Color(0xFFB3A4FF), busy = job != null,
     ) {
         if (update == null) {
             action()
@@ -157,13 +169,17 @@ internal fun UpdateRow(source: MediaSource) {
             opened = true
         }
     }
-    if (update == null && error != null) {
-        Text(stringResource(requireNotNull(error)), Modifier.padding(start = 53.dp, bottom = 14.dp), Orange, fontSize = 13.sp)
+    LaunchedEffect(error) {
+        val message = error
+        if (message != null && (update == null || message == R.string.update_busy)) {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            error = null
+        }
     }
     if (opened && update != null) {
         UpdateSheet(
             update, progress, ready != null, context.packageManager.canRequestPackageInstalls(), error,
-            confirm = action,
+            cellular = cellular, confirm = action,
             dismiss = {
                 if (job != null) {
                     job?.cancel()
@@ -184,6 +200,7 @@ internal fun UpdateSheet(
     ready: Boolean,
     allowed: Boolean,
     error: Int?,
+    cellular: Boolean = false,
     confirm: () -> Unit,
     dismiss: () -> Unit,
 ) {
@@ -192,6 +209,7 @@ internal fun UpdateSheet(
     val primary = when {
         ready && !allowed -> R.string.update_allow
         ready -> R.string.update_ready
+        cellular -> R.string.update_data
         error != null -> R.string.retry
         else -> R.string.update_download
     }
@@ -213,7 +231,7 @@ internal fun UpdateSheet(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(stringResource(R.string.update_title), color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                    Text("Preview #${BuildConfig.VERSION_CODE}  →  #${asset.code}   ·   $size", color = Muted, fontSize = 14.sp)
+                    Text("${BuildConfig.VERSION_NAME}  →  ${asset.version}   ·   $size", color = Muted, fontSize = 14.sp)
                 }
             }
             Column(
@@ -230,8 +248,8 @@ internal fun UpdateSheet(
             if (error != null) {
                 Text(stringResource(error), color = Orange, fontSize = 14.sp)
             }
-            if (ready && error == null) {
-                Text(stringResource(if (allowed) { R.string.update_verified } else { R.string.update_permission }), color = Muted)
+            if (ready && !allowed && error == null) {
+                Text(stringResource(R.string.update_permission), color = Muted)
             }
             Crossfade(targetState = downloading, label = "previewTransfer") { active ->
                 Row(
@@ -254,7 +272,12 @@ internal fun UpdateSheet(
                             onClick = confirm, enabled = !downloading, modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = Orange, contentColor = Ink),
                         ) {
-                            Text(stringResource(primary), fontWeight = FontWeight.SemiBold)
+                            val title = if (primary == R.string.update_data) {
+                                stringResource(primary, size)
+                            } else {
+                                stringResource(primary)
+                            }
+                            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
