@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import dev.waveflow.offline.Connection
 import dev.waveflow.offline.canDownload
+import java.io.Closeable
 import java.io.IOException
 import java.net.Proxy
 import java.net.UnknownHostException
@@ -27,7 +28,8 @@ internal class WifiSession(
     private val client: OkHttpClient,
     private val networkError: Int,
     private val allowed: () -> Boolean,
-) {
+) : Closeable {
+    var unregister: (() -> Unit)? = null
     @Volatile private var stopped = false
     @Volatile private var active: Call? = null
 
@@ -36,6 +38,25 @@ internal class WifiSession(
         stopped = true
         active?.cancel()
         client.dispatcher.cancelAll()
+    }
+
+    /** 文件描述符释放或传输完成后注销网络回调，重复关闭不会重复注销。 */
+    @Synchronized
+    override fun close() {
+        cancel()
+        unregister?.invoke()
+        unregister = null
+        client.connectionPool.evictAll()
+    }
+
+    /** 在线读取在独立文件线程执行，保留当前请求以便退出时打断阻塞。 */
+    fun openRange(request: Request): Response {
+        val call = mediaCall(request)
+        active = call
+        if (stopped || !allowed()) {
+            throw DownloadError(networkError)
+        }
+        return call.execute()
     }
 
     /** 切网后即使原网络恢复，也不能继续使用已经中止的会话。 */
@@ -144,6 +165,29 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
         permitted: (NetworkCapabilities) -> Boolean,
         block: suspend (WifiSession) -> Result,
     ): Result = coroutineScope {
+        val session = openSession(network, networkError, permitted)
+        val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                session.cancel()
+            }
+        }
+        try {
+            session.checkNetwork()
+            block(session)
+        } finally {
+            cancellation.cancel()
+            session.close()
+        }
+    }
+
+    /** 由下载协程或在线文件持有会话，两个入口共用地址策略与切网保护。 */
+    fun openSession(
+        network: Network,
+        networkError: Int = R.string.network_changed,
+        permitted: (NetworkCapabilities) -> Boolean = { true },
+    ): WifiSession {
         val client = OkHttpClient.Builder()
             .socketFactory(network.socketFactory)
             .dns(object : Dns {
@@ -174,20 +218,7 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
             }
         }
         manager.registerDefaultNetworkCallback(callback)
-        val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                session.cancel()
-            }
-        }
-        try {
-            session.checkNetwork()
-            block(session)
-        } finally {
-            cancellation.cancel()
-            manager.unregisterNetworkCallback(callback)
-            client.connectionPool.evictAll()
-        }
+        session.unregister = { manager.unregisterNetworkCallback(callback) }
+        return session
     }
 }

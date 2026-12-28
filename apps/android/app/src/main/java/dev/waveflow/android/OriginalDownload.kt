@@ -34,6 +34,15 @@ internal fun downloadId(owner: String, item: String, version: String): String {
     return UUID.nameUUIDFromBytes(identity.toByteArray()).toString()
 }
 
+/** 容量查询、在线读取和下载共用同源授权头，禁止透明压缩改变字节偏移。 */
+internal fun TransferRequest.originalRequest(): Request.Builder {
+    val request = Request.Builder().url(address)
+    for ((key, value) in headers) {
+        request.header(key, value)
+    }
+    return request.header("Accept-Encoding", "identity")
+}
+
 internal class OriginalDownload(context: WaveFlowApp, private val library: VideoLibrary) {
     val transport = WifiTransfer(context)
     private val directory = File(context.filesDir, "downloads")
@@ -176,18 +185,9 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         return size
     }
 
-    /** 容量查询与实际下载使用相同的授权头，禁止透明压缩影响字节偏移。 */
-    private fun request(source: TransferRequest): Request.Builder {
-        val request = Request.Builder().url(source.address)
-        for ((key, value) in source.headers) {
-            request.header(key, value)
-        }
-        return request.header("Accept-Encoding", "identity")
-    }
-
     /** 飞牛可能对 HEAD 返回网页大小；只按需取第一个字节，不写入下载目录。 */
     suspend fun measure(source: TransferRequest, network: Network): Long? = withContext(Dispatchers.IO) {
-        val probe = request(source).header("Range", "bytes=0-0").build()
+        val probe = source.originalRequest().header("Range", "bytes=0-0").build()
         transport.execute(network, probe) { response ->
             val body = response.body ?: return@execute null
             val type = body.contentType()
@@ -239,7 +239,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         val checkpoint = DownloadCheckpoint(
             media, offset, checkpoints.getLong("bytes:$name", -1), checkpoints.getString("etag:$name", null),
         )
-        val request = request(source)
+        val request = source.originalRequest()
         if (offset > 0) {
             val resume = checkpoint.resumeRequest(media, offset) ?: throw DownloadError(R.string.changed)
             request.header("Range", resume.range).header("If-Range", resume.ifRange)

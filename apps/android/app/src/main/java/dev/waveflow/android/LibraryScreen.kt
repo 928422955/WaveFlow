@@ -112,6 +112,7 @@ internal fun LibraryScreen(
     opening: Boolean,
     source: MediaSource,
     onPlay: (Video) -> Unit,
+    onStream: (OnlineMovie) -> Unit,
     onFavorite: (Video) -> Unit,
     onRemove: (Video) -> Unit,
     onAdd: () -> Unit,
@@ -150,6 +151,13 @@ internal fun LibraryScreen(
             choosing = true
         }
     }
+    val openServer = rememberServerAccess(source) { server ->
+        choosing = false
+        source.switchTo(server)
+        browsing = true
+    }
+    val showServers = !source.offline && source.servers.isNotEmpty()
+    val shelf: @Composable () -> Unit = { ServerShelf(source, addMedia, openServer) }
     val openSettings = {
         snack.currentSnackbarData?.dismiss()
         browsing = false
@@ -196,9 +204,9 @@ internal fun LibraryScreen(
             label = "library-page",
         ) { destination ->
             when (destination) {
-                Page.BROWSE -> MediaSourceScreen(source, { browsing = false }, openSettings, queued)
+                Page.BROWSE -> MediaSourceScreen(source, { browsing = false }, openSettings, queued, onPlay, onStream)
                 Page.SETTINGS -> SettingsScreen(source, videos, !opening, { settings = false }) {
-                    if (source.folder == null) {
+                    if (source.folder == null || source.servers.isNotEmpty()) {
                         choosing = true
                     } else {
                         browsing = true
@@ -245,10 +253,10 @@ internal fun LibraryScreen(
                                 Column(Modifier.fillMaxSize()) {
                                     when (section) {
                                         Tab.HOME -> {
-                                            if (videos.isEmpty()) {
-                                                EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
-                                            } else {
-                                                Home(videos, onPlay, show, quick, browse)
+                                            when {
+                                                videos.isNotEmpty() -> Home(videos, onPlay, show, quick, browse, shelf.takeIf { showServers })
+                                                showServers -> shelf()
+                                                else -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
                                             }
                                         }
                                         Tab.LIBRARY -> {
@@ -306,12 +314,12 @@ internal fun LibraryScreen(
         }
         menu?.let { QuickActions(it, { menu = null }, onPlay, onFavorite, show) }
         if (choosing) {
-            ProviderSheet(source, { choosing = false }) { type ->
+            ProviderSheet(source, { choosing = false }, openServer) { type ->
                 choosing = false
                 if (type == Provider.LOCAL) {
                     onAdd()
                 } else {
-                    if (type != source.provider) {
+                    if (type != source.provider || source.selectedServer != null) {
                         source.disconnect()
                         source.choose(type)
                     }

@@ -1,5 +1,8 @@
 package dev.waveflow.android
 
+import android.os.Build
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -7,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,7 +29,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -116,24 +120,41 @@ internal fun SourcePosters(source: MediaSource, folder: Folder) {
     }
 }
 
-/** 原片选择页保留影片上下文，缺少简介和图片时不占用额外高度。 */
+/** 详情共用一次海报请求，背景淡入不改变布局；无海报的文件直接显示操作。 */
 @Composable
 internal fun SourcePreview(source: MediaSource, entry: LibraryEntry) {
     val info = entry.info()
-    if (info.tag.isEmpty() && info.summary.isEmpty() && info.overview.isBlank()) {
-        return
+    if (info.tag.isNotEmpty()) {
+        val poster by produceState<ImageBitmap?>(null, entry.key, info.tag) {
+            value = source.poster(entry)?.asImageBitmap()
+        }
+        val bitmap = poster
+        val reveal by animateFloatAsState(if (bitmap != null) { 1f } else { 0f }, tween(240), label = "cover")
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null && Build.VERSION.SDK_INT >= 31) {
+                Image(bitmap, null, Modifier.matchParentSize().blur(28.dp), contentScale = ContentScale.Crop, alpha = 0.46f)
+            }
+            Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Ink))))
+            Box(
+                Modifier.padding(vertical = 18.dp).width(164.dp).aspectRatio(2f / 3)
+                    .graphicsLayer {
+                        scaleX = 0.93f + 0.07f * reveal
+                        scaleY = scaleX
+                    }.clip(RoundedCornerShape(14.dp)).background(Panel),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (bitmap == null) {
+                    Icon(painterResource(R.drawable.ic_clapperboard), null, Modifier.size(34.dp), Muted)
+                } else {
+                    Image(bitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = reveal)
+                }
+            }
+        }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (info.tag.isNotEmpty()) {
-            SourceImage(source, entry, Modifier.width(96.dp).aspectRatio(2f / 3))
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (info.summary.isNotBlank()) {
-                Text(info.summary, color = Orange, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            }
-            if (info.overview.isNotBlank()) {
-                Text(info.overview, color = Muted, lineHeight = 21.sp, maxLines = 5, overflow = TextOverflow.Ellipsis)
-            }
-        }
+    if (info.summary.isNotBlank()) {
+        Text(info.summary, color = Orange, fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }
 }

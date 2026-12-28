@@ -7,12 +7,14 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -32,6 +34,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -59,10 +66,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.waveflow.offline.StorageEstimate
 import dev.waveflow.offline.estimateStorage
+import uniffi.waveflow_mobile.Original
 
 /** 通知权限不影响下载；仅对本次请求所在的蜂窝网络询问是否继续。 */
 @Composable
-private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
+private fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Unit) -> Unit {
     val context = LocalContext.current
     val manager = remember { context.getSystemService(ConnectivityManager::class.java) }
     var pending by remember { mutableStateOf<((Network?) -> Unit)?>(null) }
@@ -84,7 +92,7 @@ private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
         }
         AlertDialog(
             onDismissRequest = cancel,
-            title = { Text(stringResource(R.string.cellular_title)) },
+            title = { Text(stringResource(if (playing) { R.string.cellular_play } else { R.string.cellular_title })) },
             dismissButton = {
                 TextButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
             },
@@ -93,7 +101,7 @@ private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
                     val action = pending
                     cancel()
                     action?.invoke(network)
-                }) { Text(stringResource(R.string.cellular_confirm)) }
+                }) { Text(stringResource(if (playing) { R.string.play } else { R.string.cellular_confirm })) }
             },
         )
     }
@@ -102,7 +110,7 @@ private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
     }
     return { action ->
         pending = action
-        if (Build.VERSION.SDK_INT >= 33 &&
+        if (!playing && Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -114,10 +122,13 @@ private fun rememberDownloadAction(): ((Network?) -> Unit) -> Unit {
 
 /** 服务端内容只在用户进入来源后请求，不进入离线首页的加载流程。 */
 @Composable
-internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit) {
+internal fun MediaSourceScreen(
+    source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
+    play: (Video) -> Unit, stream: (OnlineMovie) -> Unit,
+) {
     val type = source.provider ?: return
     val folder = source.folder
-    val begin = rememberDownloadAction()
+    val begin = rememberTransferAction()
     val editions = source.editions
     val batch = source.batch
     var choosing by remember(folder) { mutableStateOf(false) }
@@ -171,7 +182,10 @@ internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads:
             }
         }
         when {
-            folder == null -> SourceLogin(source, type)
+            folder == null && source.loading && source.selectedServer != null -> {
+                Text(source.selectedServer?.label.orEmpty(), Modifier.padding(20.dp), Muted)
+            }
+            folder == null -> key(type) { SourceLogin(source, type) }
             batch != null -> BatchVersions(source, batch) { choices ->
                 begin {
                     source.selectBatch(choices, it)
@@ -179,31 +193,22 @@ internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads:
                 }
             }
             editions != null -> {
-                LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item { SourcePreview(source, editions.video) }
-                    item {
-                        if (source.mediaServer) {
-                            Text(stringResource(R.string.originals), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                        }
-                        if (source.running) {
-                            Text(stringResource(R.string.download_busy), color = Muted)
-                        }
-                        StorageOptions(source)
-                        if (editions.remaining.values.any { it == null }) {
-                            TextButton(onClick = { source.checkSizes() }, enabled = !source.loading && !source.running) {
-                                Text(stringResource(R.string.check_size))
-                            }
-                        }
+                var options by remember(editions.video.key) { mutableStateOf(false) }
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    SourcePreview(source, editions.video)
+                    PlayOriginal(source, editions, play, stream) { options = true }
+                    if (editions.video.overview.isNotBlank()) {
+                        Text(editions.video.overview, color = Muted, lineHeight = 23.sp)
                     }
-                    items(editions.versions) { version ->
-                        val estimate = estimateStorage(listOf(editions.remaining[version.id]))
-                        val allowed = !source.loading && !source.running && !source.restoring && estimate.fits(source.available) &&
-                            (estimate.incomplete || estimate.knownBytes > 0)
-                        SourceRow(version.title, estimate.label(source.available), R.drawable.ic_download, allowed) {
-                            begin {
-                                source.select(version, it)
-                                queued()
-                            }
+                }
+                if (options) {
+                    DownloadOptions(source, editions, { options = false }) { version ->
+                        begin {
+                            source.select(version, it)
+                            queued()
                         }
                     }
                 }
@@ -263,11 +268,111 @@ private fun StorageEstimate.label(available: Long): String {
     }
 }
 
+/** 单版本直接播放，多版本优先已下载副本，可独立选择网络版本，不影响下载选项。 */
+@Composable
+private fun PlayOriginal(
+    source: MediaSource, editions: Editions, play: (Video) -> Unit, stream: (OnlineMovie) -> Unit, download: () -> Unit,
+) {
+    val versions = editions.versions
+    var chosen by remember(editions.video.key) { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val version = versions.find { it.id == chosen }
+        ?: versions.firstOrNull { source.localVersion(it) != null }
+        ?: versions.first()
+    val copy = source.localVersion(version)
+    val start = rememberTransferAction(playing = true)
+    val title = stringResource(if (copy != null) { R.string.play_local } else { R.string.stream_original })
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button(
+            enabled = !source.loading,
+            modifier = Modifier.weight(1f),
+            onClick = {
+                if (copy != null) {
+                    play(copy)
+                } else {
+                    start { source.play(version, it, play, stream) }
+                }
+            },
+        ) {
+            Icon(painterResource(R.drawable.ic_play), null, Modifier.size(20.dp))
+            val label = if (versions.size > 1) { "$title · ${version.title}" } else { title }
+            Text(label, Modifier.padding(start = 8.dp, top = 5.dp, bottom = 5.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (versions.size > 1) {
+            Box {
+                RoundIcon(R.drawable.ic_down, R.string.play_edition, !source.loading) { menu = true }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Panel) {
+                    for (option in versions) {
+                        DropdownMenuItem(
+                            text = {
+                                val color = if (option.id == version.id) { Orange } else { Color.White }
+                                Text(option.title, color = color)
+                            },
+                            trailingIcon = {
+                                if (source.localVersion(option) != null) {
+                                    Icon(painterResource(R.drawable.ic_check), stringResource(R.string.downloaded), tint = Orange)
+                                }
+                            },
+                            onClick = {
+                                chosen = option.id
+                                menu = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        if (versions.all { source.localVersion(it) != null }) {
+            Icon(painterResource(R.drawable.ic_check), stringResource(R.string.downloaded), Modifier.size(28.dp), Orange)
+        } else {
+            RoundIcon(R.drawable.ic_download, R.string.originals, !source.loading, download)
+        }
+    }
+}
+
+/** 下载前按需展开版本与字幕，空间不足不影响在线观看。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DownloadOptions(source: MediaSource, editions: Editions, dismiss: () -> Unit, download: (Original) -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Ink,
+    ) {
+        LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Text(stringResource(R.string.originals), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                if (source.loading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (source.running) {
+                    Text(stringResource(R.string.download_busy), color = Muted)
+                }
+                source.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+            }
+            items(editions.versions) { version ->
+                val estimate = estimateStorage(listOf(editions.remaining[version.id]))
+                val allowed = !source.loading && !source.running && !source.restoring && estimate.fits(source.available) &&
+                    (estimate.incomplete || estimate.knownBytes > 0)
+                SourceRow(version.title, estimate.label(source.available), R.drawable.ic_download, allowed) {
+                    download(version)
+                }
+            }
+            item {
+                if (editions.remaining.values.any { it == null }) {
+                    TextButton(onClick = { source.checkSizes() }, enabled = !source.loading && !source.running) {
+                        Text(stringResource(R.string.check_size))
+                    }
+                }
+                StorageOptions(source)
+            }
+        }
+    }
+}
+
 /** 字幕选项随本次任务保存，暂停恢复不受后续选片设置影响。 */
 @Composable
 private fun StorageOptions(source: MediaSource) {
-    val free = Formatter.formatFileSize(LocalContext.current, source.available)
-    Text(stringResource(R.string.space_free, free), Modifier.padding(vertical = 8.dp), Muted)
     if (source.mediaServer) {
         ChoiceRow(stringResource(R.string.include_captions), source.captions, true) { source.captions = !source.captions }
     }
@@ -329,11 +434,45 @@ private fun ChoiceRow(title: String, checked: Boolean, enabled: Boolean, click: 
     }
 }
 
-/** 账号和密码只存在于当前表单，不进入可保存的 Compose 状态。 */
+/** 只有连接本地地址才申请局域网权限，已保存的服务器也必须检查授权是否被收回。 */
+@Composable
+internal fun rememberServerAccess(source: MediaSource, open: (SavedServer) -> Unit): (SavedServer) -> Unit {
+    val context = LocalContext.current
+    var pending by remember { mutableStateOf<SavedServer?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        val server = pending
+        pending = null
+        if (allowed && server != null && !source.offline) {
+            open(server)
+        }
+        if (!allowed) {
+            Toast.makeText(context, R.string.local_permission, Toast.LENGTH_SHORT).show()
+        }
+    }
+    return { server ->
+        val host = mediaAddress(server.address, server.type)?.host
+        if (needsLocalAccess(host) && Build.VERSION.SDK_INT >= 37 &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pending = server
+            permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else {
+            open(server)
+        }
+    }
+}
+
+/** 数字内网地址、本地主机名和 mDNS 地址均可能需要局域网授权。 */
+private fun needsLocalAccess(host: String?): Boolean =
+    host != null && (localAddress(host) || host.endsWith(".local") || '.' !in host)
+
+/** 密码只存在于当前表单；恢复失败时预填原地址和用户名。 */
 @Composable
 private fun SourceLogin(source: MediaSource, type: Provider) {
-    var address by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
+    val saved = source.selectedServer
+    var address by remember { mutableStateOf(saved?.address.orEmpty()) }
+    var username by remember { mutableStateOf(saved?.username.orEmpty()) }
+    var keep by remember { mutableStateOf(saved != null) }
     var password by remember { mutableStateOf("") }
     var denied by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }
@@ -351,7 +490,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
         if (requestedDiscovery) {
             discovering = true
         } else {
-            source.connect(address, username, password)
+            source.connect(address, username, password, keep)
             password = ""
         }
     }
@@ -367,7 +506,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
     val start: (Boolean) -> Unit = { discover ->
         focus.clearFocus()
         requestedDiscovery = discover
-        val local = url?.host?.let { localAddress(it) || it.endsWith(".local") || '.' !in it } == true
+        val local = needsLocalAccess(url?.host)
         if ((discover || local) && Build.VERSION.SDK_INT >= 37 &&
             context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -425,6 +564,9 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             )
         }
+        if (type.mediaServer) {
+            ChoiceRow(stringResource(R.string.remember_login), keep, !source.loading) { keep = !keep }
+        }
         if (denied) {
             Text(stringResource(R.string.local_permission), color = MaterialTheme.colorScheme.error)
         }
@@ -463,7 +605,7 @@ internal fun SourceRow(title: String, detail: String, icon: Int, enabled: Boolea
 @Composable
 internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
-    val begin = rememberDownloadAction()
+    val begin = rememberTransferAction()
     val matches = source.matches(task)
     val idle = !source.running && !source.restoring && !source.removing
     Column(

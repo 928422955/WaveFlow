@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.system.Os
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -23,6 +24,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import uniffi.waveflow_mobile.connectSource
 
 @SdkSuppress(minSdkVersion = 37, maxSdkVersion = 37)
 class ProviderTest {
@@ -100,6 +102,95 @@ class ProviderTest {
         }
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         return server
+    }
+
+    /** 只用回环服务器验证重启后读取、同类服务器隔离、免密恢复和单独移除。 */
+    @Test
+    fun savedServersStaySeparate() = runBlocking {
+        val app = screen.activity.application as WaveFlowApp
+        val store = SavedServers(app)
+        val saved = mutableListOf<SavedServer>()
+        try {
+            server(Provider.EMBY).use { first ->
+                server(Provider.EMBY).use { second ->
+                    for (service in listOf(first, second)) {
+                        val address = "http://127.0.0.1:${service.port}/"
+                        val library = connectSource("emby", address, "tester", "sample")
+                        try {
+                            saved.add(requireNotNull(store.save(Provider.EMBY, address, "tester", library)))
+                        } finally {
+                            library.close()
+                        }
+                    }
+                    val restored = SavedServers(app)
+                    assertTrue(saved.first().id != saved.last().id)
+                    assertTrue(restored.list().containsAll(saved))
+                    assertEquals(1, first.requestCount)
+                    val library = restored.restore(saved.first())
+                    try {
+                        assertEquals("Sample.mp4", library.children("").single().name)
+                    } finally {
+                        library.close()
+                    }
+                    assertEquals(2, first.requestCount)
+                    assertEquals(1, second.requestCount)
+                    restored.remove(saved.first())
+                    val remaining = restored.list()
+                    assertTrue(saved.first() !in remaining && saved.last() in remaining)
+                }
+            }
+        } finally {
+            saved.forEach(store::remove)
+        }
+    }
+
+    /** 通过系统文件描述符跨段跳读，校验首尾、反向跳转和服务端忽略 Range 时的拒绝行为。 */
+    @Test
+    fun streamOriginalByDescriptor() = runBlocking {
+        val app = screen.activity.application as WaveFlowApp
+        val transfer = WifiTransfer(app)
+        val network = transfer.currentNetwork()
+        val size = 5 * 1024 * 1024
+        val payload = ByteArray(size) { (it % 251).toByte() }
+        MockWebServer().use { service ->
+            service.dispatcher = object : Dispatcher() {
+                /** 仅响应指定区间，不允许播放器请求整部影片。 */
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
+                    val start = range.substringAfter('=').substringBefore('-').toInt()
+                    val end = minOf(range.substringAfter('-').toInt(), size - 1)
+                    return MockResponse().setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $start-$end/$size")
+                        .setHeader("ETag", "\"one\"")
+                        .setBody(Buffer().write(payload, start, end - start + 1))
+                }
+            }
+            service.start(InetAddress.getByName("127.0.0.1"), 0)
+            val address = "http://127.0.0.1:${service.port}/Sample.mp4"
+            val library = connectSource("http", address, "", "")
+            try {
+                val request = library.transfer("stream", "file")
+                val movie = OnlineMovie(app.library.copyUri("fixture"), "Sample", 0, network, request)
+                val input = OnlineFile(movie, transfer.openSession(network))
+                input.open(app).use { file ->
+                    assertEquals(size.toLong(), file.statSize)
+                    for (offset in listOf(0, 2097150, size - 1024, 9876)) {
+                        val result = ByteArray(1024)
+                        assertEquals(result.size, Os.pread(file.fileDescriptor, result, 0, result.size, offset.toLong()))
+                        assertArrayEquals(payload.copyOfRange(offset, offset + result.size), result)
+                    }
+                }
+                service.dispatcher = object : Dispatcher() {
+                    /** 模拟不支持随机读取的服务器。 */
+                    override fun dispatch(request: RecordedRequest) = MockResponse().setBody("whole file")
+                }
+                val refused = OnlineFile(movie, transfer.openSession(network))
+                val error = runCatching { refused.open(app).close() }.exceptionOrNull()
+                assertTrue(error is DownloadError && error.label == R.string.stream_unavailable)
+            } finally {
+                library.close()
+            }
+        }
     }
 
     /** 从底部面板进入各来源，验证表单、目录、原片选择、下载字节和隔离清理。 */

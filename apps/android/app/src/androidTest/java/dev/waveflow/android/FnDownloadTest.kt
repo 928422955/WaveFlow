@@ -517,6 +517,7 @@ class FnDownloadTest {
             click(title)
             screen.waitUntil(8_000) { screen.onAllNodesWithText("Film overview").fetchSemanticsNodes().isNotEmpty() }
             assertEquals(beforeSearch + 2, service.requestCount)
+            screen.onNodeWithContentDescription(context.getString(R.string.originals)).performClick()
             screen.waitUntil(10_000) { screen.onAllNodesWithText("#2 Large").fetchSemanticsNodes().isNotEmpty() }
             screen.onNodeWithText("#2 Large").assertIsNotEnabled()
             screen.onNodeWithText(context.getString(R.string.space_low)).assertExists()

@@ -88,7 +88,6 @@
     <string name="sync_progress">同步觀看進度（%1$d）</string>
     <string name="sync_local">%1$d 筆記錄僅保留在本機，伺服器進度已變更或無法核實。</string>
     <string name="sync_done">觀看進度已同步</string>
-    <string name="space_free">本機可用 %1$s</string>
     <string name="space_needed">需下載 %1$s</string>
     <string name="space_unknown">大小未知</string>
     <string name="space_partial">至少 %1$s · 部分大小未知</string>
@@ -177,4 +176,16 @@
     <string name="cache_cleared">已清理 %1$s</string>
     <string name="cache_failed">部分快取未能清理</string>
     <string name="cache_safe">不會刪除已下載的影片、封面和字幕</string>
+    <string name="stream_original">線上播放</string>
+    <string name="play_local">播放本機副本</string>
+    <string name="play_edition">播放版本</string>
+    <string name="cellular_play">使用行動數據播放？</string>
+    <string name="stream_stopped">播放中斷，請返回重試</string>
+    <string name="stream_unavailable">這個來源不支援原檔串流，請下載後播放</string>
+    <string name="remember_login">保持登入</string>
+    <string name="my_servers">我的伺服器</string>
+    <string name="remove_server">移除伺服器</string>
+    <string name="remove_server_hint">移除登入資訊，保留已下載的影片。</string>
+    <string name="server_expired">請重新登入</string>
+    <string name="save_login_failed">已連線，登入狀態未能儲存</string>
 </resources>

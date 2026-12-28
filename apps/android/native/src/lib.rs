@@ -127,6 +127,22 @@ pub async fn connect_source(
     Ok(Arc::new(MediaLibrary { source, secret }))
 }
 
+/// 只接受 Android 解密后的媒体会话，保留登录时的设备标识。
+#[uniffi::export]
+pub fn restore_source(
+    provider: String,
+    address: String,
+    session: String,
+) -> Result<Arc<MediaLibrary>, MediaError> {
+    let (source, secret): (Source, String) =
+        serde_json::from_str(&session).map_err(|_| MediaError::Invalid)?;
+    sources::validate_session(&source, &provider, &address)?;
+    if secret.is_empty() {
+        return Err(MediaError::Invalid);
+    }
+    Ok(Arc::new(MediaLibrary { source, secret }))
+}
+
 /// 指定文件版本必须仍存在且确实被选中，不能接受在线播放的首版本回退。
 fn ensure_version(versions: &[Version], requested: &str) -> Result<(), MediaError> {
     if requested.is_empty()
@@ -240,6 +256,14 @@ impl MediaLibrary {
 
 #[uniffi::export]
 impl MediaLibrary {
+    /// 仅允许媒体服务器令牌交给系统密钥库加密，不导出 WebDAV 基本认证。
+    pub fn session_data(&self) -> Result<String, MediaError> {
+        if !self.source.kind.is_media_server() || self.secret.is_empty() {
+            return Err(MediaError::Invalid);
+        }
+        serde_json::to_string(&(&self.source, &self.secret)).map_err(|_| MediaError::Invalid)
+    }
+
     /// 仅用于本机计算任务标识，重登后先匹配来源和账号再解析原片。
     pub fn download_scope(&self) -> String {
         format!("{}\0{}", self.scope_server(), self.source.account)
@@ -414,6 +438,33 @@ impl MediaLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 恢复保留原设备和账号；不得跨协议、跨主机或导出基本认证信息。
+    #[test]
+    fn restore_only_matching_media_sessions() {
+        let address = "https://example.org/media/";
+        let mut library = MediaLibrary {
+            source: Source {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "emby".into(),
+                kind: Kind::Emby,
+                endpoint: address.into(),
+                account: "user1".into(),
+                secured: true,
+            },
+            secret: "fixture".into(),
+        };
+        let data = library.session_data().unwrap();
+        let first = restore_source("emby".into(), address.into(), data.clone()).unwrap();
+        assert_eq!(first.download_scope(), library.download_scope());
+        assert_eq!(first.source.id, library.source.id);
+        assert!(restore_source("fn".into(), address.into(), data.clone()).is_err());
+        assert!(restore_source("emby".into(), "https://other.org/".into(), data).is_err());
+        library.source.account = "user2".into();
+        assert_ne!(first.download_scope(), library.download_scope());
+        library.source.kind = Kind::Dav;
+        assert!(library.session_data().is_err());
+    }
 
     /// 主动回退可同步，异端快进、同秒更新和换版必须阻止。
     #[test]

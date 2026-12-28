@@ -1,20 +1,20 @@
 {
   "zh": [
-    "飞牛影视、Emby 和 Jellyfin 支持查找局域网设备，点选即可填入地址",
-    "记住最近使用的服务器，支持直接填写内网 IP",
-    "Android 和 Windows 使用同一个发行版本",
-    "新增存储管理和缓存清理，下载使用蜂窝网络时可确认继续"
+    "首页可切换已保存的飞牛影视、Emby 和 Jellyfin 服务器，登录时可选「保持登录」",
+    "影片详情支持直接播放原片，优先使用已下载版本，在线和离线共用本机断点",
+    "点下载图标再选版本和字幕，空间不足不影响在线播放",
+    "使用蜂窝网络播放或下载前分别确认，Wi-Fi 和热点不提示"
   ],
   "zh-Hant": [
-    "飛牛影視、Emby 和 Jellyfin 支援尋找區域網路裝置，點選即可填入位址",
-    "記住最近使用的伺服器，支援直接填寫內網 IP",
-    "Android 和 Windows 使用同一個發行版本",
-    "新增儲存空間管理和快取清理，使用行動數據下載時可確認繼續"
+    "首頁可切換已儲存的飛牛影視、Emby 和 Jellyfin 伺服器，登入時可選「保持登入」",
+    "影片詳情支援直接播放原片，優先使用已下載版本，線上和離線共用本機播放進度",
+    "點下載圖示再選版本和字幕，空間不足不影響線上播放",
+    "使用行動數據播放或下載前分別確認，Wi-Fi 和熱點不提示"
   ],
   "en": [
-    "Find nearby FN Media, Emby and Jellyfin servers and tap to fill in the address",
-    "Reuse recent servers or enter a private IP address without a URL scheme",
-    "Android and Windows share the same release version",
-    "Manage storage and clear cache. Confirm downloads over mobile data."
+    "Stay signed in and switch between saved FN Media, Emby and Jellyfin servers from Home.",
+    "Play originals directly. Downloads take priority and share playback progress with the same online version.",
+    "Choose versions and subtitles from the download sheet. Low storage does not block streaming.",
+    "Streaming and downloads ask separately before using cellular data. Wi-Fi and hotspots need no confirmation."
   ]
 }

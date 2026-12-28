@@ -141,7 +141,8 @@ internal fun Playback(
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
         }
         if (player.failed) {
-            Text(stringResource(R.string.cannot_open), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
+            val message = if (player.online) { R.string.stream_stopped } else { R.string.cannot_open }
+            Text(stringResource(message), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
         }
         val shown = panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
         BoxWithConstraints(Modifier.fillMaxSize().displayCutoutPadding()) {
@@ -278,10 +279,13 @@ private fun PlayerHeader(player: LocalPlayer, title: String, landscape: Boolean,
         IconButton(onClick = back) {
             Icon(painterResource(R.drawable.ic_down), stringResource(R.string.back), Modifier.size(26.dp), Color.White)
         }
-        Text(
-            title, Modifier.weight(1f).padding(horizontal = 8.dp), Color.White, fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
+        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+            Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (player.online) {
+                Text(stringResource(R.string.stream_original), color = Color.White.copy(alpha = 0.74f), fontSize = 12.sp)
+            }
+        }
         Row(Modifier.background(Color.White.copy(alpha = 0.12f), CircleShape), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { player.toggleCrop(); touched() }) {
                 val fit = if (player.cropped) { R.string.fit } else { R.string.fill }

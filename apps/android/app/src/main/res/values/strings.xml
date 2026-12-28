@@ -88,7 +88,6 @@
     <string name="sync_progress">Sync watch progress (%1$d)</string>
     <string name="sync_local">Kept on this device: %1$d. Server progress changed or could not be verified.</string>
     <string name="sync_done">Watch progress synced</string>
-    <string name="space_free">%1$s available</string>
     <string name="space_needed">Download size: %1$s</string>
     <string name="space_unknown">Size unknown</string>
     <string name="space_partial">At least %1$s · some sizes unknown</string>
@@ -177,4 +176,16 @@
     <string name="cache_cleared">Cleared %1$s</string>
     <string name="cache_failed">Some files could not be cleared</string>
     <string name="cache_safe">Keeps downloaded videos, artwork and subtitles</string>
+    <string name="stream_original">Play online</string>
+    <string name="play_local">Play download</string>
+    <string name="play_edition">Playback version</string>
+    <string name="cellular_play">Play using mobile data?</string>
+    <string name="stream_stopped">Playback interrupted. Go back and retry.</string>
+    <string name="stream_unavailable">This server cannot stream the original. Download it to play.</string>
+    <string name="remember_login">Stay signed in</string>
+    <string name="my_servers">My servers</string>
+    <string name="remove_server">Remove server</string>
+    <string name="remove_server_hint">Removes the saved sign-in. Downloads stay on this device.</string>
+    <string name="server_expired">Sign in again to continue.</string>
+    <string name="save_login_failed">Connected, but could not save sign-in.</string>
 </resources>

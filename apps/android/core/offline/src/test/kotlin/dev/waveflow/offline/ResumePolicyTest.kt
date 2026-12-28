@@ -29,6 +29,30 @@ class ResumePolicyTest {
         }
     }
 
+    /** 在线观看允许服务器缩短单段，但不能忽略范围、截断、压缩或在拖动时更换文件。 */
+    @Test
+    fun validatesPlaybackSegmentsAcrossSeeks() {
+        val offset = checkpoint.savedBytes
+        val end = checkpoint.totalBytes - 1
+        val tag = checkpoint.entityTag
+        assertEquals(PlaybackRange(end, end + 1, tag), response.playbackRange(offset, end, null, null))
+        val short = response.copy(contentRange = "bytes 0-9/5000000000", contentLength = 10)
+        assertEquals(PlaybackRange(9, end + 1, tag), short.playbackRange(0, 1023, end + 1, tag))
+        assertNull(short.playbackRange(0, 8, end + 1, tag))
+        assertNull(short.playbackRange(1, 10, end + 1, tag))
+        assertNull(short.playbackRange(0, 10, end, tag))
+        for (invalid in listOf(
+            response.copy(status = 200),
+            response.copy(contentLength = 1),
+            response.copy(contentEncoding = "gzip"),
+            response.copy(entityTag = null),
+            response.copy(entityTag = "\"changed\""),
+            response.copy(contentRange = "bytes 4294967296-4999999999/9223372036854775808"),
+        )) {
+            assertNull(invalid.playbackRange(offset, end, end + 1, tag))
+        }
+    }
+
     /** 大文件偏移量不能截为 32 位；服务端分段返回时不提前标记完成。 */
     @Test
     fun acceptsValidatedRangesAboveFourGiB() {

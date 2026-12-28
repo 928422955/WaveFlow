@@ -40,6 +40,10 @@ internal class VideoLibrary(context: Context) {
     private val history = context.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
     private val covers = File(context.filesDir, "covers")
     private val downloads = File(context.filesDir, "downloads")
+
+    /** 同一原片在线播放和下载后共用本机断点；仅生成标识，不会创建或打开文件。 */
+    fun copyUri(id: String): Uri = Uri.fromFile(File(downloads, id))
+
     val captions = LocalCaptions(context)
 
     /** 已登记的副本按入库时的真实字节数核对，旧索引仅兼容非空文件。 */
@@ -214,7 +218,7 @@ internal class VideoLibrary(context: Context) {
         val item = history.getString("item:$uri", null) ?: return null
         val version = history.getString("version:$uri", null) ?: return null
         val id = downloadId(owner, item, version)
-        if (uri != Uri.fromFile(File(downloads, id))) {
+        if (uri != copyUri(id)) {
             return null
         }
         return CopyKey(id, item, version)

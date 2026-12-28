@@ -34,6 +34,8 @@ internal class LocalPlayer(
     val uri: Uri,
     private val descriptor: ParcelFileDescriptor,
     private val captions: List<File>,
+    private val stream: OnlineFile? = null,
+    resumeAt: Int = 0,
 ) : SurfaceHolder.Callback, MPVLib.EventObserver, Closeable {
     private val main = Handler(Looper.getMainLooper())
     private val history = context.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
@@ -48,7 +50,8 @@ internal class LocalPlayer(
     private var loaded = false
     private var confirmed = false
     private var softwareOnly = false
-    private var seekTarget = history.getInt(uri.toString(), 0)
+    val online get() = stream != null
+    private var seekTarget = history.getInt(uri.toString(), resumeAt.coerceAtLeast(0))
     private var pendingSeek by mutableStateOf<Int?>(null)
     val displaySeconds get() = pendingSeek ?: seconds
     private val seekTimeout = Runnable { recoverSeek() }
@@ -311,9 +314,17 @@ internal class LocalPlayer(
             if (!closed) {
                 main.removeCallbacks(seekTimeout)
                 val verified = loaded && confirmed && duration > 0
+                if (stream?.interrupted == true) {
+                    savePosition()
+                }
                 loaded = false
                 confirmed = false
                 pendingSeek = null
+                if (stream?.interrupted == true) {
+                    failed = true
+                    deferredRelease?.run()
+                    return@post
+                }
                 when (reason) {
                     MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF -> {
                         completed = true
@@ -440,7 +451,7 @@ internal class LocalPlayer(
         }
         history.edit {
             putInt(key, position)
-            if (uri.scheme == "file" && duration > 0) {
+            if (!online && uri.scheme == "file" && duration > 0) {
                 putBoolean("finished:$uri", finished)
                 putLong("revision:$uri", history.getLong("revision:$uri", 0) + 1)
             }
@@ -496,7 +507,7 @@ internal class LocalPlayer(
         if (closed || !loaded || confirmed) {
             return
         }
-        if (softwareOnly || engine.getPropertyBoolean("seeking") != true || engine.getPropertyString("hwdec-current") == "no") {
+        if (online || softwareOnly || engine.getPropertyBoolean("seeking") != true || engine.getPropertyString("hwdec-current") == "no") {
             pendingSeek = null
             return
         }
@@ -541,6 +552,7 @@ internal class LocalPlayer(
         main.removeCallbacksAndMessages(null)
         Dispatchers.IO.dispatch(EmptyCoroutineContext) {
             try {
+                stream?.close()
                 detach()
                 main.post(detached)
                 engine.destroy()

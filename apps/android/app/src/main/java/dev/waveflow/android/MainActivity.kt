@@ -6,8 +6,10 @@ import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,16 +19,21 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.runtime.setValue
@@ -40,7 +47,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -59,6 +70,8 @@ class MainActivity : ComponentActivity() {
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
     private var startingPlayer by mutableStateOf(false)
+    private var startup: Job? = null
+    @Volatile private var startingStream: OnlineFile? = null
     private var opening by mutableStateOf(false)
 
     /** 只读取持久化索引；播放器返回后恢复原页签、详情和滚动位置。 */
@@ -84,6 +97,7 @@ class MainActivity : ComponentActivity() {
                     LibraryScreen(
                         videos, failed, opening && !startingPlayer, source,
                         onPlay = ::open,
+                        onStream = ::stream,
                         onFavorite = ::favorite,
                         onRemove = ::forget,
                         onAdd = { picker.launch(arrayOf("video/*")) },
@@ -103,10 +117,23 @@ class MainActivity : ComponentActivity() {
                     }
                     waiting = startingPlayer
                 }
+                BackHandler(enabled = startingPlayer, onBack = ::cancelStart)
+                if (startingPlayer) {
+                    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        }
+                    })
+                }
                 AnimatedVisibility(waiting || active?.closing == true, enter = fadeIn(tween(120)), exit = fadeOut(tween(170))) {
                     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                         if (startingPlayer) {
-                            CircularProgressIndicator()
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator()
+                                TextButton(onClick = ::cancelStart) { Text(stringResource(R.string.cancel)) }
+                            }
                         }
                     }
                 }
@@ -146,47 +173,82 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 只打开本机文档或已下载副本，授权失效时不回源。 */
-    private fun open(video: Video) {
+    private fun open(video: Video) = launchPlayer(video.title) {
+        val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
+        try {
+            if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
+                throw IOException()
+            }
+            LocalPlayer(applicationContext, video.uri, file, library.captions.files(video.uri))
+        } catch (failure: Exception) {
+            file.close()
+            throw failure
+        }
+    }
+
+    /** 原片绑定到发起播放时的网络；初始化失败时释放文件和网络会话。 */
+    private fun stream(movie: OnlineMovie) = launchPlayer(movie.title) {
+        val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
+        startingStream = input
+        if (!currentCoroutineContext().isActive) {
+            input.close()
+            currentCoroutineContext().ensureActive()
+        }
+        val file = input.open(applicationContext)
+        try {
+            LocalPlayer(applicationContext, movie.uri, file, emptyList(), input, movie.resumeAt)
+        } catch (failure: Exception) {
+            input.close()
+            file.close()
+            throw failure
+        }
+    }
+
+    /** 用户返回或离开应用时取消首段读取，不在过期的页面启动播放。 */
+    private fun cancelStart() {
+        startup?.cancel()
+        startingStream?.close()
+    }
+
+    /** 本地与在线共用启动和窗口切换；播放器只在前台接收已打开的文件。 */
+    private fun launchPlayer(title: String, create: suspend () -> LocalPlayer) {
         if (opening || source.removing || player != null) {
             return
         }
         opening = true
         startingPlayer = true
         failed = false
-        lifecycleScope.launch {
+        startup = lifecycleScope.launch {
             var pending: LocalPlayer? = null
             try {
                 withContext(Dispatchers.IO) {
-                    val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
-                    try {
-                        if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
-                            throw IOException()
-                        }
-                        pending = LocalPlayer(applicationContext, video.uri, file, library.captions.files(video.uri))
-                    } finally {
-                        if (pending == null) {
-                            file.close()
-                        }
-                    }
+                    pending = create()
                 }
                 if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     return@launch
                 }
                 player = pending
                 pending = null
-                videoName = video.title
+                videoName = title
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 WindowCompat.getInsetsController(window, window.decorView).apply {
                     systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     hide(WindowInsetsCompat.Type.systemBars())
                 }
+            } catch (failure: DownloadError) {
+                ensureActive()
+                Toast.makeText(this@MainActivity, failure.label, Toast.LENGTH_SHORT).show()
             } catch (_: IOException) {
-                failed = true
+                ensureActive()
+                Toast.makeText(this@MainActivity, R.string.cannot_open, Toast.LENGTH_SHORT).show()
             } catch (_: SecurityException) {
-                failed = true
+                ensureActive()
+                Toast.makeText(this@MainActivity, R.string.local_permission, Toast.LENGTH_SHORT).show()
             } catch (_: IllegalArgumentException) {
-                failed = true
+                ensureActive()
+                Toast.makeText(this@MainActivity, R.string.cannot_open, Toast.LENGTH_SHORT).show()
             } finally {
+                startingStream = null
                 pending?.close()
                 if (player == null && !isDestroyed) {
                     restoreWindow()
@@ -255,6 +317,7 @@ class MainActivity : ComponentActivity() {
 
     /** 应用不可见时不继续播放声音。 */
     override fun onStop() {
+        cancelStart()
         player?.pause()
         super.onStop()
     }

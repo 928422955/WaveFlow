@@ -27,6 +27,28 @@ private val byteRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IG
 /** 只有强实体标记才能证明断点两侧的字节属于同一个版本。 */
 internal fun isStrongTag(value: String?): Boolean = value != null && strongTag.matches(value)
 
+data class PlaybackRange(val last: Long, val total: Long, val strongTag: String?)
+
+/** 每段在线读取只接受请求区间内的连续字节；跨段时必须保持相同的总长和已有强标记。 */
+fun PartialResponse.playbackRange(start: Long, last: Long, size: Long?, tag: String?): PlaybackRange? {
+    if (status != 206 || start < 0 || last < start ||
+        (contentEncoding != null && !contentEncoding.equals("identity", ignoreCase = true)) ||
+        (tag != null && tag != entityTag)
+    ) {
+        return null
+    }
+    val range = byteRange.matchEntire(contentRange ?: return null) ?: return null
+    val (first, end, length) = range.destructured
+    val total = length.toLongOrNull() ?: return null
+    val limit = end.toLongOrNull() ?: return null
+    if (first.toLongOrNull() != start || limit !in start..last || limit >= total ||
+        (size != null && total != size) || (contentLength != null && contentLength >= 0 && contentLength != limit - start + 1)
+    ) {
+        return null
+    }
+    return PlaybackRange(limit, total, entityTag?.takeIf(::isStrongTag))
+}
+
 /** 仅从首字节请求的精确区间获取原片大小，不能把登录页或响应体长度当成原片长度。 */
 fun PartialResponse.originalSize(): Long? {
     if (status != 206 || contentLength != 1L ||

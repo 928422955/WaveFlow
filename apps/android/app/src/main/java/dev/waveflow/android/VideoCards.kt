@@ -153,6 +153,7 @@ internal fun Home(
     show: (Video) -> Unit,
     quick: (Video) -> Unit,
     browse: (LibraryGroup) -> Unit,
+    servers: (@Composable () -> Unit)? = null,
 ) {
     val featured = remember(videos) {
         videos.filter(LibraryGroup.STARTED::includes).sortedByDescending { it.played }
@@ -228,6 +229,9 @@ internal fun Home(
                     }
                 }
             }
+        }
+        if (servers != null) {
+            item { servers() }
         }
         item {
             VideoShelf(videos.take(15), R.string.recent, show, quick) { browse(LibraryGroup.ALL) }

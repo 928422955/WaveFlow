@@ -102,7 +102,7 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
         exit = fadeOut(tween(90)),
     ) {
         var frame by remember(player) { mutableStateOf<ImageBitmap?>(null) }
-        if (active) {
+        if (active && !player.online) {
             LaunchedEffect(player) {
                 frame = null
                 delay(130)

@@ -1,0 +1,131 @@
+package dev.waveflow.android
+
+import android.content.Context
+import android.net.Network
+import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
+import android.os.ProxyFileDescriptorCallback
+import android.os.storage.StorageManager
+import android.system.ErrnoException
+import android.system.OsConstants
+import dev.waveflow.offline.PartialResponse
+import dev.waveflow.offline.playbackRange
+import java.io.Closeable
+import java.io.IOException
+import okhttp3.Response
+import uniffi.waveflow_mobile.TransferRequest
+
+internal class OnlineMovie(
+    val uri: Uri,
+    val title: String,
+    val resumeAt: Int,
+    val network: Network,
+    val request: TransferRequest,
+)
+
+/** 将原片的字节区间映射为只读文件，不把实际 URL、授权头或临时视频交给播放器。 */
+internal class OnlineFile(private val movie: OnlineMovie, private val session: WifiSession) :
+    ProxyFileDescriptorCallback(), Closeable {
+    private val thread = HandlerThread("waveflow-stream")
+    private val request = movie.request.originalRequest().build()
+    private var response: Response? = null
+    private var total: Long? = null
+    private var tag: String? = null
+    private var cursor = 0L
+    private var limit = 0L
+    @Volatile var interrupted = false
+        private set
+
+    /** 首段必须支持随机读取；不支持区间的服务不回退到下载整片。 */
+    fun open(context: Context): ParcelFileDescriptor {
+        try {
+            load(0)
+            thread.start()
+            return context.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
+                ParcelFileDescriptor.MODE_READ_ONLY, this, Handler(thread.looper),
+            )
+        } catch (failure: Exception) {
+            onRelease()
+            throw failure
+        }
+    }
+
+    /** 顺序读取复用同一响应，跳转时关闭旧响应并校验新范围及文件版本。 */
+    private fun load(start: Long) {
+        response?.close()
+        response = null
+        val remaining = (total ?: Long.MAX_VALUE) - start
+        val last = start + minOf(remaining, 2L * 1024 * 1024) - 1
+        val builder = request.newBuilder().header("Range", "bytes=$start-$last")
+        tag?.let { builder.header("If-Range", it) }
+        val next = session.openRange(builder.build())
+        try {
+            val body = next.body ?: throw IOException()
+            val mime = body.contentType()
+            if (mime?.type == "text" || mime?.subtype == "json") {
+                throw IOException()
+            }
+            val range = PartialResponse(
+                next.code, next.header("Content-Range"), body.contentLength(),
+                next.header("ETag"), next.header("Content-Encoding"),
+            ).playbackRange(start, last, total, tag) ?: throw DownloadError(R.string.stream_unavailable)
+            total = range.total
+            tag = range.strongTag
+            limit = range.last + 1
+            cursor = start
+            response = next
+        } finally {
+            if (response !== next) {
+                next.close()
+            }
+        }
+    }
+
+    /** 文件长度以服务端首段的 Content-Range 为准，允许超过 2 GiB。 */
+    override fun onGetSize(): Long = checkNotNull(total)
+
+    /** 正常文件尾才返回零；断网、过期或截断一律上报读取失败，不标记为看完。 */
+    override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
+        if (offset >= onGetSize()) {
+            return 0
+        }
+        var copied = 0
+        val required = minOf(size.toLong(), onGetSize() - offset).toInt()
+        try {
+            while (copied < required) {
+                val position = offset + copied
+                if (position != cursor || cursor >= limit) {
+                    load(position)
+                }
+                val stream = response?.body?.byteStream() ?: throw IOException()
+                val count = stream.read(data, copied, minOf((required - copied).toLong(), limit - cursor).toInt())
+                if (count <= 0) {
+                    throw IOException()
+                }
+                cursor += count
+                copied += count
+            }
+            return copied
+        } catch (failure: IOException) {
+            interrupted = true
+            throw ErrnoException("read", OsConstants.EIO, failure)
+        }
+    }
+
+    /** 先中止阻塞中的请求，避免关闭播放器时等待网络超时。 */
+    override fun close() {
+        session.close()
+    }
+
+    /** 系统释放最后一个文件引用后，在读取线程上回收响应和消息循环。 */
+    override fun onRelease() {
+        close()
+        response?.close()
+        response = null
+        if (thread.isAlive) {
+            thread.quitSafely()
+        }
+    }
+}

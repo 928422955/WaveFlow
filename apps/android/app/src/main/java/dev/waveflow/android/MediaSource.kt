@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Network
 import android.net.Uri
+import android.widget.Toast
 import androidx.core.content.edit
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -59,6 +61,12 @@ internal class MediaSource(
     private val refresh: () -> Unit,
 ) {
     private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
+    private val accounts = SavedServers(app)
+    var servers by mutableStateOf(emptyList<SavedServer>())
+        private set
+    var selectedServer by mutableStateOf<SavedServer?>(null)
+        private set
+    val activeServer get() = selectedServer?.takeIf { session != null }
     private val downloader = OriginalDownload(app, library)
     val posters = PosterCache(downloader.transport)
     private val posterJobs = mutableSetOf<Job>()
@@ -102,6 +110,10 @@ internal class MediaSource(
     val running get() = downloads.any { it.error == null || it.error == R.string.queued }
 
     init {
+        scope.launch {
+            val saved = accounts.list()
+            servers = (servers + saved).distinctBy { it.id }
+        }
         scope.launch {
             try {
                 downloads = downloader.restore()
@@ -148,13 +160,42 @@ internal class MediaSource(
         addresses.edit { remove(type.key) }
     }
 
-    /** 原生 HTTP 客户端不受系统明文限制，登录前先检查规范化后的地址。 */
-    fun connect(address: String, username: String, password: String) {
-        if (offline) {
+    /** 点击保存的服务器才恢复登录，已连接时保留当前目录和滚动位置。 */
+    fun switchTo(server: SavedServer) {
+        if (offline || loading || running || server !in servers || server == activeServer) {
             return
         }
+        disconnect()
+        provider = server.type
+        selectedServer = server
+        request {
+            try {
+                enter(accounts.restore(server), server.type, server.address, server.username, false)
+            } catch (failure: MediaException.Auth) {
+                throw DownloadError(R.string.server_expired)
+            }
+        }
+    }
+
+    /** 删除当前来源前释放内存令牌，不中断任何尚在进行的传输。 */
+    fun removeServer(server: SavedServer) {
+        if (selectedServer == server) {
+            if (running || loading) {
+                return
+            }
+            disconnect()
+        }
+        accounts.remove(server)
+        servers = servers.filterNot { it.id == server.id }
+        if (recentAddress(server.type) == server.address) {
+            forgetAddress(server.type)
+        }
+    }
+
+    /** 登录前校验地址；只有用户明确勾选的媒体服务器可保存登录状态。 */
+    fun connect(address: String, username: String, password: String, keep: Boolean = false) {
         val type = provider ?: return
-        if (session != null) {
+        if (offline || session != null) {
             return
         }
         val url = mediaAddress(address, type)
@@ -164,21 +205,41 @@ internal class MediaSource(
         }
         request {
             val connection = connectSource(type.key, url.toString(), username.trim(), password)
-            try {
-                val entries = connection.children("")
-                if (offline) {
-                    return@request
+            val previous = selectedServer
+            selectedServer = null
+            enter(connection, type, url.toString(), username.trim(), keep && type.mediaServer && url.host != "127.0.0.1")
+            if (!keep && previous != null && previous.id == accounts.identity(connection)) {
+                removeServer(previous)
+            }
+            if (type != Provider.HTTP && url.host != "127.0.0.1") {
+                addresses.edit { putString(type.key, url.toString()) }
+            }
+        }
+    }
+
+    /** 首屏加载完成才接管会话。认证失败或取消不清除保存记录，无法加密时仍可临时使用。 */
+    private suspend fun enter(connection: MediaLibrary, type: Provider, address: String, username: String, keep: Boolean) {
+        try {
+            val entries = connection.children("")
+            currentCoroutineContext().ensureActive()
+            if (offline) {
+                return
+            }
+            if (keep) {
+                val saved = accounts.save(type, address, username, connection)
+                if (saved != null) {
+                    servers = listOf(saved) + servers.filterNot { it.id == saved.id }
+                    selectedServer = saved
+                } else {
+                    Toast.makeText(app, R.string.save_login_failed, Toast.LENGTH_SHORT).show()
                 }
-                path = listOf(Folder("", entries))
-                owner = connection.downloadScope()
-                session = connection
-                if (type != Provider.HTTP && url.host != "127.0.0.1") {
-                    addresses.edit { putString(type.key, url.toString()) }
-                }
-            } finally {
-                if (session !== connection) {
-                    connection.close()
-                }
+            }
+            owner = connection.downloadScope()
+            path = listOf(Folder("", entries))
+            session = connection
+        } finally {
+            if (session !== connection) {
+                connection.close()
             }
         }
     }
@@ -227,6 +288,43 @@ internal class MediaSource(
         }
         available = space
         return Editions(video, versions, needs)
+    }
+
+    /** 按当前账号、条目与版本定位副本；同名影片和其他服务器的记录不能替代。 */
+    fun localVersion(version: Original): Video? {
+        val identity = owner ?: return null
+        val item = editions?.video?.key ?: return null
+        val uri = library.copyUri(downloadId(identity, item, version.id))
+        return app.videos.firstOrNull { it.downloaded && it.uri == uri && library.copyKey(it, identity) != null }
+    }
+
+    /** 只在用户点播放后解析原片。副本已登记但损坏时由本地入口提示，不悄悄改走网络。 */
+    fun play(
+        version: Original,
+        approved: Network?,
+        local: (Video) -> Unit,
+        online: (OnlineMovie) -> Unit,
+    ) {
+        localVersion(version)?.let {
+            local(it)
+            return
+        }
+        val identity = owner ?: return
+        val connection = session ?: return
+        val item = editions?.video ?: return
+        val id = downloadId(identity, item.key, version.id)
+        request {
+            val network = downloader.transport.downloadNetwork(approved)
+            val stream = connection.transfer(item.key, version.id)
+            if (session !== connection || offline || network != downloader.transport.downloadNetwork(approved)) {
+                throw DownloadError(R.string.network_changed)
+            }
+            currentCoroutineContext().ensureActive()
+            if ("${stream.server}\u0000${stream.account}" != identity) {
+                throw DownloadError(R.string.wrong_account)
+            }
+            online(OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream))
+        }
     }
 
     /** 用户明确查询时才请求缺少大小的原片；整季只查询已勾选的版本。 */
@@ -623,6 +721,7 @@ internal class MediaSource(
         posterJobs.toList().forEach { it.cancel() }
         session?.close()
         session = null
+        selectedServer = null
         provider = null
         posters.clear()
         path = emptyList()
