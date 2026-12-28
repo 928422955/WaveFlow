@@ -78,8 +78,12 @@ class WaveFlowApp : Application(), Configuration.Provider {
         }
     }
 
+    internal var playbackRevision by mutableStateOf(0)
+        private set
+
     /** 播放结束只替换对应记录，已经移除的副本不重新入库。 */
     internal fun refreshPlayback(uri: Uri) {
+        playbackRevision++
         val index = videos.indexOfFirst { it.uri == uri }
         if (index < 0) {
             return

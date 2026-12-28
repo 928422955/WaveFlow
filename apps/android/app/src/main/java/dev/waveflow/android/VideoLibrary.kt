@@ -13,11 +13,21 @@ import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.LocalWatch
 
 internal data class PendingWatch(val uri: Uri, val revision: Long, val watch: LocalWatch?)
 internal data class CopyKey(val id: String, val item: String, val version: String)
 internal data class CopyCheck(val issue: Int? = null, val tracks: Int = 0)
+
+internal data class EpisodeState(
+    val entry: LibraryEntry,
+    val copy: Video?,
+    val played: Long,
+    val finished: Boolean,
+    val position: Int,
+    val duration: Int,
+)
 
 internal data class Video(
     val uri: Uri,
@@ -43,6 +53,23 @@ internal class VideoLibrary(context: Context) {
 
     /** 同一原片在线播放和下载后共用本机断点；仅生成标识，不会创建或打开文件。 */
     fun copyUri(id: String): Uri = Uri.fromFile(File(downloads, id))
+
+    /** 保存同一账号最后解析的版本键，在线断点仍只读播放器实际写入的记录。 */
+    fun noteVersion(owner: String, item: String, version: String) {
+        history.edit { putString(downloadId(owner, item, "last-version"), version) }
+    }
+
+    /** 本机实际观看记录优先于服务器快照；未播放过的副本不覆盖在线断点。 */
+    fun episodeState(owner: String, entry: LibraryEntry, copy: Video?): EpisodeState {
+        val version = history.getString(downloadId(owner, entry.key, "last-version"), entry.version)
+        val uri = copy?.uri ?: version?.let { copyUri(downloadId(owner, entry.key, it)) }
+        val played = uri?.let { history.getLong("played:$it", 0L) } ?: 0L
+        val local = played > 0
+        val finished = if (local) { history.getBoolean("finished:$uri", false) } else { entry.finished }
+        val position = if (local) { history.getInt(uri.toString(), 0) } else { entry.position }
+        val duration = if (local) { history.getInt("duration:$uri", 0) } else { 0 }
+        return EpisodeState(entry, copy, played, finished, position, duration.takeIf { it > 0 } ?: (entry.minutes * 60))
+    }
 
     val captions = LocalCaptions(context)
 

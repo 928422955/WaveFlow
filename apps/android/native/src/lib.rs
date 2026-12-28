@@ -47,6 +47,36 @@ pub struct LibraryEntry {
     pub overview: String,
     pub genres: Vec<String>,
     pub rating: Option<f64>,
+    pub minutes: i32,
+    pub position: i32,
+    pub finished: bool,
+    pub updated: String,
+    pub version: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SeriesCast {
+    pub name: String,
+    pub role: String,
+    pub director: bool,
+    pub id: Option<String>,
+    pub tag: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SeriesDetails {
+    pub entry: LibraryEntry,
+    pub people: Vec<SeriesCast>,
+}
+
+#[derive(uniffi::Record)]
+pub struct EpisodeMedia {
+    pub title: String,
+    pub format: String,
+    pub video: String,
+    pub bytes: Option<i64>,
+    pub audio: Vec<String>,
+    pub subtitles: Vec<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -62,6 +92,7 @@ impl From<sources::Item> for LibraryEntry {
     /// 目录与首页共用精简元数据，播放时再查询文件版本。
     fn from(item: sources::Item) -> Self {
         let feature = item.feature.unwrap_or_default();
+        let remote = feature.remote;
         Self {
             key: item.key,
             name: item.name,
@@ -72,6 +103,20 @@ impl From<sources::Item> for LibraryEntry {
             overview: feature.overview.chars().take(2000).collect(),
             genres: feature.genres,
             rating: feature.rating,
+            minutes: feature
+                .minutes
+                .and_then(|value| value.try_into().ok())
+                .unwrap_or_default(),
+            position: remote
+                .as_ref()
+                .and_then(|value| value.position.try_into().ok())
+                .unwrap_or_default(),
+            finished: remote.as_ref().is_some_and(|value| value.finished),
+            updated: remote
+                .as_ref()
+                .and_then(|value| value.updated.clone())
+                .unwrap_or_default(),
+            version: remote.and_then(|value| value.version),
         }
     }
 }
@@ -317,6 +362,26 @@ impl MediaLibrary {
     pub async fn children(&self, key: String) -> Result<Vec<LibraryEntry>, MediaError> {
         let entries = self.source.browse(&self.secret, &key).await?;
         Ok(entries.into_iter().map(LibraryEntry::from).collect())
+    }
+
+    /// 剧级简介、背景与演职人员按需补齐，缺失时由客户端保留片架信息。
+    pub async fn series_details(&self, key: String) -> Result<SeriesDetails, MediaError> {
+        let id = key.strip_prefix("series:").ok_or(MediaError::Invalid)?;
+        let body = self.source.media_metadata(&self.secret, id).await?;
+        if body["Id"] != id || body["Type"] != "Series" {
+            return Err(MediaError::Invalid);
+        }
+        Ok(sources::series_details(&body, key)?)
+    }
+
+    /// 仅用户展开分集资料时读取原片参数，不向界面传递文件路径和认证信息。
+    pub async fn episode_media(&self, key: String) -> Result<Vec<EpisodeMedia>, MediaError> {
+        let id = key.strip_prefix("video:").ok_or(MediaError::Invalid)?;
+        let body = self.source.media_metadata(&self.secret, id).await?;
+        if body["Id"] != id {
+            return Err(MediaError::Invalid);
+        }
+        Ok(sources::episode_media(&body))
     }
 
     /// 首页按类型读取有限的最近条目，单个片架超时不拖住其他来源。

@@ -59,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +84,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 private enum class PlayerPanel { TRACKS, SPEED, INFO, SEARCH }
 
@@ -96,6 +98,7 @@ internal fun Playback(
     episode: Episode?,
     next: Video?,
     play: (Video) -> Unit,
+    initialTracks: Boolean,
 ) {
     val controls = remember { PlayerControls() }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
@@ -110,6 +113,15 @@ internal fun Playback(
         lastPanel = it
         panel = it
         controls.interaction++
+    }
+    LaunchedEffect(player) {
+        if (initialTracks) {
+            snapshotFlow { player.ready || player.failed }.first { it }
+            if (player.ready && !player.failed) {
+                player.refreshTracks()
+                openPanel(PlayerPanel.TRACKS)
+            }
+        }
     }
     BackHandler {
         when (panel) {

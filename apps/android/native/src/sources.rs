@@ -228,3 +228,104 @@ fn home_item(item: &Value, section: &str) -> Option<super::HomeItem> {
         progress,
     })
 }
+
+/// 只解析可展示的剧集与演职员字段，人物图片沿用同一账号的图片请求。
+pub(super) fn series_details(body: &Value, key: String) -> Result<super::SeriesDetails> {
+    let entry = Item {
+        key,
+        name: required(&body["Name"])?.to_owned(),
+        detail: item_detail(body, "Series"),
+        folder: true,
+        feature: Some(Feature::from_item(body)),
+    }
+    .into();
+    let people = body["People"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|person| {
+            let director = match person["Type"].as_str()? {
+                "Director" => true,
+                "Actor" => false,
+                _ => return None,
+            };
+            let optional_id = |field: &str| {
+                person[field]
+                    .as_str()
+                    .and_then(|value| identifier(value).ok())
+                    .map(str::to_owned)
+            };
+            Some(super::SeriesCast {
+                name: required(&person["Name"]).ok()?.chars().take(100).collect(),
+                role: person["Role"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(100)
+                    .collect(),
+                director,
+                id: optional_id("Id"),
+                tag: optional_id("PrimaryImageTag"),
+            })
+        })
+        .take(60)
+        .collect();
+    Ok(super::SeriesDetails { entry, people })
+}
+
+/// 同一版本内分别整理音轨和字幕，缺少轨道描述时仅显示已有编码与语言。
+pub(super) fn episode_media(body: &Value) -> Vec<super::EpisodeMedia> {
+    let label = |value: &Value| {
+        value
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(120)
+            .collect::<String>()
+    };
+    body["MediaSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(20)
+        .map(|source| {
+            let mut result = super::EpisodeMedia {
+                title: label(&source["Name"]),
+                format: label(&source["Container"]).to_uppercase(),
+                video: String::new(),
+                bytes: source["Size"].as_i64().filter(|size| *size > 0),
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+            };
+            for stream in source["MediaStreams"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(100)
+            {
+                let codec = label(&stream["Codec"]).to_uppercase();
+                let mut name = label(&stream["DisplayTitle"]);
+                if name.is_empty() {
+                    name = [label(&stream["Language"]), codec.clone()]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                }
+                match stream["Type"].as_str() {
+                    Some("Video") if result.video.is_empty() => {
+                        result.video = match (stream["Width"].as_u64(), stream["Height"].as_u64()) {
+                            (Some(width), Some(height)) => format!("{width} × {height} {codec}"),
+                            _ => codec,
+                        };
+                    }
+                    Some("Audio") if !name.is_empty() => result.audio.push(name),
+                    Some("Subtitle") if !name.is_empty() => result.subtitles.push(name),
+                    _ => {}
+                }
+            }
+            result
+        })
+        .collect()
+}

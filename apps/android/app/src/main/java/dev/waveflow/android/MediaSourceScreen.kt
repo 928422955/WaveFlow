@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,7 +39,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -128,22 +126,18 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
 @Composable
 internal fun MediaSourceScreen(
     source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
-    play: (Video) -> Unit, stream: (OnlineMovie) -> Unit,
+    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit,
 ) {
     val type = source.provider ?: return
     val folder = source.folder
     val begin = rememberTransferAction()
-    val watch = rememberTransferAction(playing = true)
     val editions = source.editions
-    val batch = source.batch
-    var choosing by remember(folder) { mutableStateOf(false) }
-    var selection by remember(folder) { mutableStateOf(emptySet<String>()) }
-    val back = {
-        if (choosing && batch == null && !source.loading) {
-            choosing = false
-        } else {
-            source.back(exit)
-        }
+    val back = { source.back(exit) }
+    if (folder != null && (folder.show != null || folder.episodes.isNotEmpty()) &&
+        editions == null && source.openingTitle == null
+    ) {
+        SeriesScreen(source, folder, back, downloads, queued, play, stream)
+        return
     }
     val title = source.openingTitle?.entry?.name ?: editions?.video?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
     BackHandler(onBack = back)
@@ -186,17 +180,6 @@ internal fun MediaSourceScreen(
                 Text(label, Modifier.padding(horizontal = 20.dp), Muted)
             }
         }
-        if (folder != null && folder.seasons.isNotEmpty() && editions == null && batch == null && !choosing) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(folder.seasons, key = { it.key }) { season ->
-                    FilterChip(selected = season.key == folder.key, onClick = { source.chooseSeason(season) },
-                        enabled = !source.loading, label = { Text(season.name) })
-                }
-            }
-        }
         when {
             source.openingTitle != null -> {
                 val pending = source.openingTitle
@@ -208,15 +191,6 @@ internal fun MediaSourceScreen(
                 Text(source.selectedServer?.label.orEmpty(), Modifier.padding(20.dp), Muted)
             }
             folder == null -> key(type) { SourceLogin(source, type) }
-            batch != null -> BatchVersions(source, batch) { choices ->
-                begin {
-                    if (source.selectBatch(choices, it)) {
-                        choosing = false
-                        selection = emptySet()
-                        queued()
-                    }
-                }
-            }
             editions != null -> {
                 var options by remember(editions.video.key) { mutableStateOf(false) }
                 Column(
@@ -224,7 +198,7 @@ internal fun MediaSourceScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     SourcePreview(source, editions.video)
-                    PlayOriginal(source, editions, play, stream, downloads) {
+                    PlayOriginal(source, editions, { play(it, false) }, { stream(it, false) }, downloads) {
                         source.refreshEstimate()
                         options = true
                     }
@@ -248,76 +222,17 @@ internal fun MediaSourceScreen(
                 key(folder) { SourcePosters(source, folder) }
             }
             else -> key(folder) {
-                if (folder.episodes.isNotEmpty() && !source.running) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (choosing) {
-                            val all = selection.size == folder.episodes.size
-                            TextButton(onClick = {
-                                selection = if (all) { emptySet() } else { folder.episodes.map { it.key }.toSet() }
-                            }) { Text(stringResource(if (all) { R.string.clear } else { R.string.season_all })) }
-                            Button(
-                                onClick = { source.prepare(selection) },
-                                enabled = selection.isNotEmpty() && !source.loading && !source.restoring,
-                            ) { Text(stringResource(R.string.choose_versions, selection.size)) }
-                        } else {
-                            TextButton(onClick = { choosing = true }) { Text(stringResource(R.string.pick_episodes)) }
-                        }
-                    }
-                }
                 LazyColumn(
                     state = folder.listState, contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(folder.entries, key = { it.key }) { entry ->
                         val icon = if (entry.folder) { R.drawable.ic_library } else { R.drawable.ic_clapperboard }
-                        if (choosing && !entry.folder) {
-                            val checked = entry.key in selection
-                            ChoiceRow(entry.detail + "  " + entry.name, checked, !source.loading) {
-                                selection = if (checked) { selection - entry.key } else { selection + entry.key }
-                            }
-                        } else {
-                            if (!entry.folder && folder.episodes.isNotEmpty()) {
-                                EpisodeRow(entry, source) {
-                                    val copy = source.episodeCopy(entry)
-                                    if (copy == null) {
-                                        watch { source.playEpisode(entry, it, stream) }
-                                    } else {
-                                        play(copy)
-                                    }
-                                }
-                            } else {
-                                SourceRow(entry.name, entry.detail, icon, !source.loading) { source.open(entry) }
-                            }
-                        }
+                        SourceRow(entry.name, entry.detail, icon, !source.loading) { source.open(entry) }
                     }
                 }
             }
         }
-    }
-}
-
-/** 分集行主操作是播放，右侧信息按钮保留版本和下载入口。 */
-@Composable
-private fun EpisodeRow(entry: LibraryEntry, source: MediaSource, play: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            Modifier.weight(1f).clickable(enabled = !source.loading, onClick = play).padding(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play), Modifier.size(19.dp), Orange)
-            Column(Modifier.weight(1f)) {
-                Text(entry.detail, color = Orange, fontSize = 12.sp)
-                Text(entry.name, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            if (source.episodeCopy(entry) != null) {
-                DownloadMark(Modifier)
-            }
-        }
-        RoundIcon(R.drawable.ic_info, R.string.detail, !source.loading) { source.open(entry) }
     }
 }
 
@@ -452,20 +367,23 @@ private fun StorageOptions(source: MediaSource) {
 
 /** 单版本预选，多版本保留空选，用户确认前不自动替换文件。 */
 @Composable
-private fun BatchVersions(source: MediaSource, batch: List<Editions>, confirm: (Map<String, String>) -> Unit) {
+internal fun BatchVersions(source: MediaSource, batch: List<Editions>, confirm: (Map<String, String>) -> Unit) {
     var choices by remember(batch.map { it.video.key }) {
         mutableStateOf(batch.mapNotNull { entry -> entry.versions.singleOrNull()?.let { entry.video.key to it.id } }.toMap())
     }
     val estimate = remember(choices, batch) {
         estimateStorage(batch.filter { it.video.key in choices }.map { it.remaining[choices[it.video.key]] })
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val multiple = remember(batch) { batch.filter { it.versions.size > 1 } }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Text(stringResource(R.string.select_version), color = Muted)
                 StorageOptions(source)
+                if (multiple.isNotEmpty()) {
+                    Text(stringResource(R.string.select_version), Modifier.padding(top = 10.dp), color = Muted)
+                }
             }
-            items(batch, key = { it.video.key }) { entry ->
+            items(multiple, key = { it.video.key }) { entry ->
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(entry.video.detail + "  " + entry.video.name, color = Color.White)
                     for (version in entry.versions) {

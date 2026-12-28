@@ -23,6 +23,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -214,7 +215,7 @@ class FnDownloadTest {
         var retain = false
         val series = titles.entries.joinToString(",") { (index, title) ->
             """{"Id":"ep$index","Type":"Episode","Name":"$title","IndexNumber":$index,
-                "Overview":"Offline synopsis $index","ImageTags":{"Primary":"still$index"}}"""
+                "RunTimeTicks":600000000,"Overview":"Offline synopsis $index","ImageTags":{"Primary":"still$index"}}"""
         }
         val service = MockWebServer()
         service.dispatcher = object : Dispatcher() {
@@ -228,6 +229,10 @@ class FnDownloadTest {
                     )
                     path == "/Users/tester/Views" -> MockResponse().setBody(
                         """{"Items":[{"Id":"show","Type":"Series","Name":"Test Cinema"}]}""",
+                    )
+                    path == "/Users/tester/Items/show" -> MockResponse().setBody(
+                        """{"Id":"show","Type":"Series","Name":"Test Cinema","Overview":"Test synopsis","ProductionYear":2006,
+                            "People":[{"Name":"Test actor","Type":"Actor","Role":"Sample role"}],"ImageTags":{"Primary":"series"}}""",
                     )
                     path == "/Shows/show/Seasons" -> MockResponse().setBody(
                         """{"Items":[{"Id":"first","Type":"Season","Name":"Season One","IndexNumber":1}]}""",
@@ -283,10 +288,25 @@ class FnDownloadTest {
             chooseServer()
             login(service.port, "tester")
             click("Test Cinema")
-            screen.onNodeWithText("Season One").assertExists()
-            click(context.getString(R.string.pick_episodes))
-            click(context.getString(R.string.season_all))
-            click("#03  " + titles.getValue(3))
+            screen.waitUntil(8_000) { screen.onAllNodesWithTag("series-detail").fetchSemanticsNodes().isNotEmpty() }
+            screen.waitUntil(8_000) {
+                screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
+                    screen.onAllNodesWithTag("episode-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            screen.onNodeWithText("Season One").assertDoesNotExist()
+            screen.onNodeWithText("Test synopsis").assertExists()
+            val playFirst = context.getString(R.string.play) + " · " + context.getString(R.string.series_number, 1)
+            screen.onNode(hasTestTag("series-play") and hasText(playFirst)).assertExists()
+            screen.onNodeWithTag("series-all").performScrollTo().performClick()
+            screen.onNodeWithTag("episode-option-2").performClick().assertIsSelected()
+            val playThird = context.getString(R.string.play) + " · " + context.getString(R.string.series_number, 3)
+            screen.onNode(hasTestTag("preview-play") and hasText(playThird)).assertExists()
+            screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+            screen.onNode(hasTestTag("series-play") and hasText(playFirst)).assertExists()
+            assertTrue(requests.isEmpty())
+            screen.onNodeWithContentDescription(context.getString(R.string.series_download)).performClick()
+            click(context.getString(R.string.series_all_available))
+            screen.onNodeWithTag("episode-option-2").performClick()
             click(context.getString(R.string.choose_versions, 3))
             click("#2 Alternate")
             assertTrue(probes.isEmpty())
@@ -308,8 +328,21 @@ class FnDownloadTest {
             assertEquals("Offline synopsis 1", copies.first().info.overview)
             assertEquals(120, BitmapFactory.decodeFile(copies.first().poster.path).height)
             assertTrue(!copies.last().poster.exists())
-            screen.onNodeWithText("Season One").assertExists()
-            screen.onNodeWithText(context.getString(R.string.pick_episodes)).assertExists()
+            screen.onNodeWithTag("series-detail").assertExists()
+            screen.onNodeWithContentDescription(context.getString(R.string.series_download)).assertExists()
+            screen.onNodeWithTag("series-tracks").performScrollTo().performClick()
+            if (InstrumentationRegistry.getArguments().getString("fixture") == "true") {
+                click(context.getString(R.string.play_and_choose_tracks))
+                val off = context.getString(R.string.sub_off)
+                screen.waitUntil(15_000) { screen.onAllNodesWithText(off).fetchSemanticsNodes().isNotEmpty() }
+                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+                screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+                screen.waitUntil(8_000) { screen.onAllNodesWithTag("series-detail").fetchSemanticsNodes().isNotEmpty() }
+            } else {
+                screen.onNodeWithText(context.getString(R.string.play_and_choose_tracks)).assertExists()
+                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+            }
+            assertEquals(3, requests.size)
             repeat(2) { screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick() }
             click(context.getString(R.string.library))
             screen.onNode(hasTestTag("library-posters")).performScrollToNode(hasText(titles.getValue(1)))
@@ -356,7 +389,9 @@ class FnDownloadTest {
                 screen.waitUntil(10_000) { screen.onAllNodesWithText(stopped).fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
                 click("#1  " + titles.getValue(1))
-                click(context.getString(R.string.play))
+                val first = library.videos().single { it.title == titles[1] }
+                assertTrue(first.played > 0)
+                click(context.getString(if (first.position > 0) { R.string.resume } else { R.string.replay }))
                 screen.waitUntil(10_000) {
                     screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -378,11 +413,14 @@ class FnDownloadTest {
                 assertTrue("Playback clocks after seek: $positions", positions.any { it.startsWith("00:2") })
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
                 screen.waitUntil(5_000) {
-                    screen.onAllNodesWithText(titles.getValue(1)).fetchSemanticsNodes().isNotEmpty()
+                    screen.onAllNodesWithContentDescription(context.getString(R.string.unfavorite)).fetchSemanticsNodes().isNotEmpty()
                 }
                 val saved = library.videos().single { it.title == titles[1] }.position
                 assertTrue("Position saved on exit: $saved", saved in 19..29)
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+                screen.waitUntil(5_000) {
+                    screen.onAllNodesWithContentDescription(context.getString(R.string.source_add)).fetchSemanticsNodes().isNotEmpty()
+                }
                 assertEquals(totalRequests, service.requestCount)
                 otherDevice.set(45)
                 screen.activityRule.scenario.recreate()

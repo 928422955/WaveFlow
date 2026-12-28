@@ -75,8 +75,6 @@
     <string name="discard">删除</string>
     <string name="job_failed">后台下载未能启动，请重试。</string>
     <string name="downloading">正在下载影片</string>
-    <string name="pick_episodes">选择剧集</string>
-    <string name="season_all">全选本季</string>
     <string name="choose_versions">选择原片（%1$d 集）</string>
     <string name="batch_start">下载 %1$d 集</string>
     <string name="queued">等待下载</string>
@@ -206,4 +204,28 @@
     <string name="decode_type">解码方式</string>
     <string name="no_downloads">暂无下载</string>
     <string name="edit_downloads">编辑</string>
+    <string name="series_choose">选集</string>
+    <plurals name="series_total">
+        <item quantity="other">全部 %1$d 集</item>
+    </plurals>
+    <plurals name="series_count">
+        <item quantity="other">共 %1$d 集</item>
+    </plurals>
+    <string name="series_number">第 %1$d 集</string>
+    <string name="series_minutes">%1$d 分钟</string>
+    <string name="series_left">还剩 %1$d 分钟</string>
+    <string name="series_cast">剧中人物</string>
+    <string name="series_director">导演</string>
+    <string name="series_next_three">接下来 3 集</string>
+    <string name="series_all_available">全选未下载</string>
+    <string name="series_more">更多操作</string>
+    <string name="series_intro_more">展开</string>
+    <string name="series_intro_less">收起</string>
+    <string name="series_episode">分集详情</string>
+    <string name="series_download">下载选集</string>
+    <string name="series_no_episodes">本季暂无分集</string>
+    <string name="series_no_info">媒体库未提供这集的详细信息</string>
+    <string name="series_no_tracks">媒体库未提供轨道信息</string>
+    <string name="series_hide">隐藏未看集剧情</string>
+    <string name="play_and_choose_tracks">播放并选择字幕与音轨</string>
 </resources>

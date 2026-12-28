@@ -500,9 +500,11 @@ internal class LocalPlayer(
         }
         history.edit {
             putInt(key, position)
-            if (!online && uri.scheme == "file" && duration > 0) {
+            if (uri.scheme == "file" && duration > 0) {
                 putBoolean("finished:$uri", finished)
-                putLong("revision:$uri", history.getLong("revision:$uri", 0) + 1)
+                if (!online) {
+                    putLong("revision:$uri", history.getLong("revision:$uri", 0) + 1)
+                }
             }
         }
     }

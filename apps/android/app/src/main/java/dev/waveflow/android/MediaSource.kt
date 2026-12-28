@@ -23,6 +23,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.waveflow_mobile.EpisodeMedia
+import uniffi.waveflow_mobile.SeriesDetails
 import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.MediaException
 import uniffi.waveflow_mobile.MediaLibrary
@@ -36,7 +38,7 @@ internal class Folder(
     val seasons: List<LibraryEntry> = emptyList(),
     val show: LibraryEntry? = null,
 ) {
-    val episodes = if (key.startsWith("season:")) { entries.filterNot { it.folder } } else { emptyList() }
+    val episodes = if (key.startsWith("season:") || show != null) { entries.filterNot { it.folder } } else { emptyList() }
     val last = episodes.mapNotNull { it.detail.removePrefix("#").toIntOrNull() }.maxOrNull()
     val posters = episodes.isEmpty() && entries.any { !it.folder || it.key.startsWith("series:") }
     val listState = LazyListState()
@@ -68,6 +70,37 @@ internal class MediaSource(
 ) {
     private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
     private val accounts = SavedServers(app)
+    private var savedShows by mutableStateOf(addresses.getStringSet("favorite-shows", emptySet()).orEmpty())
+    val playbackRevision get() = app.playbackRevision
+    val videos get() = app.videos
+
+    /** 收藏按账号与剧集键隔离，不写回服务器。 */
+    fun favoriteShow(key: String, account: String? = session?.let(accounts::identity)): Boolean =
+        account != null && downloadId(account, key, "show") in savedShows
+
+    /** 收藏当前剧集后，资料库的收藏分类同步刷新。 */
+    fun toggleShow(key: String) {
+        val account = session?.let(accounts::identity) ?: return
+        val id = downloadId(account, key, "show")
+        savedShows = if (id in savedShows) { savedShows - id } else { savedShows + id }
+        addresses.edit { putStringSet("favorite-shows", savedShows) }
+    }
+
+    /** 仅按当前账号匹配本地副本，一次构建整季的观看状态。 */
+    fun episodeStates(folder: Folder): List<EpisodeState> {
+        val identity = owner ?: return emptyList()
+        val copies = app.videos.mapNotNull { video ->
+            library.copyKey(video, identity)?.let { it.item to video }
+        }.toMap()
+        return folder.episodes.map { library.episodeState(identity, it, copies[it.key]) }
+    }
+
+    /** 补齐剧集详情的请求不阻塞选集和播放。 */
+    suspend fun seriesDetails(show: LibraryEntry): SeriesDetails? = session?.seriesDetails(show.key)
+
+    /** 按需读取当前分集的真实原片参数。 */
+    suspend fun episodeMedia(entry: LibraryEntry): List<EpisodeMedia> = session?.episodeMedia(entry.key).orEmpty()
+
     var servers by mutableStateOf(emptyList<SavedServer>())
         private set
     var selectedServer by mutableStateOf<SavedServer?>(null)
@@ -312,7 +345,15 @@ internal class MediaSource(
     }
 
     /** 仅在线来源页面按需加载可见海报，离线首页只使用片库的本地文件。 */
-    suspend fun poster(entry: LibraryEntry): Bitmap? {
+    suspend fun poster(entry: LibraryEntry, wide: Boolean = false): Bitmap? {
+        if (wide && entry.backdropTag.isNotBlank()) {
+            artwork(entry.key, entry.backdropTag, true)?.let { return it }
+        }
+        return artwork(entry.key, entry.coverTag)
+    }
+
+    /** 人物与剧照共用当前会话的图片缓存，切换来源时取消加载。 */
+    suspend fun artwork(key: String, tag: String, wide: Boolean = false): Bitmap? {
         if (offline) {
             return null
         }
@@ -322,7 +363,7 @@ internal class MediaSource(
             val job = coroutineContext.job
             posterJobs.add(job)
             try {
-                posters.get(connection, identity, entry.key, entry.coverTag)
+                posters.get(connection, identity, key, tag, wide = wide)
             } finally {
                 posterJobs.remove(job)
             }
@@ -344,10 +385,13 @@ internal class MediaSource(
     /** 打开剧集时直达首季分集，只有非标准的季目录才保留原层级。 */
     private suspend fun loadFolder(connection: MediaLibrary, entry: LibraryEntry): Folder {
         val children = connection.children(entry.key)
-        if (!entry.key.startsWith("series:") || children.isEmpty() || children.any { !it.key.startsWith("season:") }) {
+        if (entry.key.startsWith("series:") && children.none { it.folder }) {
+            return Folder(entry.name, children, entry.key, show = entry)
+        }
+        if (!entry.key.startsWith("series:") || children.any { !it.key.startsWith("season:") }) {
             return Folder(entry.name, children, entry.key)
         }
-        val first = children.first()
+        val first = children.firstOrNull { it.detail != "#00" } ?: children.first()
         return Folder(entry.name, connection.children(first.key), first.key, children, entry)
     }
 
@@ -364,13 +408,7 @@ internal class MediaSource(
         }
     }
 
-    /** 单集和首页一样，已有副本无需联网确认。 */
-    fun episodeCopy(entry: LibraryEntry): Video? {
-        val identity = owner ?: return null
-        return app.videos.firstOrNull { library.copyKey(it, identity)?.item == entry.key }
-    }
-
-    /** 点分集直接续播，下载和手选版本仍可由旁边的详情按钮进入。 */
+    /** 播放明确选中的分集，优先读取该集有进度的原片。 */
     fun playEpisode(entry: LibraryEntry, approved: Network?, online: (OnlineMovie) -> Unit) {
         val connection = session ?: return
         val identity = owner ?: return
@@ -482,6 +520,7 @@ internal class MediaSource(
             throw DownloadError(R.string.wrong_account)
         }
         val id = downloadId(identity, item.key, version.id)
+        library.noteVersion(identity, item.key, version.id)
         return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream)
     }
 

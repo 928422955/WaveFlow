@@ -121,8 +121,8 @@ internal fun LibraryScreen(
     failed: Boolean,
     opening: Boolean,
     source: MediaSource,
-    onPlay: (Video) -> Unit,
-    onStream: (OnlineMovie) -> Unit,
+    playVideo: (Video, Boolean) -> Unit,
+    onStream: (OnlineMovie, Boolean) -> Unit,
     onFavorite: (Video) -> Unit,
     onRemove: (Video) -> Unit,
     onAdd: () -> Unit,
@@ -140,6 +140,7 @@ internal fun LibraryScreen(
     var searching by remember { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf<Video?>(null) }
+    val onPlay: (Video) -> Unit = { playVideo(it, false) }
     val quick: (Video) -> Unit = { menu = it }
     val queuedMessage = stringResource(R.string.added_queue)
     val openQueue = stringResource(R.string.open_queue)
@@ -201,7 +202,7 @@ internal fun LibraryScreen(
     val playTitle: (HomeTitle) -> Unit = { title ->
         val copy = source.homeCopy(title)
         if (copy == null) {
-            confirmStream { source.playHome(title, it, onStream) }
+            confirmStream { source.playHome(title, it) { movie -> onStream(movie, false) } }
         } else {
             onPlay(copy)
         }
@@ -261,7 +262,7 @@ internal fun LibraryScreen(
                     MediaSourceScreen(source, {
                         reconnecting = false
                         browsing = false
-                    }, openDownloads, queued, onPlay, onStream)
+                    }, openDownloads, queued, playVideo, onStream)
                 }
                 Page.DETAIL -> {
                     val entering = remember { detail }
@@ -318,12 +319,17 @@ internal fun LibraryScreen(
                                                 val matches = videos.filter(group::includes)
                                                 if (byName) { matches.sortedBy { it.title.lowercase() } } else { matches }
                                             }
-                                            val titles = if (group == LibraryGroup.ALL) {
-                                                val items = source.catalog.section("Movie") + source.catalog.section("Series")
-                                                val remote = items.filter { source.homeCopy(it) == null }
-                                                if (byName) { remote.sortedBy { it.entry.name.lowercase() } } else { remote.sortedByDescending { it.item.date } }
+                                            val remote = when (group) {
+                                                LibraryGroup.ALL -> (source.catalog.section("Movie") + source.catalog.section("Series"))
+                                                    .filter { source.homeCopy(it) == null }
+                                                LibraryGroup.FAVORITES -> source.catalog.feeds.flatMap { it.sections["Series"].orEmpty() }
+                                                    .filter { source.favoriteShow(it.entry.key, it.feed.id) }
+                                                else -> emptyList()
+                                            }
+                                            val titles = if (byName) {
+                                                remote.sortedBy { it.entry.name.lowercase() }
                                             } else {
-                                                emptyList()
+                                                remote.sortedByDescending { it.item.date }
                                             }
                                             when {
                                                 videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)

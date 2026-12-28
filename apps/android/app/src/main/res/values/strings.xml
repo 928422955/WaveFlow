@@ -75,8 +75,6 @@
     <string name="discard">Delete</string>
     <string name="job_failed">Could not start the background download. Try again.</string>
     <string name="downloading">Downloading video</string>
-    <string name="pick_episodes">Select episodes</string>
-    <string name="season_all">Select season</string>
     <string name="choose_versions">Choose originals (%1$d)</string>
     <string name="batch_start">Download (%1$d)</string>
     <string name="queued">Waiting to download</string>
@@ -206,4 +204,30 @@
     <string name="decode_type">Decoder</string>
     <string name="no_downloads">No downloads yet</string>
     <string name="edit_downloads">Edit</string>
+    <string name="series_choose">Episodes</string>
+    <plurals name="series_total">
+        <item quantity="one">%1$d episode</item>
+        <item quantity="other">All %1$d episodes</item>
+    </plurals>
+    <plurals name="series_count">
+        <item quantity="one">%1$d episode</item>
+        <item quantity="other">%1$d episodes</item>
+    </plurals>
+    <string name="series_number">Episode %1$d</string>
+    <string name="series_minutes">%1$d min</string>
+    <string name="series_left">%1$d min left</string>
+    <string name="series_cast">Cast</string>
+    <string name="series_director">Director</string>
+    <string name="series_next_three">Next 3</string>
+    <string name="series_all_available">All remaining</string>
+    <string name="series_more">More</string>
+    <string name="series_intro_more">Show more</string>
+    <string name="series_intro_less">Show less</string>
+    <string name="series_episode">Episode details</string>
+    <string name="series_download">Download episodes</string>
+    <string name="series_no_episodes">No episodes in this season</string>
+    <string name="series_no_info">No media details available</string>
+    <string name="series_no_tracks">No track details available</string>
+    <string name="series_hide">Hide unwatched episode summaries</string>
+    <string name="play_and_choose_tracks">Play and choose tracks</string>
 </resources>

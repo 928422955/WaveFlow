@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private val source get() = app.source
     private val videos get() = app.videos
     private var player by mutableStateOf<LocalPlayer?>(null)
+    private var openTracks = false
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
     private var startingPlayer by mutableStateOf(false)
@@ -96,7 +97,7 @@ class MainActivity : ComponentActivity() {
                 Box(libraryLayer) {
                     LibraryScreen(
                         videos, failed, opening && !startingPlayer, source,
-                        onPlay = ::open,
+                        playVideo = ::open,
                         onStream = ::stream,
                         onFavorite = ::favorite,
                         onRemove = ::forget,
@@ -107,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     val episode = videos.find { it.uri == active.uri }?.episode
                     val next = episode?.next(videos)
                     key(active) {
-                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback)
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback, openTracks)
                     }
                 }
                 var waiting by remember { mutableStateOf(false) }
@@ -173,7 +174,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 只打开本机文档或已下载副本，授权失效时不回源。 */
-    private fun open(video: Video) = launchPlayer(video.title) {
+    private fun open(video: Video, tracks: Boolean = false) = launchPlayer(video.title, tracks) {
         val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
         try {
             if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
@@ -187,7 +188,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 原片绑定到发起播放时的网络；初始化失败时释放文件和网络会话。 */
-    private fun stream(movie: OnlineMovie) = launchPlayer(movie.title) {
+    private fun stream(movie: OnlineMovie, tracks: Boolean) = launchPlayer(movie.title, tracks) {
         val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
         startingStream = input
         if (!currentCoroutineContext().isActive) {
@@ -211,7 +212,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 本地与在线共用启动和窗口切换；播放器只在前台接收已打开的文件。 */
-    private fun launchPlayer(title: String, create: suspend () -> LocalPlayer) {
+    private fun launchPlayer(title: String, tracks: Boolean, create: suspend () -> LocalPlayer) {
         if (opening || source.removing || player != null) {
             return
         }
@@ -227,6 +228,7 @@ class MainActivity : ComponentActivity() {
                 if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     return@launch
                 }
+                openTracks = tracks
                 player = pending
                 pending = null
                 videoName = title
