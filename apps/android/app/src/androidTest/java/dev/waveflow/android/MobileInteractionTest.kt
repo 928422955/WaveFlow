@@ -16,7 +16,9 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
@@ -25,6 +27,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import org.junit.Assert.assertEquals
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -45,6 +48,30 @@ class MobileInteractionTest {
         return screen.runOnUiThread {
             lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().single()
         }
+    }
+
+    /** 仅显式授权时从真机首页打开可见剧集，验证真实封面与选集，不播放或下载。 */
+    @Test
+    fun liveSeriesDetail() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("liveSeries") == "true")
+        val app = activity().application as WaveFlowApp
+        screen.waitUntil(16_000) {
+            app.source.catalog.section("Series").isNotEmpty() && app.source.catalog.feeds.none { it.loading }
+        }
+        val show = app.source.catalog.section("Series").first()
+        screen.onNode(hasText(show.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        screen.waitUntil(15_000) {
+            screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        val folder = requireNotNull(app.source.folder)
+        check(folder.show?.key == show.entry.key)
+        check(folder.episodes.isNotEmpty())
+        screen.onNodeWithTag("series-play").assertIsDisplayed()
+        screen.onNodeWithTag("series-all").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithTag("preview-play").assertIsDisplayed()
+        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithTag("series-detail").assertIsDisplayed()
     }
 
     /** 窄屏长名称和不同长度的编码切换选中态，左右边界与行高都应保持稳定。 */
