@@ -6,6 +6,13 @@ Android 与 PC 端使用相同的来源分组：媒体服务器（飞牛影视�
 
 首页可以横滑切换续播影片。点海报打开详情，长按海报或搜索结果可播放、收藏和查看详情。下载后返回资料库，点提示里的「查看」打开设置。设置里的下载队列可折叠，断开连接的历史任务默认收起。
 
+## 播放操作
+
+- 轻点画面显示或隐藏控件。双击中央暂停或继续，双击左右两侧后退或前进 10 秒。
+- 横向滑动预览时间，松手才跳转。播放中长按临时切到 2 倍速，松手恢复。点底部倍速可固定当前播放速度。
+- 在画面左侧上下滑调窗口亮度，右侧调当前影片音量。不会修改系统亮度或音量。退出播放恢复窗口设置。
+- 右上角可以切换横竖屏或裁剪画面，右下角切换音轨或字幕。选集只在下一集已下载时可用。
+
 ## 在手机下载原片
 
 1. 点右上角「＋」添加媒体，或从「设置 → 媒体源」进入。媒体服务器需要地址和账户，WebDAV 可匿名使用，直链只需填写文件地址。默认仅允许 HTTPS，不支持带查询串、片段或内嵌账号密码的地址。Android 17 首次联网时申请本地网络权限。凭据只留在当前会话。调试包额外允许模拟器 `127.0.0.1` 和 `10.0.2.2` 的 HTTP 测试接口。
@@ -61,7 +68,7 @@ cargo test --manifest-path native/Cargo.toml --locked --lib
 adb -s emulator-5572 install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
-如需启动已创建的模拟器，在执行安装命令前使用 `emulator -list-avds` 确认名称，再用 `emulator -avd WaveFlow_API37 -port 5572 -no-window -no-snapshot -gpu swiftshader -memory 4096 -cores 4` 启动，等设备开机。设备回归只对专用英文模拟器执行，不操作实体手机。
+如需启动已创建的模拟器，在执行安装命令前使用 `emulator -list-avds` 确认名称，再用 `emulator -avd WaveFlow_API37 -port 5572 -no-window -no-snapshot -gpu host -memory 4096 -cores 4` 启动，等设备开机。优先用宿主机显卡，显卡不可用时再用 `-gpu swiftshader` 做功能验证，不能用软件渲染的帧耗时判断真机性能。设备回归只对专用英文模拟器执行，不操作实体手机。
 
 1. 准备一分钟的 H.264 文件 `WaveFlow-fixture.mp4`，通过 `adb -s emulator-5572 push WaveFlow-fixture.mp4 /sdcard/Download/` 发送到模拟器。首次用系统选片器打开它，在中段暂停并返回首页。
 2. 在模拟器上开启飞行模式并关闭 Wi-Fi。执行 `.\scripts\check-offline.ps1 -Device emulator-5572`。脚本检查最近文件名、暂停跳转、主动回退、强停冷启动与续播后时钟前进。脚本不修改网络状态，结束后手动恢复网络。该检查不涉及 NAS。

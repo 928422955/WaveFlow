@@ -145,4 +145,11 @@
     <string name="update_verified">已驗證安裝包</string>
     <string name="update_verifying">正在驗證…</string>
     <string name="update_connect">無法連接 GitHub</string>
+    <string name="player_speed">播放速度</string>
+    <string name="player_landscape">切換橫向</string>
+    <string name="player_portrait">切換直向</string>
+    <string name="player_volume">音量</string>
+    <string name="player_brightness">亮度</string>
+    <string name="player_time">播放進度</string>
+    <string name="player_loading">正在載入影片</string>
 </resources>

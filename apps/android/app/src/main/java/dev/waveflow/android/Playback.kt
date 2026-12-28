@@ -1,29 +1,44 @@
 package dev.waveflow.android
 
+import android.content.pm.ActivityInfo
 import android.view.SurfaceView
+import android.view.Window
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
@@ -31,15 +46,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -51,166 +71,376 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
-/** 原生画面独立于控制层，隐藏菜单或切换音轨不重建 Surface。 */
+private enum class PlayerPanel { TRACKS, SPEED }
+
+/** 视频始终在同一块 Surface 上播放；旋转、控制层动画和手势都不重建解码器。 */
 @Composable
 internal fun Playback(
     player: LocalPlayer,
+    window: Window,
     title: String,
     back: () -> Unit,
     episode: Episode?,
     next: Video?,
     play: (Video) -> Unit,
 ) {
-    var visible by remember { mutableStateOf(true) }
-    var tracksOpen by remember { mutableStateOf(false) }
-    var interaction by remember { mutableIntStateOf(0) }
-    var dragging by remember { mutableStateOf<Float?>(null) }
+    val controls = remember { PlayerControls() }
+    var panel by remember { mutableStateOf<PlayerPanel?>(null) }
+    var lastPanel by remember { mutableStateOf(PlayerPanel.TRACKS) }
+    val dismiss = {
+        panel = null
+        controls.visible = true
+        controls.interaction++
+        Unit
+    }
     BackHandler {
-        if (tracksOpen) {
-            tracksOpen = false
+        if (panel != null) {
+            dismiss()
         } else {
             back()
         }
     }
-    LaunchedEffect(player, player.completed, player.paused, player.failed) {
-        while (!player.failed && !player.completed && !player.paused) {
-            player.updateClock()
-            delay(500)
+    LaunchedEffect(player.paused, player.completed, player.failed) {
+        if (player.paused || player.completed || player.failed) {
+            controls.visible = true
         }
-        visible = true
-    }
-    LaunchedEffect(visible, interaction, tracksOpen, player.paused, player.completed, dragging != null) {
-        if (visible && !tracksOpen && !player.paused && !player.completed && dragging == null) {
-            delay(4500)
-            visible = false
+        if (player.completed || player.failed) {
+            panel = null
         }
     }
+    AutoHide(player, controls, panel != null)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { context -> SurfaceView(context).apply { holder.addCallback(player) } },
             modifier = Modifier.fillMaxSize(),
         )
-        val toggle = stringResource(R.string.toggle_controls)
-        Box(Modifier.fillMaxSize().semantics { contentDescription = toggle }.clickable {
-            if (tracksOpen) {
-                tracksOpen = false
-            } else {
-                visible = !visible
-            }
-        })
-        if (player.failed) {
-            Text(stringResource(R.string.cannot_open), Modifier.align(Alignment.Center), color = Color.White)
-        }
+        PlayerGestures(player, controls, window)
+        val loading = !player.ready && !player.failed && !player.completed
         AnimatedVisibility(
-            visible = (visible && !tracksOpen) || player.failed,
-            enter = fadeIn(tween(160)), exit = fadeOut(tween(130)),
+            visible = loading, modifier = Modifier.align(Alignment.Center),
+            enter = fadeIn(tween(120, delayMillis = 200)), exit = fadeOut(tween(100)),
         ) {
-            Box(Modifier.fillMaxSize()) {
-                Row(
-                    Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent)))
-                        .safeDrawingPadding().padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            val label = stringResource(R.string.player_loading)
+            CircularProgressIndicator(Modifier.size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
+        }
+        if (player.failed) {
+            Text(stringResource(R.string.cannot_open), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
+        }
+        val shown = panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
+        BoxWithConstraints(Modifier.fillMaxSize().displayCutoutPadding()) {
+            val portrait = maxHeight > maxWidth * 1.35f
+            val landscape = maxWidth > maxHeight
+            val progress = animateFloatAsState(
+                if (shown || player.failed) { 1f } else { 0f },
+                tween(if (shown) { 220 } else { 145 }), label = "playerChrome",
+            )
+            val placed = remember(progress) { derivedStateOf { progress.value > 0f } }
+            val compact = maxWidth.value / LocalDensity.current.fontScale < 410
+            if (portrait) {
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(maxHeight * 0.33f)
+                        .graphicsLayer { alpha = progress.value }.background(Brush.verticalGradient(
+                            listOf(Color.Transparent, Color(0xBB16171F), Color(0xFF101118)),
+                        )),
+                )
+            }
+            Box(Modifier.align(Alignment.TopCenter).chrome(progress, placed, -1)) {
+                PlayerHeader(player, title, landscape, back) { controls.interaction++ }
+            }
+            if (!player.failed) {
+                Box(
+                    Modifier.align(if (portrait) { Alignment.BottomCenter } else { Alignment.Center })
+                        .padding(bottom = if (portrait) { maxHeight * 0.19f } else { 0.dp })
+                        .chrome(progress, placed, 0),
                 ) {
-                    RoundIcon(R.drawable.ic_close, R.string.back, click = back)
-                    Text(title, Modifier.padding(horizontal = 10.dp), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!loading) {
+                        Transport(player, controls)
+                    }
                 }
-                if (!player.failed) {
-                    Transport(player, Modifier.align(Alignment.Center)) { interaction++ }
-                    Column(
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))))
-                            .safeDrawingPadding().padding(horizontal = 20.dp, vertical = 6.dp),
-                    ) {
-                        if (episode != null && episode.number < episode.last) {
-                            if (next != null) {
-                                TextButton(onClick = { play(next) }) {
-                                    Text(stringResource(R.string.next_episode) + " · " + next.title, maxLines = 1)
-                                }
-                            }
-                            if (next == null && player.completed) {
-                                Text(stringResource(R.string.missing_episode), color = Orange)
-                            }
-                        }
-                        Slider(
-                            value = dragging ?: player.seconds.toFloat(),
-                            valueRange = 0f..player.duration.coerceAtLeast(1).toFloat(),
-                            enabled = player.duration > 0 && !player.completed,
-                            onValueChange = { dragging = it },
-                            onValueChangeFinished = {
-                                dragging?.let { player.seek(it.toInt()) }
-                                dragging = null
-                            },
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "${clock(dragging?.toInt() ?: player.seconds)} / ${clock(player.duration)}",
-                                Modifier.weight(1f), color = Color.White, fontSize = 14.sp,
-                            )
-                            RoundIcon(R.drawable.ic_cc, R.string.tracks, !player.completed) {
-                                player.refreshTracks()
-                                tracksOpen = true
-                            }
-                            val fit = if (player.cropped) {
-                                R.string.fit
-                            } else {
-                                R.string.fill
-                            }
-                            RoundIcon(R.drawable.ic_expand, fit) {
-                                player.toggleCrop()
-                                interaction++
-                            }
+                Box(Modifier.align(Alignment.BottomCenter).chrome(progress, placed, 1)) {
+                    if (!loading) {
+                        PlayerFooter(player, controls, episode, next, play, portrait, compact) {
+                            lastPanel = it
+                            panel = it
                         }
                     }
                 }
             }
-        }
-        AnimatedVisibility(
-            visible = tracksOpen,
-            modifier = Modifier.align(Alignment.CenterEnd),
-            enter = fadeIn() + slideInHorizontally { width -> width / 3 },
-            exit = fadeOut() + slideOutHorizontally { width -> width / 3 },
-        ) {
-            TrackPicker(player, Modifier) { tracksOpen = false }
+            GestureHint(controls, Modifier.align(Alignment.Center))
+            val sheet = panel
+            if (sheet != null) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.3f)).clickable(onClick = dismiss))
+            }
+            AnimatedVisibility(
+                visible = sheet != null,
+                modifier = Modifier.align(if (portrait) { Alignment.BottomCenter } else { Alignment.CenterEnd }),
+                enter = fadeIn(tween(180)) + if (portrait) {
+                    slideInVertically(tween(220)) { it / 2 }
+                } else {
+                    slideInHorizontally(tween(220)) { it / 2 }
+                },
+                exit = fadeOut(tween(130)) + if (portrait) {
+                    slideOutVertically(tween(160)) { it / 2 }
+                } else {
+                    slideOutHorizontally(tween(160)) { it / 2 }
+                },
+            ) {
+                val frame = Modifier.padding(14.dp).widthIn(max = 390.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(26.dp)).background(Panel.copy(alpha = 0.98f)).padding(12.dp)
+                if (lastPanel == PlayerPanel.SPEED) {
+                    SpeedPicker(player, frame, dismiss)
+                } else {
+                    TrackPicker(player, frame, dismiss)
+                }
+            }
         }
     }
 }
 
-/** 快进与回退以已确认的时钟为准，不把预览时间写进断点。 */
+/** 三组控件共用一个动画时钟，完全隐藏时不放置节点，反复唤出无需重新构建滑杆。 */
+private fun Modifier.chrome(progress: State<Float>, placed: State<Boolean>, edge: Int): Modifier = layout { measurable, constraints ->
+    val content = measurable.measure(constraints)
+    layout(content.width, content.height) {
+        if (placed.value) {
+            content.placeWithLayer(0, 0) {
+                alpha = progress.value
+                val hidden = 1f - alpha
+                if (edge == 0) {
+                    scaleX = 1f - hidden * 0.13f
+                    scaleY = scaleX
+                } else {
+                    translationY = edge * hidden * 22.dp.toPx()
+                }
+            }
+        }
+    }
+}
+
+/** 进度变化不重置隐藏计时；拖动、面板、暂停及缓冲期间不会误收起。 */
 @Composable
-private fun Transport(player: LocalPlayer, modifier: Modifier, interacted: () -> Unit) {
+private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolean) {
+    val running = player.ready && !player.paused && !player.completed && !player.failed
+    val idle = controls.visible && !menu && !controls.dragging && !controls.holding && controls.preview == null
+    LaunchedEffect(running, idle, controls.interaction) {
+        if (running && idle) {
+            delay(3600)
+            controls.visible = false
+        }
+    }
+}
+
+/** 收起、画面裁剪和横竖屏分别控制；不通过缩放整个视图改变视频比例。 */
+@Composable
+private fun PlayerHeader(player: LocalPlayer, title: String, landscape: Boolean, back: () -> Unit, touched: () -> Unit) {
+    val activity = LocalActivity.current
+    val shade = Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent))
+    Row(
+        Modifier.fillMaxWidth().background(shade).padding(start = 10.dp, end = 12.dp, top = 8.dp, bottom = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = back) {
+            Icon(painterResource(R.drawable.ic_down), stringResource(R.string.back), Modifier.size(26.dp), Color.White)
+        }
+        Text(
+            title, Modifier.weight(1f).padding(horizontal = 8.dp), Color.White, fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        Row(Modifier.background(Color.White.copy(alpha = 0.12f), CircleShape), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { player.toggleCrop(); touched() }) {
+                val fit = if (player.cropped) { R.string.fit } else { R.string.fill }
+                val icon = if (player.cropped) { R.drawable.ic_fit } else { R.drawable.ic_expand }
+                Icon(painterResource(icon), stringResource(fit), Modifier.size(21.dp), Color.White)
+            }
+            Box(Modifier.width(1.dp).height(18.dp).background(Color.White.copy(alpha = 0.18f)))
+            IconButton(onClick = {
+                activity?.requestedOrientation = if (landscape) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                touched()
+            }) {
+                val label = if (landscape) { R.string.player_portrait } else { R.string.player_landscape }
+                Icon(painterResource(R.drawable.ic_rotate), stringResource(label), Modifier.size(22.dp), Color.White)
+            }
+        }
+    }
+}
+
+/** 快进回退采用方向环和数字，按压只缩放控件图层。 */
+@Composable
+private fun SkipButton(player: LocalPlayer, forward: Boolean, controls: PlayerControls) {
+    val label = stringResource(if (forward) { R.string.forward } else { R.string.rewind })
+    val enabled = player.duration > 0 && !player.completed
+    val press = remember { MutableInteractionSource() }
+    val down by press.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (down) { 0.8f } else { 1f }, label = "skipPress")
+    IconButton(
+        enabled = enabled, interactionSource = press,
+        modifier = Modifier.size(56.dp).semantics { contentDescription = label }.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            alpha = if (enabled) { 1f } else { 0.35f }
+        }.background(Color.Black.copy(alpha = 0.32f), CircleShape),
+        onClick = {
+            val distance = if (forward) { 10 } else { -10 }
+            player.seek(player.seconds + distance)
+            controls.interaction++
+        },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painterResource(R.drawable.ic_replay10), null,
+                Modifier.size(32.dp).graphicsLayer { scaleX = if (forward) { -1f } else { 1f } }, Color.White,
+            )
+            Text("10", Modifier.padding(top = 2.dp), Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        }
+    }
+}
+
+/** 播放按钮保留固定触控区域，状态变化只切换内部图标。 */
+@Composable
+private fun Transport(player: LocalPlayer, controls: PlayerControls) {
     val action = when {
         player.completed -> R.string.replay
         player.paused -> R.string.play
         else -> R.string.pause
     }
-    val symbol = if (action == R.string.pause) {
-        R.drawable.ic_pause
-    } else {
-        R.drawable.ic_play
-    }
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-        val enabled = player.duration > 0 && !player.completed
-        val shade = Color.Black.copy(alpha = 0.47f)
-        val rewind = stringResource(R.string.rewind)
-        val forward = stringResource(R.string.forward)
+    val press = remember { MutableInteractionSource() }
+    val down by press.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (down) { 0.88f } else { 1f }, label = "playPress")
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(26.dp)) {
+        SkipButton(player, false, controls)
         IconButton(
-            onClick = { player.seek(player.seconds - 10); interacted() },
-            enabled = enabled,
-            modifier = Modifier.background(shade, CircleShape).semantics { contentDescription = rewind },
-        ) { Text("−10", color = Color.White, fontWeight = FontWeight.Bold) }
-        IconButton(
-            onClick = { player.toggle(); interacted() },
-            modifier = Modifier.size(68.dp).background(shade, CircleShape),
+            onClick = { player.toggle(); controls.interaction++ }, interactionSource = press,
+            modifier = Modifier.size(72.dp).graphicsLayer { scaleX = scale; scaleY = scale }
+                .background(Color.White, CircleShape),
         ) {
-            Icon(painterResource(symbol), stringResource(action), Modifier.size(30.dp), Color.White)
+            Crossfade(action, animationSpec = tween(130), label = "playState") { state ->
+                val icon = if (state == R.string.pause) { R.drawable.ic_pause } else { R.drawable.ic_play }
+                Icon(painterResource(icon), stringResource(state), Modifier.size(32.dp), Ink)
+            }
         }
-        IconButton(
-            onClick = { player.seek(player.seconds + 10); interacted() },
-            enabled = enabled,
-            modifier = Modifier.background(shade, CircleShape).semantics { contentDescription = forward },
-        ) { Text("+10", color = Color.White, fontWeight = FontWeight.Bold) }
+        SkipButton(player, true, controls)
+    }
+}
+
+/** 仅进度条订阅时钟，未松手时显示本地预览，不反复让解码器定位。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
+    val preview = controls.preview
+    val time = preview ?: player.seconds
+    val duration = player.duration.coerceAtLeast(1)
+    val label = stringResource(R.string.player_time)
+    val expanded = preview != null
+    Slider(
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+        value = time.toFloat(),
+        valueRange = 0f..duration.toFloat(),
+        enabled = player.duration > 0 && !player.completed,
+        onValueChange = { controls.preview = it.roundToInt() },
+        onValueChangeFinished = { controls.finish(player, true) },
+        thumb = {
+            Box(Modifier.size(if (expanded) { 18.dp } else { 12.dp }).background(Color.White, CircleShape))
+        },
+        track = {
+            val fraction = (time.toFloat() / duration).coerceIn(0f, 1f)
+            Box(Modifier.fillMaxWidth().height(if (expanded) { 7.dp } else { 4.dp }).background(Color.White.copy(alpha = 0.3f), CircleShape)) {
+                Box(Modifier.fillMaxWidth(fraction).height(if (expanded) { 7.dp } else { 4.dp }).background(Orange, CircleShape))
+            }
+        },
+    )
+}
+
+/** 复用现有时间格式，同时将拖动中的预览与实际解码位置分开。 */
+@Composable
+private fun TimeLabel(player: LocalPlayer, controls: PlayerControls, modifier: Modifier) {
+    Text(
+        "${clock(controls.preview ?: player.seconds)} / ${clock(player.duration)}",
+        modifier, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+    )
+}
+
+/** 横屏压缩底部操作区，竖屏将控制区置于画面之外。 */
+@Composable
+private fun PlayerFooter(
+    player: LocalPlayer,
+    controls: PlayerControls,
+    episode: Episode?,
+    next: Video?,
+    play: (Video) -> Unit,
+    portrait: Boolean,
+    compact: Boolean,
+    open: (PlayerPanel) -> Unit,
+) {
+    val shade = Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = if (portrait) { 0.1f } else { 0.82f })))
+    Column(
+        Modifier.fillMaxWidth().background(shade).padding(horizontal = 22.dp)
+            .padding(bottom = if (portrait) { 32.dp } else { 6.dp }),
+    ) {
+        Timeline(player, controls)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TimeLabel(player, controls, Modifier.weight(1f))
+            if (next != null) {
+                val label = stringResource(R.string.next_episode)
+                if (compact || (portrait && player.duration >= 3600)) {
+                    IconButton(onClick = { play(next) }) {
+                        Icon(painterResource(R.drawable.ic_next), label, Modifier.size(22.dp), Color.White)
+                    }
+                } else {
+                    TextButton(onClick = { play(next) }) {
+                        Text(label, color = Color.White, fontSize = 13.sp, maxLines = 1)
+                        Icon(painterResource(R.drawable.ic_next), null, Modifier.padding(start = 4.dp).size(18.dp), Color.White)
+                    }
+                }
+            }
+            val speed = stringResource(R.string.player_speed)
+            TextButton(onClick = { open(PlayerPanel.SPEED) }, modifier = Modifier.semantics { contentDescription = speed }) {
+                Text(rateLabel(player.speed), color = if (player.speed == 1.0) { Color.White } else { Orange }, fontWeight = FontWeight.Bold)
+            }
+            IconButton(onClick = { player.refreshTracks(); open(PlayerPanel.TRACKS) }, enabled = !player.completed) {
+                Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(26.dp), Color.White)
+            }
+        }
+        if (episode != null && episode.number < episode.last && next == null && player.completed) {
+            Text(stringResource(R.string.missing_episode), color = Orange, fontSize = 14.sp)
+        }
+    }
+}
+
+/** 整数倍速不带小数尾零。 */
+private fun rateLabel(rate: Double): String = rate.toString().removeSuffix(".0") + "×"
+
+/** 点选即应用并关闭面板，临时长按加速不改变这里的选择。 */
+@Composable
+private fun SpeedPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> Unit) {
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.player_speed), Modifier.weight(1f).padding(start = 12.dp), Color.White, fontWeight = FontWeight.Bold)
+            RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
+        }
+        for (rates in listOf(listOf(0.5, 0.75, 1.0), listOf(1.25, 1.5, 2.0))) {
+            Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                for (rate in rates) {
+                    val selected = rate == player.speed
+                    Box(
+                        Modifier.weight(1f).height(50.dp).clip(RoundedCornerShape(16.dp))
+                            .background(if (selected) { Orange } else { Ink })
+                            .semantics { isSelected = selected }.clickable {
+                                player.setRate(rate)
+                                dismiss()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(rateLabel(rate), color = if (selected) { Ink } else { Color.White }, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -223,29 +453,23 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
     } else {
         player.subtitles
     }
-    Column(
-        modifier.safeDrawingPadding().padding(14.dp).widthIn(max = 350.dp).fillMaxWidth()
-            .background(Panel.copy(alpha = 0.97f), RoundedCornerShape(22.dp)).padding(12.dp),
-    ) {
+    Column(modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            for (kind in listOf(false, true)) {
-                val label = if (kind) {
-                    R.string.audio
-                } else {
-                    R.string.subtitles
-                }
-                val color = if (sound == kind) {
-                    Orange
-                } else {
-                    Muted
-                }
-                TextButton(onClick = { sound = kind }, Modifier.weight(1f)) {
-                    Text(stringResource(label), color = color)
+            Row(Modifier.weight(1f).clip(CircleShape).background(Ink).padding(4.dp)) {
+                for (kind in listOf(false, true)) {
+                    val label = if (kind) { R.string.audio } else { R.string.subtitles }
+                    val tint by animateColorAsState(if (sound == kind) { Orange } else { Color.Transparent }, label = "trackTab")
+                    Box(
+                        Modifier.weight(1f).height(40.dp).clip(CircleShape).background(tint).clickable { sound = kind },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(stringResource(label), color = if (sound == kind) { Ink } else { Muted }, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
             RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
         }
-        LazyColumn {
+        LazyColumn(Modifier.padding(top = 8.dp)) {
             if (!sound) {
                 item {
                     TrackRow(stringResource(R.string.sub_off), "", tracks.none { it.selected }) {
@@ -268,7 +492,7 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
 @Composable
 private fun TrackRow(name: String, codec: String, selected: Boolean, choose: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().semantics { isSelected = selected }
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(if (selected) { Orange.copy(alpha = 0.1f) } else { Color.Transparent }).semantics { isSelected = selected }
             .clickable(onClick = choose).padding(horizontal = 14.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

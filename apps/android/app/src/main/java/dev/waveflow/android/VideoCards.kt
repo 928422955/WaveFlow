@@ -1,9 +1,11 @@
 package dev.waveflow.android
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
@@ -40,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -69,10 +73,10 @@ import androidx.compose.ui.semantics.selected as isSelected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.absoluteValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -86,18 +90,33 @@ private fun Video.subtitle(): String = when {
     else -> stringResource(R.string.on_device)
 }
 
+private val localArtwork = object : LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
+    /** 两种比例共用有限的内存预算，不缓存无法读取的图片。 */
+    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
+}
+
 /** 只从应用私有目录读取已生成的缩略图，缺图时显示品牌占位。 */
 @Composable
 private fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false) {
-    val image by produceState<ImageBitmap?>(null, video.cover, portrait) {
+    val key = "${video.cover.name}:${video.added}:$portrait"
+    val cached = remember(key) { localArtwork.get(key) }
+    val image by produceState(cached, key) {
+        value = cached
+        if (cached != null) {
+            return@produceState
+        }
         value = withContext(Dispatchers.IO) {
             val first = if (portrait) { video.poster } else { video.cover }
             val fallback = if (portrait) { video.cover } else { video.poster }
             val bitmap = first.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
                 ?: fallback.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
-            bitmap?.asImageBitmap()
+            bitmap?.asImageBitmap()?.also { localArtwork.put(key, it) }
         }
     }
+    val reveal by animateFloatAsState(
+        targetValue = if (image == null) { 0f } else { 1f },
+        animationSpec = tween(220), label = "artwork",
+    )
     Box(modifier.background(Panel), contentAlignment = Alignment.Center) {
         val bitmap = image
         if (bitmap == null) {
@@ -109,7 +128,7 @@ private fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false)
                 Icon(painterResource(R.drawable.wave_mark), null, Modifier.size(38.dp), Color.White.copy(alpha = 0.38f))
             }
         } else {
-            Image(bitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Image(bitmap, null, Modifier.fillMaxSize().graphicsLayer { alpha = reveal }, contentScale = ContentScale.Crop)
         }
     }
 }
@@ -156,26 +175,38 @@ internal fun Home(
                 val action = if (video.position > 0) { R.string.resume } else { R.string.play }
                 val description = stringResource(action)
                 Box(
-                    Modifier.fillMaxWidth().aspectRatio(1.12f).clip(RoundedCornerShape(24.dp))
+                    Modifier.fillMaxWidth().aspectRatio(1.18f).graphicsLayer {
+                        val offset = (pager.currentPage - index + pager.currentPageOffsetFraction).absoluteValue.coerceAtMost(1f)
+                        scaleY = 1f - 0.08f * offset
+                        alpha = 1f - 0.38f * offset
+                    }.clip(RoundedCornerShape(24.dp))
                         .semantics { testTagsAsResourceId = true }.testTag("resume_card")
                         .clickable(onClickLabel = description) { onPlay(video) },
                 ) {
-                    Artwork(video, Modifier.fillMaxSize())
+                    Artwork(video, Modifier.fillMaxSize().graphicsLayer {
+                        val fraction = (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+                        translationX = size.width * fraction * 0.08f
+                        scaleX = 1.16f
+                        scaleY = 1.16f
+                    })
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.02f), 0.34f to Color.Transparent,
-                        1f to Color.Black.copy(alpha = 0.94f),
+                        0f to Color.Transparent, 0.35f to Color.Black.copy(alpha = 0.1f),
+                        0.78f to Color.Black.copy(alpha = 0.76f), 1f to Color(0xFF12141A),
                     )))
                     if (video.downloaded) {
                         DownloadMark(Modifier.align(Alignment.TopEnd).padding(14.dp))
                     }
-                    Column(Modifier.align(Alignment.BottomStart).padding(20.dp)) {
-                        Text(video.title, color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.Bold,
+                    Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 18.dp)) {
+                        Text(video.title, color = Color.White, fontSize = 26.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.Bold,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(video.subtitle(), Modifier.padding(top = 4.dp), Color.White.copy(alpha = 0.78f), fontSize = 13.sp)
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(video.subtitle(), color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp)
+                            Progress(video, Modifier.padding(start = 14.dp).weight(1f))
+                        }
                         Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
-                                Modifier.background(Orange, CircleShape).padding(horizontal = 18.dp, vertical = 11.dp),
+                                Modifier.background(Color.White, CircleShape).padding(horizontal = 18.dp, vertical = 11.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -185,7 +216,6 @@ internal fun Home(
                             RoundIcon(R.drawable.ic_info, R.string.detail) { show(video) }
                         }
                     }
-                    Progress(video, Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp))
                 }
             }
             if (featured.size > 1) {
@@ -419,43 +449,49 @@ internal fun VideoDetails(
     back: () -> Unit,
 ) {
     var confirm by rememberSaveable { mutableStateOf(false) }
+    val scroll = rememberScrollState()
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding(),
-        horizontalAlignment = Alignment.CenterHorizontally,
+        Modifier.fillMaxSize().verticalScroll(scroll).navigationBarsPadding(),
     ) {
-        Box(Modifier.fillMaxWidth().height(340.dp)) {
-            Artwork(video, Modifier.fillMaxSize())
-            val shade = Brush.verticalGradient(listOf(Ink.copy(alpha = 0.55f), Color.Transparent, Ink))
+        Box(Modifier.fillMaxWidth().height(340.dp).clipToBounds()) {
+            Artwork(video, Modifier.fillMaxSize().graphicsLayer { translationY = scroll.value * 0.35f })
+            val shade = Brush.verticalGradient(
+                0f to Ink.copy(alpha = 0.52f), 0.34f to Color.Transparent, 0.82f to Ink.copy(alpha = 0.85f), 1f to Ink,
+            )
             Box(Modifier.fillMaxSize().background(shade))
             Box(Modifier.statusBarsPadding().padding(12.dp)) { RoundIcon(R.drawable.ic_back, R.string.back, click = back) }
-            Text(
-                video.title, Modifier.align(Alignment.BottomCenter).padding(20.dp),
-                Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
-                maxLines = 3, overflow = TextOverflow.Ellipsis,
-            )
+            Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 12.dp)) {
+                Text(video.title, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp, lineHeight = 35.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (video.info.summary.isNotEmpty()) {
+                    Text(video.info.summary, Modifier.padding(top = 6.dp), Muted, fontSize = 14.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
-        if (video.info.summary.isNotEmpty()) {
-            Text(video.info.summary, Modifier.padding(horizontal = 20.dp), Muted, textAlign = TextAlign.Center)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(video.subtitle(), color = Muted, fontSize = 14.sp)
+            Progress(video, Modifier.padding(start = 14.dp).weight(1f))
         }
-        Text(video.subtitle(), color = Muted)
-        Progress(video, Modifier.padding(horizontal = 24.dp, vertical = 14.dp))
         val action = when {
             video.position > 0 -> R.string.resume
             video.played > 0 -> R.string.replay
             else -> R.string.play
         }
-        Button(
-            onClick = { play(video) },
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 15.dp).fillMaxWidth().height(50.dp),
-            shape = RoundedCornerShape(16.dp),
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(painterResource(R.drawable.ic_play), null, Modifier.size(16.dp))
-            Text(stringResource(action), Modifier.padding(start = 10.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold)
-        }
-        if (failed) {
-            Text(stringResource(R.string.cannot_open), Modifier.padding(18.dp), MaterialTheme.colorScheme.error)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(30.dp)) {
+            Button(
+                onClick = { play(video) },
+                modifier = Modifier.weight(1f).height(50.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Ink),
+            ) {
+                Icon(painterResource(R.drawable.ic_play), null, Modifier.size(16.dp))
+                Text(stringResource(action), Modifier.padding(start = 8.dp), fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             AnimatedContent(video.favorite, label = "favorite") { saved ->
                 if (saved) {
                     RoundIcon(R.drawable.ic_starred, R.string.unfavorite) { favorite(video) }
@@ -466,12 +502,18 @@ internal fun VideoDetails(
             val removable = !video.downloaded || (!source.running && !source.restoring && !source.fetchingCaptions && !source.removing)
             RoundIcon(R.drawable.ic_trash, R.string.remove, removable) { confirm = true }
         }
+        if (failed) {
+            Text(stringResource(R.string.cannot_open), Modifier.padding(18.dp), MaterialTheme.colorScheme.error)
+        }
         video.episode?.let { episode ->
             val copies = remember(videos, episode.season) {
                 videos.filter { it.episode?.season == episode.season }.sortedBy { it.episode?.number }
             }
-            Text(episode.label, Modifier.padding(top = 14.dp), Color.White, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(episode.label, Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+                Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
+            }
             LazyRow(contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(copies, key = { it.uri.toString() }) { entry ->
                     val selected = video.uri == entry.uri
@@ -490,17 +532,17 @@ internal fun VideoDetails(
                 value = source.inspectCopies(listOf(video))[video.uri]
             }
             check?.takeIf { it.issue != null || it.tracks > 0 }?.let {
-                Text(it.label(), Modifier.padding(8.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
+                Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
             }
         }
         if (video.downloaded && !source.offline) {
             if (source.canFetchCaptions(video)) {
                 TextButton(
-                    onClick = { source.fetchCaptions(video) },
+                    onClick = { source.fetchCaptions(video) }, modifier = Modifier.padding(start = 8.dp),
                     enabled = !source.fetchingCaptions && !source.removing && !source.restoring,
                 ) { Text(stringResource(R.string.fetch_subtitles)) }
                 source.captionStatus?.takeIf { it.uri == video.uri }?.let {
-                    Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted, textAlign = TextAlign.Center)
+                    Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted)
                 }
             }
         }

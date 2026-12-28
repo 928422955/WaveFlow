@@ -3,14 +3,19 @@ package dev.waveflow.android
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +51,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,7 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -174,9 +182,16 @@ internal fun LibraryScreen(
         AnimatedContent(
             targetState = page,
             transitionSpec = {
-                val direction = if (targetState == Page.LIBRARY) { -1 } else { 1 }
-                (fadeIn(tween(210)) + slideInHorizontally(tween(250)) { width -> direction * width / 8 })
-                    .togetherWith(fadeOut(tween(115)))
+                when {
+                    targetState == Page.DETAIL ->
+                        (fadeIn(tween(190)) + scaleIn(tween(270), initialScale = 0.93f))
+                            .togetherWith(fadeOut(tween(130)) + scaleOut(tween(220), targetScale = 1.04f))
+                    targetState == Page.LIBRARY ->
+                        (fadeIn(tween(200)) + scaleIn(tween(240), initialScale = 1.03f))
+                            .togetherWith(fadeOut(tween(150)) + slideOutHorizontally(tween(220)) { it / 6 })
+                    else -> (fadeIn(tween(180)) + slideInHorizontally(tween(250)) { it / 5 })
+                        .togetherWith(fadeOut(tween(120)))
+                }
             },
             label = "library-page",
         ) { destination ->
@@ -189,7 +204,9 @@ internal fun LibraryScreen(
                         browsing = true
                     }
                 }
-                Page.DETAIL -> detail?.let { video ->
+                Page.DETAIL -> {
+                    val entering = remember { detail }
+                    val video = detail ?: entering ?: return@AnimatedContent
                     VideoDetails(video, videos, source, show, failed, onPlay, onFavorite, {
                         detailKey = null
                         onRemove(it)
@@ -213,16 +230,16 @@ internal fun LibraryScreen(
                         RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
                         SettingsButton(source, openSettings)
                     }
-                    if (opening) {
-                        CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).size(20.dp), strokeWidth = 2.dp)
-                    }
+
                     if (failed || source.removeFailed) {
                         val message = if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }
                         Text(stringResource(message), Modifier.padding(20.dp), MaterialTheme.colorScheme.error)
                     }
                     Box(Modifier.weight(1f)) {
                         AnimatedContent(tab, transitionSpec = {
-                            fadeIn(tween(180)).togetherWith(fadeOut(tween(100)))
+                            val direction = targetState.ordinal.compareTo(initialState.ordinal)
+                            (fadeIn(tween(180)) + slideInHorizontally(tween(225)) { direction * it / 10 })
+                                .togetherWith(fadeOut(tween(120)) + slideOutHorizontally(tween(155)) { -direction * it / 14 })
                         }, label = "library-section") { section ->
                             pages.SaveableStateProvider(section.name) {
                                 Column(Modifier.fillMaxSize()) {
@@ -258,6 +275,9 @@ internal fun LibraryScreen(
                                     }
                                 }
                             }
+                        }
+                        if (opening) {
+                            CircularProgressIndicator(Modifier.align(Alignment.TopCenter).size(20.dp), strokeWidth = 2.dp)
                         }
                         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
                     }
@@ -337,9 +357,50 @@ private fun EmptyCollection(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
     ) {
-        Icon(painterResource(icon), null, Modifier.size(52.dp), Orange)
-        Text(stringResource(title), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-        Button(onClick = click) { Text(stringResource(action)) }
+        if (title == R.string.start_here) {
+            CollectionArt()
+        } else {
+            Icon(painterResource(icon), null, Modifier.size(52.dp), Orange)
+        }
+        Text(stringResource(title), color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        Button(onClick = click, modifier = Modifier.height(48.dp)) {
+            if (action == R.string.source_add) {
+                Icon(painterResource(R.drawable.ic_plus), null, Modifier.size(18.dp))
+            }
+            Text(stringResource(action), Modifier.padding(horizontal = 6.dp), fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/** 首次进入空片库时展开三张抽象封面，只使用本地矢量资源。 */
+@Composable
+private fun CollectionArt() {
+    val reveal = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { reveal.animateTo(1f, tween(520)) }
+    Box(Modifier.size(260.dp, 210.dp).background(Brush.radialGradient(
+        listOf(Orange.copy(alpha = 0.15f), Color.Transparent),
+    )), contentAlignment = Alignment.Center) {
+        val cards = listOf(
+            Triple(-1, Color(0xFF476583), R.drawable.ic_cloud),
+            Triple(1, Color(0xFF69558B), R.drawable.ic_clapperboard),
+            Triple(0, Color(0xFFCC6A3E), R.drawable.wave_mark),
+        )
+        for ((direction, tint, symbol) in cards) {
+            val shape = RoundedCornerShape(16.dp)
+            Box(
+                Modifier.size(102.dp, 140.dp).graphicsLayer {
+                    rotationZ = direction * 15f * reveal.value
+                    translationX = direction * 59.dp.toPx() * reveal.value
+                    translationY = if (direction == 0) { -9.dp.toPx() * reveal.value } else { 8.dp.toPx() }
+                    shadowElevation = 10.dp.toPx()
+                    this.shape = shape
+                }.background(Brush.linearGradient(listOf(tint, Panel)), shape)
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), shape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(painterResource(symbol), null, Modifier.size(42.dp), Color.White.copy(alpha = 0.92f))
+            }
+        }
     }
 }
 

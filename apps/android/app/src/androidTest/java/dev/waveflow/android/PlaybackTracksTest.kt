@@ -2,13 +2,20 @@ package dev.waveflow.android
 
 import android.net.ConnectivityManager
 import android.os.ParcelFileDescriptor
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -36,6 +43,28 @@ class PlaybackTracksTest {
         screen.waitUntil(10_000) {
             screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
+        screen.onNodeWithContentDescription(app.getString(R.string.tracks)).performClick()
+    }
+
+    /** 暂停后双击、横滑都应只改变时钟，不自动恢复播放；切换倍速不丢失选轨入口。 */
+    private fun verifyGestures() {
+        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performClick()
+        screen.onNodeWithContentDescription(app.getString(R.string.pause)).performClick()
+        val surface = screen.onNodeWithContentDescription(app.getString(R.string.toggle_controls))
+        val timeline = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
+        val initial = timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        surface.performTouchInput { doubleClick(Offset(width * 0.8f, centerY)) }
+        screen.waitUntil(5000) {
+            timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= initial + 9f
+        }
+        surface.performTouchInput { swipe(Offset(width * 0.4f, centerY), Offset(width * 0.65f, centerY), 350) }
+        screen.waitUntil(5000) {
+            timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= initial + 20f
+        }
+        screen.onNodeWithContentDescription(app.getString(R.string.play)).assertExists()
+        screen.onNodeWithContentDescription(app.getString(R.string.player_speed)).performClick()
+        screen.onNodeWithText("1.5×").performClick()
+        screen.onNodeWithText("1.5×").assertExists()
         screen.onNodeWithContentDescription(app.getString(R.string.tracks)).performClick()
     }
 
@@ -68,6 +97,7 @@ class PlaybackTracksTest {
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(title).performClick()
             openTracks()
+            verifyGestures()
             screen.onNodeWithText("Chinese", substring = true).performClick().assertIsSelected()
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").performClick().assertIsSelected()

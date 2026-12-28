@@ -1,0 +1,248 @@
+package dev.waveflow.android
+
+import android.provider.Settings
+import android.view.Window
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+
+private enum class Axis { TIME, LIGHT, SOUND }
+
+internal class PlayerControls {
+    var visible by mutableStateOf(true)
+    var interaction by mutableIntStateOf(0)
+    var preview by mutableStateOf<Int?>(null)
+    var holding by mutableStateOf(false)
+    var dragging by mutableStateOf(false)
+    var hint by mutableStateOf("")
+    var symbol by mutableIntStateOf(R.drawable.ic_play)
+
+    /** 反馈只延续到本次交互结束，不会永久阻挡字幕。 */
+    fun feedback(icon: Int, message: String) {
+        symbol = icon
+        hint = message
+        if (!dragging) {
+            interaction++
+        }
+    }
+
+    /** 手指松开才发出单次精确定位，系统取消手势时丢弃预览。 */
+    fun finish(player: LocalPlayer, commit: Boolean) {
+        if (commit) {
+            preview?.let(player::seek)
+        }
+        preview = null
+        dragging = false
+        hint = ""
+        interaction++
+    }
+}
+
+/** 双击两侧跳转，中间切换暂停；长按仅临时加速，松手和取消都恢复原速。 */
+@Composable
+internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, window: Window) {
+    val toggle = stringResource(R.string.toggle_controls)
+    val vibration = LocalHapticFeedback.current
+    val initial = remember(window) { window.attributes.screenBrightness }
+    DisposableEffect(window) {
+        onDispose {
+            if (window.attributes.screenBrightness != initial) {
+                window.attributes = window.attributes.apply { screenBrightness = initial }
+            }
+        }
+    }
+    Box(
+        Modifier.fillMaxSize().semantics {
+            contentDescription = toggle
+            onClick {
+                controls.visible = !controls.visible
+                true
+            }
+        }.pointerInput(player) {
+            var previous = player.speed
+            detectTapGestures(
+                onTap = { controls.visible = !controls.visible },
+                onDoubleTap = { point ->
+                    val fraction = point.x / size.width
+                    val skip = when {
+                        fraction < 0.35f -> -10
+                        fraction > 0.65f -> 10
+                        else -> 0
+                    }
+                    if (skip == 0) {
+                        player.toggle()
+                        controls.visible = player.paused
+                        return@detectTapGestures
+                    }
+                    if (player.ready && !player.completed && player.duration > 0) {
+                        val target = (player.seconds + skip).coerceIn(0, player.duration)
+                        player.seek(target)
+                        controls.feedback(R.drawable.ic_replay10, clock(target))
+                    }
+                },
+                onLongPress = {
+                    if (player.ready && !player.paused && !player.completed) {
+                        previous = player.speed
+                        player.setRate(2.0)
+                        controls.holding = true
+                        controls.feedback(R.drawable.ic_next, "2×")
+                        vibration.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
+                },
+                onPress = {
+                    try {
+                        tryAwaitRelease()
+                    } finally {
+                        if (controls.holding) {
+                            player.setRate(previous)
+                            controls.holding = false
+                            controls.hint = ""
+                            controls.interaction++
+                        }
+                    }
+                },
+            )
+        }.pointerInput(player) {
+            var axis: Axis? = null
+            var start = 0
+            var distance = 0f
+            detectDragGestures(
+                onDragStart = {
+                    axis = null
+                    distance = 0f
+                },
+                onDragEnd = { controls.finish(player, true) },
+                onDragCancel = { controls.finish(player, false) },
+            ) { change, delta ->
+                if (controls.holding || !player.ready || player.completed) {
+                    return@detectDragGestures
+                }
+                if (axis == null) {
+                    axis = when {
+                        abs(delta.x) >= abs(delta.y) -> Axis.TIME
+                        change.position.x < size.width / 2 -> Axis.LIGHT
+                        else -> Axis.SOUND
+                    }
+                    start = when (axis) {
+                        Axis.LIGHT -> brightness(window)
+                        Axis.SOUND -> player.volume
+                        else -> player.seconds
+                    }
+                }
+                change.consume()
+                controls.dragging = true
+                if (axis == Axis.TIME) {
+                    distance += delta.x
+                    val span = player.duration.coerceAtMost(120)
+                    val target = (start + (distance * span / size.width).roundToInt()).coerceIn(0, player.duration)
+                    controls.preview = target
+                    controls.feedback(R.drawable.ic_arrow_down_up, "${clock(target)} / ${clock(player.duration)}")
+                    return@detectDragGestures
+                }
+                distance -= delta.y
+                val level = (start + (distance * 150 / size.height).roundToInt()).coerceIn(0, 100)
+                if (axis == Axis.LIGHT) {
+                    val value = level.coerceAtLeast(2) / 100f
+                    if (window.attributes.screenBrightness != value) {
+                        window.attributes = window.attributes.apply { screenBrightness = value }
+                    }
+                    controls.feedback(R.drawable.ic_sun, "${level.coerceAtLeast(2)}%")
+                } else {
+                    player.adjustVolume(level)
+                    controls.feedback(R.drawable.ic_volume, "$level%")
+                }
+            }
+        },
+    )
+}
+
+/** 优先采用窗口亮度，尚未手调时只读取系统值，不改系统设置。 */
+private fun brightness(window: Window): Int {
+    val value = window.attributes.screenBrightness
+    if (value >= 0f) {
+        return (value * 100).roundToInt()
+    }
+    return Settings.System.getInt(window.context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) * 100 / 255
+}
+
+/** 将快速手势引起的刷新限制在反馈胶囊内。 */
+@Composable
+internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
+    val active = controls.dragging || controls.holding
+    val message = controls.hint
+    var last by remember { mutableStateOf("") }
+    LaunchedEffect(message, active) {
+        if (message.isNotEmpty()) {
+            last = message
+            if (!active) {
+                delay(750)
+                controls.hint = ""
+            }
+        }
+    }
+    AnimatedVisibility(
+        visible = message.isNotEmpty(), modifier = modifier,
+        enter = fadeIn(tween(110)) + scaleIn(initialScale = 0.85f),
+        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.94f),
+    ) {
+        Row(
+            Modifier.background(Panel.copy(alpha = 0.94f), CircleShape).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val label = when (controls.symbol) {
+                R.drawable.ic_volume -> R.string.player_volume
+                R.drawable.ic_sun -> R.string.player_brightness
+                R.drawable.ic_next -> R.string.player_speed
+                else -> R.string.player_time
+            }
+            Icon(painterResource(controls.symbol), stringResource(label), Modifier.size(22.dp).graphicsLayer {
+                if (controls.symbol == R.drawable.ic_arrow_down_up) {
+                    rotationZ = 90f
+                }
+            }, Orange)
+            Text(message.ifEmpty { last }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+        }
+    }
+}

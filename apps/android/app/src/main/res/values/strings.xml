@@ -145,4 +145,11 @@
     <string name="update_verified">Verified</string>
     <string name="update_verifying">Verifying…</string>
     <string name="update_connect">Cannot reach GitHub</string>
+    <string name="player_speed">Playback speed</string>
+    <string name="player_landscape">Landscape</string>
+    <string name="player_portrait">Portrait</string>
+    <string name="player_volume">Volume</string>
+    <string name="player_brightness">Brightness</string>
+    <string name="player_time">Playback position</string>
+    <string name="player_loading">Loading video</string>
 </resources>

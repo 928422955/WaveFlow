@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.view.SurfaceHolder
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -14,6 +15,8 @@ import androidx.core.content.edit
 import dev.jdtech.mpv.MPVLib
 import java.io.Closeable
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal data class PlaybackTrack(
     val id: Int,
@@ -34,13 +37,22 @@ internal class LocalPlayer(
     private val history = context.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
     private val engine = checkNotNull(MPVLib.create(context))
     private var attached = false
+    private var outputSize = ""
     private var started = false
+    var closing by mutableStateOf(false)
+        private set
     private var closed = false
     private var loaded = false
     private var confirmed = false
     private var softwareOnly = false
     private var seekTarget = history.getInt(uri.toString(), 0)
     private val seekTimeout = Runnable { recoverSeek() }
+    var speed by mutableDoubleStateOf(1.0)
+        private set
+    var volume = 100
+        private set
+    var ready by mutableStateOf(false)
+        private set
     var paused by mutableStateOf(false)
         private set
     var failed by mutableStateOf(false)
@@ -71,6 +83,8 @@ internal class LocalPlayer(
         engine.setOptionString("start", seekTarget.toString())
         engine.init()
         engine.addObserver(this)
+        engine.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        engine.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_INT64)
     }
 
     /** 画面恢复时只重绑输出，不重复打开文件或重置进度。 */
@@ -80,13 +94,9 @@ internal class LocalPlayer(
         }
         engine.attachSurface(holder.surface)
         attached = true
-        engine.setPropertyString("force-window", "yes")
         if (started) {
             engine.setPropertyString("vo", "gpu")
-            return
         }
-        started = true
-        loadFile()
     }
 
     /** 仅向解码器传入当前持有的文件描述符，退出时再关闭。 */
@@ -96,8 +106,21 @@ internal class LocalPlayer(
 
     /** 旋转后按实际输出尺寸更新视频比例。 */
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (attached) {
-            engine.setPropertyString("android-surface-size", "${width}x$height")
+        if (!closed && attached) {
+            val size = "${width}x$height"
+            if (size == outputSize) {
+                return
+            }
+            outputSize = size
+            engine.setPropertyString("android-surface-size", size)
+            if (!started) {
+                started = true
+                loadFile()
+                return
+            }
+            if (loaded && confirmed && paused) {
+                engine.command(arrayOf("seek", "0", "relative+exact"))
+            }
         }
     }
 
@@ -107,14 +130,15 @@ internal class LocalPlayer(
     }
 
     /** 避免页面退出和系统回调重复释放同一窗口。 */
+    @Synchronized
     private fun detach() {
         if (!attached) {
             return
         }
         engine.setPropertyString("vo", "null")
-        engine.setPropertyString("force-window", "no")
         engine.detachSurface()
         attached = false
+        outputSize = ""
     }
 
     /** 用每类轨道的实际 ID 选轨，文件中的排列次序不等同于轨道编号。 */
@@ -174,12 +198,12 @@ internal class LocalPlayer(
 
     /** 只恢复本片已确认过的选择，轨道编号、编码或名称不符时保留内核默认值。 */
     private fun restoreTracks() {
-        refreshTracks()
         val sound = history.getString("aid:$uri", null)
         val text = history.getString("sid:$uri", null)
         if (sound == null && text == null) {
             return
         }
+        refreshTracks()
         audio.singleOrNull { it.identity == sound }?.let {
             engine.setPropertyString("aid", it.id.toString())
         }
@@ -191,6 +215,24 @@ internal class LocalPlayer(
             }
         }
         refreshTracks()
+    }
+
+    /** 倍速仅应用于当前播放器，长按结束时可恢复之前的选择。 */
+    fun setRate(rate: Double) {
+        if (closed || rate !in 0.5..2.0 || speed == rate) {
+            return
+        }
+        engine.setPropertyDouble("speed", rate)
+        speed = rate
+    }
+
+    /** 仅调节本片音量，不改系统音量，也不做额外增益。 */
+    fun adjustVolume(percent: Int) {
+        if (closed || volume == percent) {
+            return
+        }
+        volume = percent.coerceIn(0, 100)
+        engine.setPropertyDouble("volume", volume.toDouble())
     }
 
     /** 保留原始比例，只在用户明确选择时裁剪画面。 */
@@ -234,8 +276,7 @@ internal class LocalPlayer(
                 return@post
             }
             main.removeCallbacks(seekTimeout)
-            if (!confirmed) {
-                duration = engine.getPropertyInt("duration") ?: 0
+            if (!ready) {
                 history.edit {
                     putLong("played:$uri", System.currentTimeMillis())
                     if (duration > 0) {
@@ -244,8 +285,9 @@ internal class LocalPlayer(
                 }
             }
             confirmed = true
-            updateClock()
+            ready = true
             if (paused) {
+                updateClock()
                 savePosition()
             }
         }
@@ -273,12 +315,37 @@ internal class LocalPlayer(
         }
     }
 
-    /** 使用实际解码时钟更新显示，跳转期间不持久化预览位置。 */
-    fun updateClock() {
+    /** 由内核推送整秒变化，暂停或隐藏控制层时不需要界面定时查询。 */
+    override fun eventProperty(property: String, value: Long) {
+        if (value !in 0..Int.MAX_VALUE.toLong()) {
+            return
+        }
+        main.post {
+            if (closed) {
+                return@post
+            }
+            if (property == "duration" && value > 0) {
+                duration = value.toInt()
+                if (ready) {
+                    history.edit { putInt("duration:$uri", duration) }
+                }
+            }
+            if (property == "time-pos" && loaded && confirmed) {
+                acceptPosition(value.toInt())
+            }
+        }
+    }
+
+    /** 暂停和跳转完成时即时校准，不把未确认的预览位置写入断点。 */
+    private fun updateClock() {
         if (!loaded || !confirmed || closed || engine.getPropertyBoolean("seeking") == true) {
             return
         }
-        val position = engine.getPropertyInt("time-pos") ?: return
+        engine.getPropertyInt("time-pos")?.let(::acceptPosition)
+    }
+
+    /** 控制层只读取变化后的秒数，持久化仍按五秒间隔。 */
+    private fun acceptPosition(position: Int) {
         if (position < 0 || position == seconds) {
             return
         }
@@ -323,7 +390,11 @@ internal class LocalPlayer(
 
     /** 切换播放状态；完播后从头重播，不继承初次加载的断点。 */
     fun toggle() {
+        if (closed) {
+            return
+        }
         if (completed) {
+            ready = false
             completed = false
             seconds = 0
             seekTarget = 0
@@ -340,7 +411,7 @@ internal class LocalPlayer(
 
     /** 只在文件就绪后提交绝对秒数跳转。 */
     fun seek(target: Int) {
-        if (loaded && duration > 0) {
+        if (!closed && loaded && duration > 0) {
             main.removeCallbacks(seekTimeout)
             seekTarget = target.coerceIn(0, duration)
             confirmed = false
@@ -364,15 +435,27 @@ internal class LocalPlayer(
 
     /** 先停观察和解码再关文件，迟到的事件不再访问原生对象。 */
     override fun close() {
+        release {}
+    }
+
+    /** 停用交互后在工作线程等待视频输出释放，系统同步销毁 Surface 时仍等待解绑完成。 */
+    fun release(detached: () -> Unit) {
         if (closed) {
             return
         }
         savePosition()
         closed = true
+        closing = true
         engine.removeObserver(this)
         main.removeCallbacksAndMessages(null)
-        detach()
-        engine.destroy()
-        descriptor.close()
+        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+            try {
+                detach()
+                main.post(detached)
+                engine.destroy()
+            } finally {
+                descriptor.close()
+            }
+        }
     }
 }

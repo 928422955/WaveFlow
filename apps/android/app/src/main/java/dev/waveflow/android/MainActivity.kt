@@ -2,9 +2,9 @@ package dev.waveflow.android
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,17 +12,35 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -40,6 +58,7 @@ class MainActivity : ComponentActivity() {
     private var player by mutableStateOf<LocalPlayer?>(null)
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
+    private var startingPlayer by mutableStateOf(false)
     private var opening by mutableStateOf(false)
 
     /** 只读取持久化索引；播放器返回后恢复原页签、详情和滚动位置。 */
@@ -50,30 +69,44 @@ class MainActivity : ComponentActivity() {
         app.attach()
         setContent {
             val picker = rememberLauncherForActivityResult(PickVideos(), ::importVideos)
-            val screens = rememberSaveableStateHolder()
             MaterialTheme(colorScheme = darkColorScheme(
                 primary = Orange, onPrimary = Ink, surface = Panel, background = Ink,
                 onSurface = Color.White, onSurfaceVariant = Muted,
                 inverseSurface = Color(0xFF302F36), inverseOnSurface = Color.White, inversePrimary = Orange,
             )) {
                 val active = player
-                if (active == null) {
-                    screens.SaveableStateProvider("library") {
-                        LibraryScreen(
-                            videos, failed, opening, source,
-                            onPlay = ::open,
-                            onFavorite = ::favorite,
-                            onRemove = ::forget,
-                            onAdd = { picker.launch(arrayOf("video/*")) },
-                        )
-                    }
+                val libraryLayer = if (active == null) {
+                    Modifier.fillMaxSize()
                 } else {
+                    Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
+                }
+                Box(libraryLayer) {
+                    LibraryScreen(
+                        videos, failed, opening && !startingPlayer, source,
+                        onPlay = ::open,
+                        onFavorite = ::favorite,
+                        onRemove = ::forget,
+                        onAdd = { picker.launch(arrayOf("video/*")) },
+                    )
+                }
+                if (active != null) {
                     val episode = videos.find { it.uri == active.uri }?.episode
                     val next = episode?.next(videos)
                     key(active) {
-                        Playback(active, videoName, ::leavePlayback, episode, next) {
-                            leavePlayback()
-                            open(it)
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback)
+                    }
+                }
+                var waiting by remember { mutableStateOf(false) }
+                LaunchedEffect(startingPlayer) {
+                    if (startingPlayer) {
+                        delay(190)
+                    }
+                    waiting = startingPlayer
+                }
+                AnimatedVisibility(waiting || active?.closing == true, enter = fadeIn(tween(120)), exit = fadeOut(tween(170))) {
+                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                        if (startingPlayer) {
+                            CircularProgressIndicator()
                         }
                     }
                 }
@@ -118,23 +151,35 @@ class MainActivity : ComponentActivity() {
             return
         }
         opening = true
+        startingPlayer = true
         failed = false
         lifecycleScope.launch {
-            var descriptor: ParcelFileDescriptor? = null
+            var pending: LocalPlayer? = null
             try {
-                val captions = withContext(Dispatchers.IO) {
-                    descriptor = contentResolver.openFileDescriptor(video.uri, "r")
-                    if (video.downloaded && !library.validSize(video.uri.toString(), descriptor?.statSize ?: -1L)) {
-                        throw IOException()
+                withContext(Dispatchers.IO) {
+                    val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
+                    try {
+                        if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
+                            throw IOException()
+                        }
+                        pending = LocalPlayer(applicationContext, video.uri, file, library.captions.files(video.uri))
+                    } finally {
+                        if (pending == null) {
+                            file.close()
+                        }
                     }
-                    library.captions.files(video.uri)
                 }
-                val file = descriptor ?: throw IOException()
-                player = LocalPlayer(applicationContext, video.uri, file, captions)
-                descriptor = null
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    return@launch
+                }
+                player = pending
+                pending = null
                 videoName = video.title
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                library.capture(video.uri)
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
             } catch (_: IOException) {
                 failed = true
             } catch (_: SecurityException) {
@@ -142,7 +187,11 @@ class MainActivity : ComponentActivity() {
             } catch (_: IllegalArgumentException) {
                 failed = true
             } finally {
-                descriptor?.close()
+                pending?.close()
+                if (player == null && !isDestroyed) {
+                    restoreWindow()
+                }
+                startingPlayer = false
                 opening = false
             }
         }
@@ -178,11 +227,30 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 退出播放后读取最新断点，恢复系统息屏策略。 */
-    private fun leavePlayback() {
-        player?.close()
-        player = null
-        app.refresh()
+    private fun leavePlayback(next: Video? = null) {
+        val current = player ?: return
+        current.release {
+            if (isDestroyed || player !== current) {
+                return@release
+            }
+            player = null
+            app.refresh()
+            if (next != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                open(next)
+                return@release
+            }
+            restoreWindow()
+        }
+    }
+
+    /** 离开播放器才恢复旋转与系统栏，连续切集不闪回竖屏。 */
+    private fun restoreWindow() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            show(WindowInsetsCompat.Type.systemBars())
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
     /** 应用不可见时不继续播放声音。 */
