@@ -3,6 +3,19 @@ import { SeekClock } from './seek'
 
 const paused={position:20,duration:120,seeking:false,ended:false,paused:true,speed:1,loaded:true}
 
+it('退出时接受刚定位完成的稳定时钟，不接受未发送、旧位置或超时的错误落点',()=>{
+  const clock=new SeekClock()
+  const serial=clock.begin(20)
+  expect(clock.confirmExit(paused,0)).toBe(false)
+  clock.sent(serial,10)
+  expect(clock.confirmExit({...paused,position:15},25)).toBe(false)
+  expect(clock.confirmExit({...paused,position:34},9500)).toBe(false)
+  expect(clock.confirmExit(paused,100)).toBe(true)
+  expect(clock.target).toBeUndefined()
+  clock.sent(clock.begin(44),300)
+  expect(clock.confirmExit({...paused,paused:false,speed:2,position:44.4},510)).toBe(true)
+})
+
 it('等待最新定位后的时钟，丢弃旧轮询和中间位置',()=>{
   const clock=new SeekClock()
   const abandoned=clock.begin(20)

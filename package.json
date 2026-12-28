@@ -5,6 +5,10 @@
   "scripts": {
     "test:update": "node apps/desktop/scripts/test-update.mjs",
     "test:desktop": "node apps/desktop/scripts/desktop-regression.mjs",
+    "test:p0": "node apps/desktop/scripts/desktop-regression.mjs --p0",
+    "test:p1": "node apps/desktop/scripts/desktop-regression.mjs --p1",
+    "test:batch": "node apps/desktop/scripts/desktop-regression.mjs --all",
+    "test:retry": "node apps/desktop/scripts/desktop-regression.mjs --retry",
     "package:windows": "node apps/desktop/scripts/package.mjs release",
     "setup:mpv": "powershell.exe -NoProfile -File scripts/setup-mpv.ps1",
     "fixture": "node apps/desktop/scripts/fixture.mjs",

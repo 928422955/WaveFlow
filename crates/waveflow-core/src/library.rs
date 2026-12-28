@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::Catalog,
-    sources::{Feature, Item, Kind, MovieIds, media},
+    sources::{Feature, Item, Kind, MovieIds, local_media},
 };
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -337,7 +337,7 @@ fn artwork_paths(
 pub fn read_art(root: &str, key: &str, tag: &str) -> Result<Vec<u8>> {
     let video = crate::sources::local_path(root, key)?;
     let name = tag.splitn(4, ':').nth(3).ok_or("invalid")?;
-    if !media(&video) || name.contains(['/', '\\', ':']) {
+    if !local_media(&video) || name.contains(['/', '\\', ':']) {
         return Err("invalid".into());
     }
     let parent = video.parent().ok_or("invalid")?;
@@ -733,7 +733,7 @@ impl Catalog {
                 continue;
             }
             let path = entry.path();
-            if media(path) {
+            if local_media(path) {
                 let Ok(meta) = entry.metadata() else {
                     skipped += 1;
                     continue;

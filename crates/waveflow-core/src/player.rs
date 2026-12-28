@@ -105,6 +105,8 @@ pub struct Chapter {
 pub struct Signal {
     #[cfg(debug_assertions)]
     pub subtitle_style: [String; 4],
+    #[cfg(debug_assertions)]
+    pub buffer_bytes: Option<u64>,
     pub container: String,
     pub file_size: Option<u64>,
     pub video_bitrate: Option<f64>,
@@ -165,6 +167,7 @@ pub struct Snapshot {
     pub sub_inset: u32,
     pub sub_enabled: bool,
     pub secondary_subtitle: i32,
+    pub audio_revision: u32,
     pub tracks: Vec<Track>,
     pub codec: String,
     pub decoder: String,
@@ -241,6 +244,7 @@ pub struct Player {
     diagnostics: bool,
     tracks: Option<Vec<Track>>,
     track_change: Option<Instant>,
+    audio_revision: u32,
     fullscreen_request: bool,
     api: Api,
     handle: usize,
@@ -346,6 +350,7 @@ impl Player {
             diagnostics: false,
             tracks: None,
             track_change: None,
+            audio_revision: 0,
             fullscreen_request: false,
             api,
             handle,
@@ -400,6 +405,9 @@ impl Player {
             (player.api.observe)(player.handle as Handle, 1, c"track-list".as_ptr(), 0)
         })?;
         if window.is_some() {
+            checked(unsafe {
+                (player.api.observe)(player.handle as Handle, 2, c"audio-device-list".as_ptr(), 0)
+            })?;
             player.run(&["define-section","waveflow",
                 "MBTN_LEFT_DBL script-message wf-fullscreen\nWHEEL_UP add volume 5\nWHEEL_DOWN add volume -5","force"])?;
             player.run(&["enable-section", "waveflow"])?;
@@ -439,6 +447,16 @@ impl Player {
         let mut pointers = args.iter().map(|value| value.as_ptr()).collect::<Vec<_>>();
         pointers.push(ptr::null());
         checked(unsafe { (self.api.command)(self.handle as Handle, pointers.as_ptr()) })
+    }
+
+    /// 网络预读只接受三个内存档位；本地片源和未知设置恢复默认上限。
+    pub fn buffer_limit(&self, mib: Option<u16>) -> Result<()> {
+        let limit = match mib {
+            Some(32) => "32MiB",
+            Some(256) => "256MiB",
+            _ => "96MiB",
+        };
+        self.write(self.api.set, "demuxer-max-bytes", limit)
     }
 
     /// 清理旧事件后替换媒体，加载完成以引擎事件为准。
@@ -744,6 +762,9 @@ impl Player {
                 }
                 21 => self.track_change = None,
                 22 if event.userdata == 1 => self.tracks = None,
+                22 if event.userdata == 2 => {
+                    self.audio_revision = self.audio_revision.wrapping_add(1);
+                }
                 16 if !event.data.is_null() => {
                     let message = unsafe { &*event.data.cast::<ClientMessage>() };
                     if message.count == 1
@@ -786,7 +807,7 @@ impl Player {
         tracks
     }
 
-    /// 只在展开音频页时枚举设备，不把设备列表塞进每轮快照。
+    /// 只在设备变更或展开音频页时按需枚举，不把设备列表塞进每轮快照。
     pub fn audio_devices(&self) -> (String, Vec<(String, String)>) {
         let count = self
             .read("audio-device-list/count")
@@ -845,6 +866,8 @@ impl Player {
         Signal {
             #[cfg(debug_assertions)]
             subtitle_style: SUBTITLE_PROPERTIES.map(|key| self.read(key)),
+            #[cfg(debug_assertions)]
+            buffer_bytes: self.read("demuxer-max-bytes").parse().ok(),
             container: self.read("file-format"),
             file_size: self.read("file-size").parse().ok(),
             video_bitrate: number("video-bitrate"),
@@ -899,6 +922,7 @@ impl Player {
         let sub_enabled = flag("sub-visibility");
         Snapshot {
             network: false,
+            audio_revision: self.audio_revision,
             stale_opening: false,
             sync_failed: false,
             signal: None,

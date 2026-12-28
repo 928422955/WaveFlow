@@ -6,7 +6,13 @@ use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::Path, sync::LazyLock, time::Duration};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::LazyLock,
+    time::Duration,
+};
 use tempfile::{Builder, NamedTempFile};
 use uuid::Uuid;
 
@@ -574,6 +580,48 @@ pub fn media(path: &Path) -> bool {
             | "flv"
             | "wmv"
     )
+}
+
+/// 桌面本地片库允许 STRM；不扩展 WebDAV、系统打开和视频解码器的文件白名单。
+pub(crate) fn local_media(path: &Path) -> bool {
+    media(path)
+        || cfg!(feature = "desktop")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+}
+
+/// 仅在播放时展开来源目录内的单行 STRM，使用匿名 HTTP 请求，不给播放器传入清单或自定义请求头。
+fn local_target(root: &str, key: &str) -> Result<Target> {
+    let path = local_path(root, key)?;
+    if !local_media(&path) || !path.is_file() {
+        return Err("invalid".into());
+    }
+    if media(&path) {
+        return Ok(Target::File(path.to_string_lossy().into_owned()));
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .map_err(|_| "missing")?
+        .take(16385)
+        .read_to_string(&mut text)
+        .map_err(|_| "invalid")?;
+    if text.len() > 16384 {
+        return Err("tooLarge".into());
+    }
+    let raw = text.trim_start_matches('\u{feff}').trim();
+    if raw.contains(['|', '\\']) || raw.chars().any(char::is_control) {
+        return Err("invalid".into());
+    }
+    let url = endpoint(raw, false)?;
+    if !media(Path::new(url.path())) {
+        return Err("invalid".into());
+    }
+    Ok(Target::Network(
+        Box::new(client()?.get(url)),
+        Vec::new(),
+        Vec::new(),
+    ))
 }
 
 /// 固定服务根路径，登录和签名信息不得混入持久化地址。
@@ -1236,13 +1284,9 @@ impl Source {
             Kind::Local => {
                 let root = self.endpoint.clone();
                 let key = key.to_owned();
-                let path = tokio::task::spawn_blocking(move || local_path(&root, &key))
+                return tokio::task::spawn_blocking(move || local_target(&root, &key))
                     .await
-                    .map_err(|_| "storage")??;
-                if !media(&path) {
-                    return Err("invalid".into());
-                }
-                return Ok(Target::File(path.to_string_lossy().into_owned()));
+                    .map_err(|_| "storage")?;
             }
             Kind::Fn | Kind::Emby | Kind::Jellyfin => {
                 let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
@@ -1312,7 +1356,7 @@ fn local_items(root: &str, key: &str) -> Result<Vec<Item>> {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if !kind.is_dir() && (!kind.is_file() || !media(&entry.path())) {
+        if !kind.is_dir() && (!kind.is_file() || !local_media(&entry.path())) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1634,5 +1678,43 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items[0].folder);
         assert!(local_items(root, "..").is_err());
+    }
+
+    /// 只允许本地单行 HTTP 直链；扫描不展开文件，拒绝播放列表、认证信息和越界路径。
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn local_stream_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().to_str().unwrap();
+        let key = "Film.STRM";
+        let file = folder.path().join(key);
+        fs::write(&file, "\u{feff}https://example.invalid/movie.mp4\r\n").unwrap();
+        let items = local_items(root, "").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, key);
+        assert!(!media(&file));
+        let Target::Network(request, _, _) = local_target(root, key).unwrap() else {
+            panic!("expected a network stream");
+        };
+        let request = request.build().unwrap();
+        assert_eq!(request.url().path(), "/movie.mp4");
+        assert!(!request.headers().contains_key("authorization"));
+        for bad in [
+            "file:///movie.mp4",
+            "https://example.invalid/movie.mp4\nhttp://example.invalid/second.mp4",
+            "https://user@example.invalid/movie.mp4",
+            "https://example.invalid/file?key=private",
+            "http://example.invalid/list.m3u8",
+            "http://example.invalid/folder/file.strm",
+            "#EXTM3U\nhttps://example.invalid/movie.mp4",
+            "http://example.invalid/movie.mkv|User-Agent=abc",
+            "../movie.mkv",
+        ] {
+            fs::write(&file, bad).unwrap();
+            assert!(local_target(root, key).is_err());
+        }
+        fs::write(&file, " ".repeat(16385)).unwrap();
+        assert!(local_target(root, key).is_err());
+        assert!(local_target(root, "..").is_err());
     }
 }

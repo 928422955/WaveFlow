@@ -84,7 +84,7 @@ async function exercise() {
     await until('WebView2',()=>fetch(address+'/json/version').then(response=>response.ok).catch(()=>false))
     browser=await chromium.connectOverCDP(address)
     const page=await until('library',()=>browser.contexts().flatMap(context=>context.pages()).find(tab=>tab.url().startsWith('http://tauri.localhost') || tab.url().startsWith('https://tauri.localhost')))
-    await page.getByTestId('update-check').waitFor()
+    await page.getByTestId('settings').waitFor()
     await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|set_position',{label:'main',value:{Physical:{x:-16000,y:-16000}}}))
     return page
   }
@@ -108,6 +108,15 @@ async function exercise() {
     assert.equal(statSync(join(installed,'libmpv-2.dll')).size,statSync(new URL('../../../.local/libmpv-2.dll',import.meta.url)).size)
     let page=await start()
     const by=name=>page.getByTestId(name)
+    /** 手动入口只在设置中，打开页面本身不检查。 */
+    async function openUpdates() {
+      assert.equal(await by('update-check').count(),0)
+      await by('settings').click()
+      await by('settings-updates').click()
+      await by('update-check').waitFor()
+    }
+    await openUpdates()
+    assert.equal(checks,0)
     await by('update-check').click()
     await until('bad signature blocked',async()=>await by('update-result').getAttribute('data-state',{timeout:10000})==='signature')
     assert.equal(await by('update-ready').count(),0)
@@ -129,25 +138,32 @@ async function exercise() {
     await by('update-ready').waitFor()
     assert.equal(downloads,2)
     assert.equal(checks,2)
+    await by('update-ready').click()
+    await by('update-later').click()
+    assert.equal(installedStatus(exe).version,old.version)
+    await openUpdates()
     await by('update-check').click()
-    await by('update-refresh').click()
-    await until('manual refresh with cache',async()=>checks===3 && await by('update-refresh').isEnabled())
+    await until('manual refresh with cache',async()=>checks===3 && await by('update-check').isEnabled())
     assert.equal(downloads,2)
     await page.keyboard.press('Escape')
     const cached=join(process.env.LOCALAPPDATA,identifier,'updates','pending.bin')
     assert.equal(statSync(cached).size,statSync(target.exe).size)
     writeFileSync(cached,'damaged after download')
     await by('update-ready').click()
-    await by('update-result').waitFor()
-    assert.equal(await by('update-result').getAttribute('data-state'),'signature')
+    await by('update-confirm').click()
+    await by('update-error').waitFor()
+    assert.equal(await by('update-error').getAttribute('data-state'),'signature')
     assert(!existsSync(cached))
     assert.equal(installedStatus(exe).version,old.version)
-    await by('update-retry').click()
-    await by('update-ready').waitFor()
+    await by('update-later').click()
+    await openUpdates()
+    await by('update-check').click()
+    await by('settings-install').waitFor()
     await page.keyboard.press('Escape')
     assert.equal(downloads,3)
     const previous=child.pid
-    await by('update-ready').click({noWaitAfter:true}).catch(error=>{
+    await by('update-ready').click()
+    await by('update-confirm').click({noWaitAfter:true}).catch(error=>{
       if (!page.isClosed()) {
         throw error
       }
@@ -161,6 +177,7 @@ async function exercise() {
     assert.equal(installedStatus(exe).pid,status.pid)
     await by('source-menu').waitFor()
     assert.equal(await page.evaluate(()=>localStorage.getItem('upgradeProbe')),'preserved')
+    await openUpdates()
     await by('update-check').click()
     await by('update-result').waitFor()
     assert.equal(await by('update-result').getAttribute('data-state'),'latest')

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ArrowDown, ArrowUp, Eye, EyeOff, SlidersHorizontal, X } from 'lucide-vue-next'
+import { ArrowDown, ArrowUp, ChevronRight, Eye, EyeOff, SlidersHorizontal, X } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import { homeLayout, type HomeLayout } from './discovery'
 
-const props=defineProps<{unified:boolean}>()
+const props=defineProps<{unified:boolean,settings?:boolean}>()
 const layout=defineModel<HomeLayout>({required:true})
 const dialog=ref<HTMLDialogElement>()
 const {t}=useI18n()
@@ -31,7 +31,8 @@ function toggle(name:string) {
 </script>
 
 <template>
-  <button data-testid="home-layout" :aria-label="t('editHome')" :data-tip="t('editHome')" @click="dialog?.showModal()"><SlidersHorizontal/></button>
+  <button v-if="settings" class="pref-link" data-testid="settings-layout" @click="dialog?.showModal()">{{t('settings.customize')}}<ChevronRight/></button>
+  <button v-else data-testid="home-layout" :aria-label="t('editHome')" :data-tip="t('editHome')" @click="dialog?.showModal()"><SlidersHorizontal/></button>
   <Teleport to="body">
     <dialog ref="dialog" class="home-layout" aria-labelledby="layout-title" data-testid="layout-editor">
       <header class="row">

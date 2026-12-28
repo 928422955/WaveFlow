@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from './domain'
+import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, secondaryTrack, subtitlePreference, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from './domain'
+
+it('副字幕只认指定轨道，重封装、主副重复、关字幕和损坏记录不会误选',()=>{
+  const primary:Track={id:1,kind:'sub',title:'简体',lang:'zho',codec:'ass',forced:false,selected:true}
+  const secondary:Track={...primary,id:2,title:'English',lang:'eng',selected:false}
+  const stored=JSON.stringify(subtitlePreference(secondary))
+  const tracks=[primary,{...secondary,id:3}]
+  expect(secondaryTrack(tracks,stored,1)).toBe(3)
+  expect(secondaryTrack(tracks,stored,3)).toBeUndefined()
+  expect(secondaryTrack(tracks,stored,0)).toBeUndefined()
+  expect(secondaryTrack([primary],stored,1)).toBeUndefined()
+  expect(secondaryTrack([...tracks,{...secondary,id:4}],stored,1)).toBeUndefined()
+  expect(secondaryTrack(tracks,'{',1)).toBeUndefined()
+  expect(secondaryTrack(tracks,null,1)).toBeUndefined()
+})
 
 it('历史记录明确为特别篇时，不因目标集的错误季号恢复自动连播',()=>{
   const title={id:'nas',key:'video:1',name:'归途',season:'season:show:extras',seasonNumber:0,episode:1}

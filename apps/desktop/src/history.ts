@@ -36,7 +36,7 @@ export async function clearHistory() {
 }
 
 /** 新版记录来自 SQLite；旧版断点和单独打开的本机文件从原键回退。 */
-export async function readPosition(item:Selection,version?:string,multi=false,account?:SavedTitle[]):Promise<{position:number,unavailable?:boolean,remoteUpdated?:number}> {
+export async function readPosition(item:Selection,version?:string,multi=false,account?:SavedTitle[],recovering=false):Promise<{position:number,unavailable?:boolean,remoteUpdated?:number}> {
   const legacy=Number(localStorage.getItem(playbackKey('position',item.id,item.key,version)))
   if (!item.id) {
     return {position:legacy}
@@ -49,7 +49,8 @@ export async function readPosition(item:Selection,version?:string,multi=false,ac
       Promise.race([request,new Promise<undefined>(resolve=>window.setTimeout(()=>resolve(undefined),1200))])
     ])
     const remote=details?.[0].remote
-    const unavailable=!details || multi && !!remote && !remote.version
+    const changedCut=recovering && !!remote?.version && remote.version!==version
+    const unavailable=!details || changedCut || multi && !!remote && !remote.version
     const cached=account?.find(entry=>entry.id===item.id && entry.key===item.key && !entry.pinned && entry.version===version)
     const selected=playbackPosition(local??undefined,cached,remote,version,multi,legacy)
     return {...selected,unavailable:unavailable || !!selected.unavailable}

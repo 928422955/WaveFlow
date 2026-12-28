@@ -52,7 +52,7 @@ export function subtitleProfile(text:string,sourceFps?:number|null) {
   const name=text.normalize('NFKC').toLowerCase().replaceAll('_',' ')
   const edition=editions.find(([,pattern])=>pattern.test(name))?.[0]
   const medium=/\bblu[. -]?ray\b|\bb[rd]rip\b/.test(name)?'disc':/\bweb[. -]?(?:dl|rip)\b/.test(name)?'web':undefined
-  const group=medium?name.match(/-(?!(?:ray|rip)\b)([a-z][a-z0-9]{2,14})(?=(?:[. ](?:chs|cht|eng|zh|en))?(?:\.(?:mkv|mp4|srt|ass|ssa|vtt))?(?:\s|$))/)?.[1]:undefined
+  const group=medium?name.match(/-(?!(?:ray|rip)\b)([a-z][a-z0-9]{2,14})(?=(?:[. ](?:chs|cht|eng|zh|en))?(?:\.(?:mkv|mp4|strm|srt|ass|ssa|vtt))?(?:\s|$))/)?.[1]:undefined
   const fps=sourceFps??Number(name.match(/(?:^|[. \[(])(\d{2,3}(?:\.\d{1,3})?)\s*(?:fps\b|帧|幀)/)?.[1])
   return {edition,medium,group,year:releaseYear(name),fps:fps>=10 && fps<=120?fps:undefined}
 }
@@ -76,7 +76,7 @@ function profileMatch(hit:SubtitleHit,profile?:SubtitleProfile) {
 
 /** 优先使用结构化剧名，旧记录与独立文件仅解析展示名和文件名，不外发路径或裸集号。 */
 export function subtitleIdentity(item:Selection) {
-  const filename=item.name.normalize('NFKC').split(/[\\/]/).at(-1)!.replace(/\.(mkv|mp4|avi|mov|m4v|webm|ts|m2ts|flv|wmv|mts|mpg|mpeg)$/i,'').trim()
+  const filename=item.name.normalize('NFKC').split(/[\\/]/).at(-1)!.replace(/\.(mkv|mp4|strm|avi|mov|m4v|webm|ts|m2ts|flv|wmv|mts|mpg|mpeg)$/i,'').trim()
   const tag=episodeTags(filename)[0]
   const number=item.episode??tag?.[1]
   const season=item.seasonNumber??tag?.[0]??Number(filename.match(/(?:Season\s*|第\s*)(\d+)\s*(?:季|·|$)/i)?.[1]??1)

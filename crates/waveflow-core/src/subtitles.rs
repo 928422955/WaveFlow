@@ -318,6 +318,43 @@ impl Source {
 }
 
 impl Catalog {
+    /// 只处理缓存根目录中由播放器命名的普通文件，不递归、不跟随链接或用户字幕目录。
+    pub fn subtitle_cache_bytes(&self, clear: bool) -> Result<u64> {
+        static NAME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"^(?:(?:remote|xunlei|[0-9]+)-[0-9]+\.(?:srt|vtt|ass|ssa)|open-[0-9]+\.srt)$",
+            )
+            .unwrap()
+        });
+        let dir = self.subtitle_dir();
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            _ => return Err("storage".into()),
+        }
+        let mut total = 0;
+        for entry in fs::read_dir(dir).map_err(|_| "storage")? {
+            let entry = entry.map_err(|_| "storage")?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| NAME.is_match(name))
+            {
+                continue;
+            }
+            let meta = entry.path().symlink_metadata().map_err(|_| "storage")?;
+            if !meta.is_file() {
+                continue;
+            }
+            if clear {
+                fs::remove_file(entry.path()).map_err(|_| "storage")?;
+                continue;
+            }
+            total += meta.len();
+        }
+        Ok(total)
+    }
+
     /// 缓存命名只包含客户端生成的数字和已验证的文本格式。
     fn remote_path(&self, id: u64, name: &str) -> Result<PathBuf> {
         let suffix = extension(name).ok_or("invalid")?;
@@ -351,22 +388,7 @@ impl Catalog {
             .extend(["Providers", "Subtitles", "Subtitles", &item.server_id]);
         let request = sources::client()?.get(url).timeout(Duration::from_secs(12));
         let data = bytes(source.media_request(request, &secret)).await?;
-        let text = String::from_utf8_lossy(&data);
-        if data.contains(&0)
-            || text
-                .trim_start_matches('\u{feff}')
-                .trim_start()
-                .starts_with('<')
-            || !(text.contains("-->") || text.contains("Dialogue:"))
-        {
-            return Err("protocol".into());
-        }
-        let dir = self.subtitle_dir();
-        fs::create_dir_all(&dir).map_err(|_| "storage")?;
-        let mut temp = NamedTempFile::new_in(dir).map_err(|_| "storage")?;
-        temp.write_all(&data).map_err(|_| "storage")?;
-        temp.persist(&path).map_err(|_| "storage")?;
-        Ok(path)
+        self.cache_text(path, data, &item.language)
     }
 }
 
@@ -611,9 +633,11 @@ fn subtitle_utf8(data: Vec<u8>, language: &str) -> Result<Vec<u8>> {
     }
     let (encoding, offset) = match Encoding::for_bom(&data) {
         Some(pair) => pair,
-        None if language.contains('繁') || matches!(language, "cht" | "zh-TW") => (BIG5, 0),
+        None if language.contains('繁') || matches!(language, "cht" | "zh-TW" | "zh-Hant") => {
+            (BIG5, 0)
+        }
         None if language.contains(['简', '簡'])
-            || matches!(language, "chs" | "zh-CN" | "chi" | "zh") =>
+            || matches!(language, "chs" | "zh-CN" | "zh-Hans" | "chi" | "zho" | "zh") =>
         {
             (GB18030, 0)
         }
@@ -635,6 +659,40 @@ fn subtitle_utf8(data: Vec<u8>, language: &str) -> Result<Vec<u8>> {
     Ok(text.into_owned().into_bytes())
 }
 
+/// 解析常见字幕时码为毫秒，兼容无小时的 WebVTT 和百分秒 ASS。
+fn cue_time(value: &str) -> Option<u64> {
+    let (clock, fraction) = value.trim().split_once(['.', ','])?;
+    if !(1..=3).contains(&fraction.len()) || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut units = clock.rsplit(':');
+    let seconds = units.next()?;
+    let minutes = units.next()?;
+    let hours = units.next().unwrap_or("0");
+    if units.next().is_some()
+        || hours.len() > 6
+        || minutes.len() > 2
+        || seconds.len() > 2
+        || ![seconds, minutes, hours]
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let seconds = seconds.parse::<u64>().ok()?;
+    let minutes = minutes.parse::<u64>().ok()?;
+    if seconds >= 60 || minutes >= 60 {
+        return None;
+    }
+    let millis = fraction.parse::<u64>().ok()? * 10_u64.pow(3 - fraction.len() as u32);
+    Some(((hours.parse::<u64>().ok()? * 60 + minutes) * 60 + seconds) * 1000 + millis)
+}
+
+/// 至少需要一条可播放的正时长字幕，允许其他行包含格式注释。
+fn valid_interval(start: &str, end: &str) -> bool {
+    matches!((cue_time(start), cue_time(end)), (Some(from), Some(to)) if from < to)
+}
+
 /// 仅接受有时间轴的文本字幕；脚本字幕还要包含事件段与对白。
 fn validate_public(data: &[u8], suffix: &str) -> Result<()> {
     let text = std::str::from_utf8(data)
@@ -647,16 +705,23 @@ fn validate_public(data: &[u8], suffix: &str) -> Result<()> {
     let valid = match suffix {
         "ass" | "ssa" => {
             text.starts_with("[Script Info]")
-                && text.contains("[Events]")
-                && text.lines().any(|line| {
-                    line.starts_with("Dialogue:")
-                        && line.matches(':').count() >= 5
-                        && line.matches(',').count() >= 9
+                && text.split_once("[Events]").is_some_and(|(_, events)| {
+                    events.lines().any(|line| {
+                        let Some(dialogue) = line.trim_start().strip_prefix("Dialogue:") else {
+                            return false;
+                        };
+                        let mut fields = dialogue.splitn(10, ',').skip(1);
+                        matches!((fields.next(), fields.next()), (Some(start), Some(end))
+                            if valid_interval(start, end) && fields.count() == 7)
+                    })
                 })
         }
         "srt" | "vtt" => text.lines().any(|line| {
-            line.split_once("-->")
-                .is_some_and(|(start, end)| start.contains(':') && end.contains(':'))
+            line.split_once("-->").is_some_and(|(start, end)| {
+                end.split_whitespace()
+                    .next()
+                    .is_some_and(|stop| valid_interval(start, stop))
+            })
         }),
         _ => false,
     };
@@ -701,10 +766,13 @@ impl Catalog {
             return Ok(path);
         }
         let file = self.public_path(entry.provider, entry.id, &entry.name)?;
-        let content = subtitle_utf8(
-            bytes(client()?.get(entry.url.clone())).await?,
-            &entry.language,
-        )?;
+        let data = bytes(client()?.get(entry.url.clone())).await?;
+        self.cache_text(file, data, &entry.language)
+    }
+
+    /// 服务器与公开源共用编码转换和格式检查，仅把有效的 UTF-8 字幕原子写入缓存。
+    fn cache_text(&self, file: PathBuf, data: Vec<u8>, language: &str) -> Result<PathBuf> {
+        let content = subtitle_utf8(data, language)?;
         validate_public(
             &content,
             file.extension()
@@ -940,6 +1008,24 @@ mod tests {
     fn public_formats_and_cache() {
         let ass = "[Script Info]\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,test";
         assert!(validate_public(ass.as_bytes(), "ass").is_ok());
+        assert!(
+            validate_public(
+                b"WEBVTT\n\n00:01.000 --> 00:05.300 align:start\ntest",
+                "vtt"
+            )
+            .is_ok()
+        );
+        for bad in [
+            "a:b --> c:d",
+            "00:61:00,000 --> 00:62:00,000",
+            "00:00:01,000 --> 00:00:00,500",
+            "00:00:01,000 --> 00:00:01,000",
+            "00:00:01,000 --> 00:00:01,XXX",
+        ] {
+            assert!(validate_public(bad.as_bytes(), "srt").is_err());
+        }
+        let reversed = ass.replace("0:00:01.00", "0:00:03.00");
+        assert!(validate_public(reversed.as_bytes(), "ass").is_err());
         assert!(validate_public(b"1\n00:00:01,000 --> 00:00:02,000\ntest", "srt").is_ok());
         for bad in ["<html><!-- -->", "[Script Info]\nDialogue:", "a\0b", ""] {
             assert!(validate_public(bad.as_bytes(), "ass").is_err());

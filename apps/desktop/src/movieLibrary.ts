@@ -114,9 +114,20 @@ export function useMovieLibrary(sources:Ref<Source[]>,active:Ref<Source|undefine
       return
     }
     if (!request) {
-      const current=invoke<SearchHit[]>('movie_library').then(hits=>{
+      const start=performance.now()
+      const current=invoke<ArrayBuffer>('movie_library').then(bytes=>{
         if (request===current) {
+          const [hits,waitMs,indexMs]=JSON.parse(new TextDecoder().decode(bytes)) as [SearchHit[],number,number]
+          const received=performance.now()
           groups.value=libraryGroups(hits)
+          if (import.meta.env.DEV) {
+            const end=performance.now()
+            performance.clearMarks('waveflow:library')
+            performance.mark('waveflow:library',{detail:{
+              waitMs,indexMs,ipcMs:Math.round(received-start)-waitMs-indexMs,
+              groupMs:Math.round(end-received),end
+            }})
+          }
         }
       }).catch(error=>{
         if (request===current) {

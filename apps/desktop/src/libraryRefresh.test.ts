@@ -22,6 +22,22 @@ function scheduler(keys=new Map<string,string>()) {
   return {...controls,keys,source,available,run,cancel,scope}
 }
 
+it('修改其他来源的授权不会切换片库，也不会触发当前来源的后台检查',async()=>{
+  const state=scheduler()
+  state.preference('other',true)
+  expect(state.preference('other')).toBe(true)
+  expect(state.automatic.value).toBe(false)
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(state.run).not.toHaveBeenCalled()
+  state.source.value={...state.source.value,id:'other'}
+  expect(state.automatic.value).toBe(true)
+  await vi.advanceTimersByTimeAsync(30000)
+  expect(state.run).toHaveBeenCalledTimes(1)
+  state.preference('other',false)
+  expect(state.automatic.value).toBe(false)
+  state.scope.stop()
+})
+
 it('默认不联网，首次等待三十秒，成功后跨重启保留六小时间隔',async()=>{
   const first=scheduler()
   await vi.advanceTimersByTimeAsync(86400000)

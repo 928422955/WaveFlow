@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const root=fileURLToPath(new URL('../../../',import.meta.url))
@@ -69,10 +69,14 @@ function run() {
 }
 
 checkBudget()
-generate()
+const disk=statfsSync(root)
+if (disk.bavail*disk.bsize<(seconds+5)*650000+512*1024*1024) {
+  throw new Error('Insufficient space for the requested timeline')
+}
 try {
+  generate()
   checkBudget()
   run()
 } finally {
-  unlinkSync(new URL('../../../.local/timeline.mkv',import.meta.url))
+  rmSync(new URL('../../../.local/timeline.mkv',import.meta.url),{force:true})
 }

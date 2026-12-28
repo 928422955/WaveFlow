@@ -117,7 +117,11 @@ pub async fn restore_update(
 
 /// 只使用编译时配置的更新源；手动和定时检查共享同一次下载。
 #[tauri::command]
-pub async fn check_update(app: AppHandle, pending: State<'_, Pending>) -> Result<Option<Release>> {
+pub async fn check_update(
+    app: AppHandle,
+    pending: State<'_, Pending>,
+    progress: tauri::ipc::Channel<(u64, Option<u64>, bool)>,
+) -> Result<Option<Release>> {
     let mut guard = pending.0.try_lock().map_err(|_| "busy")?;
     let updater = app
         .updater_builder()
@@ -138,8 +142,24 @@ pub async fn check_update(app: AppHandle, pending: State<'_, Pending>) -> Result
         return Ok(Some(summary(saved)));
     }
     update.timeout = Some(Duration::from_secs(600));
+    let mut received = 0;
+    let mut last_sent = None;
     let bytes = update
-        .download(|_, _| {}, || {})
+        .download(
+            |chunk, total| {
+                received += chunk as u64;
+                let now = std::time::Instant::now();
+                if last_sent
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200))
+                {
+                    let _ = progress.send((received, total, false));
+                    last_sent = Some(now);
+                }
+            },
+            || {
+                let _ = progress.send((0, None, true));
+            },
+        )
         .await
         .map_err(download_error)?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_SIZE {

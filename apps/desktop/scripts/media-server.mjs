@@ -45,9 +45,15 @@ function serveVideo(request, response, file=movie, throttle=false, interruption,
   }
   response.once('close',()=>stream.destroy())
   if (typeof throttle==='number') {
+    let burst=process.env.WAVEFLOW_ADAPTIVE==='1'?4*1024*1024:0
     const limited=new Transform({
       /** 逐块延迟输出，模拟播放器持续占用受限链路。 */
       transform(chunk,encoding,done) {
+        if (burst>0) {
+          burst-=chunk.length
+          done(null,chunk)
+          return
+        }
         setTimeout(()=>done(null,chunk),throttle)
       }
     })
@@ -493,7 +499,7 @@ async function handleFn(request,response,url,played,fixture) {
         return
       }
       fixture.subtitleDownloads++
-      response.writeHead(200,{'Content-Type':'text/plain'}).end('1\n00:00:00,000 --> 00:00:28,000\n合并测试\n')
+      response.writeHead(200,{'Content-Type':'text/plain'}).end(Buffer.from('\ufeff1\n00:00:00,000 --> 00:00:28,000\n合并测试\n','utf16le'))
       return
     case '/Items/ep1/PlaybackInfo':
     case '/Items/ep2/PlaybackInfo':
@@ -663,6 +669,10 @@ export async function startMediaServer(networkFile) {
       return
     }
     if (url.pathname==='/dav/Test%2001.mkv' || url.pathname==='/direct.mkv') {
+      if (url.pathname==='/direct.mkv') {
+        fixture.directReads=(fixture.directReads??0)+1
+        fixture.directAuth ||= !!request.headers.authorization || !!request.headers.cookie
+      }
       serveVideo(request,response)
       return
     }

@@ -7,6 +7,7 @@ mod progress;
 mod subtitle_choice;
 mod transport;
 mod updates;
+use flexi_logger::{Cleanup, Criterion, ErrorChannel, FileSpec, Logger, LoggerHandle, Naming};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -33,7 +34,7 @@ use waveflow_core::{
     fnos::playback::{self as fn_quality, Output, Quality, Transcode},
     player::{Chapter, Control, Player, Snapshot},
     relay::{Opening, Relay},
-    search::{Hit, LibraryHit},
+    search::Hit,
     segments::Segment,
     sources::{Feature, Input, Item, Kind, Sidecar, Source, Target, Version, media},
 };
@@ -471,14 +472,23 @@ async fn saved_progress(
     state.catalog.saved_progress(&id, &key, version.as_deref())
 }
 
-/// 等待刚浏览的目录落盘后，在阻塞线程读取合并所需的本机目录。
+/// 阻塞线程生成 UTF-8 数组 [片库、等待毫秒、读取毫秒]，避免主线程再次序列化整座片库。
 #[tauri::command]
-async fn movie_library(state: State<'_, Desktop>) -> Result<Vec<LibraryHit>> {
+async fn movie_library(state: State<'_, Desktop>) -> Result<tauri::ipc::Response> {
+    let start = Instant::now();
     let catalog = Arc::clone(&state.catalog);
     let _ready = state.directory_updates.lock().await;
-    tauri::async_runtime::spawn_blocking(move || catalog.movie_library())
-        .await
-        .map_err(|_| "storage")?
+    let read = Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut data = vec![b'['];
+        catalog.write_movie_library(&mut data)?;
+        let wait_ms = read.duration_since(start).as_millis();
+        let index_ms = read.elapsed().as_millis();
+        data.extend_from_slice(format!(",{wait_ms},{index_ms}]").as_bytes());
+        Ok(tauri::ipc::Response::new(data))
+    })
+    .await
+    .map_err(|_| "storage")?
 }
 
 /// 搜索只运行在本机阻塞线程，不发送检索词到 NAS 或刮削服务。
@@ -668,6 +678,25 @@ async fn metadata_refresh(
         .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheKind {
+    Artwork,
+    Subtitles,
+}
+
+/// 限定缓存类别，不接受前端路径；磁盘统计和清理都不占用界面线程。
+#[tauri::command]
+async fn cache_bytes(state: State<'_, Desktop>, kind: CacheKind, clear: bool) -> Result<u64> {
+    let catalog = Arc::clone(&state.catalog);
+    tauri::async_runtime::spawn_blocking(move || match kind {
+        CacheKind::Artwork => catalog.artwork_cache_bytes(clear),
+        CacheKind::Subtitles => catalog.subtitle_cache_bytes(clear),
+    })
+    .await
+    .map_err(|_| "storage")?
+}
+
 /// 索引读取只使用本地数据库，不因共享目录暂时离线而阻塞。
 #[tauri::command]
 async fn indexed(state: State<'_, Desktop>, id: String) -> Result<Vec<Indexed>> {
@@ -835,6 +864,7 @@ async fn play(
     version: Option<String>,
     hold: Option<bool>,
     prepared_for: Option<(u64, Quality)>,
+    buffer_mib: Option<u16>,
 ) -> Result<(u64, Vec<Version>, bool)> {
     state.cancel_shelf();
     state.advance_scan();
@@ -915,11 +945,10 @@ async fn play(
     if session.player.is_none() {
         session.player = Some(Player::new(&engine_path()?, Some(state.surface))?);
     }
-    session
-        .player
-        .as_mut()
-        .ok_or("engineInit")?
-        .open_with_pause(&path, hold.unwrap_or_default())?;
+    let player = session.player.as_mut().ok_or("engineInit")?;
+    let network = relay.is_some() || transcode.is_some();
+    player.buffer_limit(buffer_mib.filter(|_| network))?;
+    player.open_with_pause(&path, hold.unwrap_or_default())?;
     session.relay = relay;
     let transcoding = transcode.is_some();
     session.transcode = transcode;
@@ -1405,14 +1434,21 @@ async fn capture_frame(
     Ok(())
 }
 
-/// 断流后撤销过期进度，重新打开前不再向服务器提交旧会话的停止位置。
+/// 起播无法核对断点或断流重开时，撤销旧会话；正常重开不记异常。
 #[tauri::command]
-fn retire_progress(state: State<'_, Desktop>, generation: u64) -> Result<()> {
+fn retire_progress(
+    state: State<'_, Desktop>,
+    generation: u64,
+    resume_unavailable: Option<bool>,
+) -> Result<()> {
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
     if let Some(tracker) = session.tracker.take() {
+        if resume_unavailable == Some(true) {
+            tracker.block_resume();
+        }
         tracker.retire();
     }
     Ok(())
@@ -1424,6 +1460,7 @@ async fn control(
     state: State<'_, Desktop>,
     action: Control,
     generation: Option<u64>,
+    restore: Option<bool>,
 ) -> Result<Option<progress::Clock>> {
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation.is_some_and(|id| id != state.generation.load(Ordering::SeqCst)) {
@@ -1434,7 +1471,7 @@ async fn control(
         return session.stop();
     }
     if matches!(action, Control::Subtitle(_)) {
-        session.subtitle_choice.begin(false)?;
+        session.subtitle_choice.begin(restore == Some(true))?;
     }
     session.player.as_mut().ok_or("playback")?.control(action)?;
     Ok(None)
@@ -1486,10 +1523,10 @@ async fn chapters(state: State<'_, Desktop>, generation: u64) -> Result<Vec<Chap
 #[tauri::command]
 async fn audio_devices(
     state: State<'_, Desktop>,
-    generation: u64,
+    generation: Option<u64>,
 ) -> Result<(String, Vec<(String, String)>)> {
     let session = state.session.lock().map_err(|_| "storage")?;
-    if state.generation.load(Ordering::SeqCst) != generation {
+    if generation.is_some_and(|id| state.generation.load(Ordering::SeqCst) != id) {
         return Err("cancelled".into());
     }
     Ok(session.player.as_ref().ok_or("playback")?.audio_devices())
@@ -1535,6 +1572,49 @@ async fn snapshot(
         }
     }
     Ok(status)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum BackgroundTask {
+    Metadata,
+    Scan,
+    Subtitles,
+    Update,
+}
+
+/// 前端仅上报失败任务类型，禁止用户路径、片名和服务器响应进入日志。
+#[tauri::command]
+fn background_failure(reason: BackgroundTask) {
+    log::warn!(target: "waveflow::background", "background_failed {reason:?}");
+}
+
+/// 仅记录指定模块异常，限制本机日志容量；日志目录不可用时仍正常启动。
+fn local_logger(dir: &Path) -> Option<LoggerHandle> {
+    let file = FileSpec::default()
+        .directory(dir.join("logs"))
+        .basename("waveflow");
+    Logger::try_with_str("off,waveflow::progress=warn,waveflow::background=warn")
+        .ok()?
+        .log_to_file(file)
+        .append()
+        .rotate(
+            Criterion::Size(512 * 1024),
+            Naming::Numbers,
+            Cleanup::KeepLogFiles(2),
+        )
+        .format(|writer, now, record| {
+            write!(
+                writer,
+                "{} {} {}",
+                now.format("%Y-%m-%d %H:%M:%S"),
+                record.level(),
+                record.args()
+            )
+        })
+        .error_channel(ErrorChannel::DevNull)
+        .start()
+        .ok()
 }
 
 /// 注册唯一桌面窗口与核心服务，测试模式仅在调试构建生效。
@@ -1597,6 +1677,9 @@ fn main() {
                 service = format!("WaveFlow-test-{}", std::process::id());
                 dir = std::env::temp_dir().join(&service);
             }
+            if let Some(logger) = local_logger(&dir) {
+                app.manage(logger);
+            }
             let catalog = Arc::new(Catalog::open(dir, service)?);
             app.manage(Desktop {
                 startup: Mutex::new(launch_files()),
@@ -1615,6 +1698,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            background_failure,
             updates::check_update,
             updates::install_update,
             updates::restore_update,
@@ -1645,6 +1729,7 @@ fn main() {
             change_art,
             custom_art,
             indexed,
+            cache_bytes,
             scan,
             scan_cancel,
             scan_dav,

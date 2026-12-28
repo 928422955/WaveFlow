@@ -2,8 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-dialog'
-import { ArrowLeft, FolderOpen, Globe, LoaderCircle, Search, X } from 'lucide-vue-next'
+import { subtitleDirectory } from './settings'
+import { ArrowLeft, LoaderCircle, Search, X } from 'lucide-vue-next'
 import ChoiceMenu from './ChoiceMenu.vue'
 import { languageName, type CachedSubtitle, type Details, type Selection } from './domain'
 
@@ -17,7 +17,7 @@ const identity=subtitleIdentity(props.item)
 let initialQuery=identity.query
 const episode=ref(identity.episode)
 const query=ref(initialQuery)
-const directory=ref(localStorage.getItem('subtitleDirectory')??'')
+const directory=subtitleDirectory(localStorage)
 const results=ref<Candidate[]>([])
 const files=ref<SubtitleFile[]>([])
 const selected=ref<Candidate>()
@@ -62,7 +62,7 @@ async function searchRemote(current:number) {
   const request=++remoteRevision
   const code=serverLanguage(language.value)
   fetchingRemote.value=false
-  if (!code || directory.value || !props.item.key.startsWith('video:') || lastQuery.value!==initialQuery.trim()) {
+  if (!code || directory || !props.item.key.startsWith('video:') || lastQuery.value!==initialQuery.trim()) {
     return
   }
   fetchingRemote.value=true
@@ -80,21 +80,6 @@ async function searchRemote(current:number) {
       fetchingRemote.value=false
     }
   }
-}
-
-/** 本地目录与网络检索互斥，切换回在线模式要显式点击，目录名不发给网络服务。 */
-async function switchDirectory(local:boolean) {
-  const path=local?await open({directory:true,multiple:false,title:t('switchFolder')}):''
-  if (path===null) {
-    return
-  }
-  directory.value=path
-  localStorage.setItem('subtitleDirectory',path)
-  revision++
-  searching.value=false
-  results.value=[]
-  selected.value=undefined
-  void search()
 }
 
 /** 只展示实际提供下载的服务，不从文件名推断。 */
@@ -146,14 +131,14 @@ async function search() {
   remote.value=[]
   void searchRemote(current)
   const title=subtitleTerm(term)
-  if (directory.value) {
+  if (directory) {
     try {
-      const entries=await invoke<{name:string,path:string}[]>('local_subtitles',{directory:directory.value,query:title,episode:requestedEpisode.value})
+      const entries=await invoke<{name:string,path:string}[]>('local_subtitles',{directory,query:title,episode:requestedEpisode.value})
       if (current!==revision) {
         return
       }
       results.value=entries.map((entry,id)=>({...entry,id,release:'',language:''}))
-      matched.value=directory.value.split(/[\\/]/).at(-1)??''
+      matched.value=directory.split(/[\\/]/).at(-1)??''
       notice.value=aggregate.value.length?'':'noSub'
     } catch {
       if (current===revision) {
@@ -251,7 +236,7 @@ watch(query,()=>{
 async function autoSearch() {
   const item=props.item
   const current=revision
-  if (!directory.value && item.id && item.key.startsWith('video:') && item.episode!==undefined && !item.seriesName) {
+  if (!directory && item.id && item.key.startsWith('video:') && item.episode!==undefined && !item.seriesName) {
     const details=await invoke<Details>('item_details',{id:item.id,key:item.key}).catch(()=>undefined)
     if (revision!==current) {
       return
@@ -298,8 +283,6 @@ watch(language,(current,previous)=>{
         <button :aria-label="t('goBack')" data-testid="back-subs" @click="selected?selected=undefined:emit('back')"><ArrowLeft/></button>
         <strong class="spacer">{{t('findSubs')}}</strong>
         <small v-if="requestedEpisode">S{{requestedEpisode[0]}} · E{{requestedEpisode[1]}}</small>
-        <button v-if="directory" :disabled="applying" :aria-label="t('webSub')" @click="switchDirectory(false)"><Globe/></button>
-        <button :disabled="applying" :aria-pressed="!!directory" :aria-label="t('switchFolder')" @click="switchDirectory(true)"><FolderOpen/></button>
         <button :aria-label="t('close')" data-testid="close-online" @click="emit('close')"><X/></button>
       </div>
       <form class="row sub-search" role="search" @submit.prevent="search">

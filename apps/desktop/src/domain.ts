@@ -106,6 +106,7 @@ export function preferredSidecar(entries:SourceSubtitle[],saved:string|null,trac
   return preferredSubtitle(entries.map((entry,index)=>({...entry,kind:'sub',id:index,selected:false})),language)?.id
 }
 export interface Snapshot {
+  audioRevision?:number
   network?:boolean
   staleOpening?:boolean
   syncFailed?:boolean
@@ -449,6 +450,15 @@ function savedSubtitle(tracks:Track[],stored:string|null) {
   if (matches.length===1 && (wanted.title || wanted.language && wanted.language!=='und')) {
     return matches[0].id
   }
+}
+
+/** 副字幕只恢复明确匹配的轨道，不与主字幕重复，也不按首选语言猜测。 */
+export function secondaryTrack(tracks:Track[],stored:string|null,primary:number) {
+  if (!primary || !stored?.startsWith('{')) {
+    return
+  }
+  const id=savedSubtitle(tracks,stored)
+  return id && id!==primary?id:undefined
 }
 
 /** 优先恢复用户明确选择的可用轨道，字幕关闭也属于显式选择。 */

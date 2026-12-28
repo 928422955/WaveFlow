@@ -28,11 +28,8 @@ export class SeekClock {
     ++this.serial
   }
 
-  /** 仅接纳目标附近或正常向前播放的时钟；异常流超时后恢复真实位置。 */
-  accept(serial:number,snap:Pick<Snapshot,'loaded'|'seeking'|'position'|'duration'|'paused'|'speed'|'ended'>,now:number) {
-    if (serial!==this.serial) {
-      return false
-    }
+  /** 停止时由内核提供稳定时钟；即使界面尚未轮询，也只接纳已发送且确实到达的目标。 */
+  confirmExit(snap:Pick<Snapshot,'position'|'duration'|'paused'|'speed'|'ended'>,now:number) {
     if (this.target===undefined) {
       return true
     }
@@ -43,10 +40,25 @@ export class SeekClock {
     const delta=snap.position-this.target
     const reached=delta>=-0.12 && delta<=0.12+(snap.paused?0:age*snap.speed/1000)
     const atEnd=snap.ended && this.target>=snap.duration-0.12
-    if (age<8000 && (!snap.loaded || snap.seeking || !(reached || atEnd))) {
+    if (!reached && !atEnd) {
       return false
     }
     this.reset()
     return true
+  }
+
+  /** 拒绝旧轮询，超时仅解除界面锁定，不作为退出时确认跳转的依据。 */
+  accept(serial:number,snap:Pick<Snapshot,'loaded'|'seeking'|'position'|'duration'|'paused'|'speed'|'ended'>,now:number) {
+    if (serial!==this.serial) {
+      return false
+    }
+    if (this.target===undefined) {
+      return true
+    }
+    if (this.sentAt!==undefined && now-this.sentAt>=8000) {
+      this.reset()
+      return true
+    }
+    return snap.loaded && !snap.seeking && this.confirmExit(snap,now)
   }
 }

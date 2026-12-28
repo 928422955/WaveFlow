@@ -18,6 +18,24 @@ enum Job {
 
 pub struct Queue(mpsc::Sender<Job>);
 
+#[derive(Debug)]
+enum SyncFailure {
+    MissingSession,
+    ResumeUnavailable,
+    SourceUnavailable,
+    ReportFailed,
+    CheckpointUnavailable,
+    RemoteChanged,
+    QueueUnavailable,
+}
+
+/// 只记录本次播放首次失效的固定原因，不写服务端响应和媒体标识。
+fn fail_once(failed: &AtomicBool, reason: SyncFailure) {
+    if !failed.swap(true, Ordering::Relaxed) {
+        log::warn!("progress_sync {reason:?}");
+    }
+}
+
 /// 暂停后比较同一版本的断点；设备主动回退、重看或完播同样视为新进度。
 fn changed_elsewhere(
     before: &Option<RemoteProgress>,
@@ -27,19 +45,19 @@ fn changed_elsewhere(
     let Some(current) = after else {
         return before.is_some();
     };
-    if before.as_ref().is_some_and(|previous| {
-        previous.version == current.version
-            && previous.position == current.position
-            && previous.finished == current.finished
-    }) {
-        return false;
-    }
     if current
         .version
         .as_ref()
         .is_some_and(|version| version != &event.version)
     {
         return true;
+    }
+    if before.as_ref().is_some_and(|previous| {
+        previous.version == current.version
+            && previous.position == current.position
+            && previous.finished == current.finished
+    }) {
+        return false;
     }
     current.finished || (current.position as f64 - event.position).abs() > 1.5
 }
@@ -73,29 +91,33 @@ impl Queue {
                             continue;
                         }
                         let Ok((source, secret)) = catalog.get(&id) else {
-                            failed.store(true, Ordering::Relaxed);
+                            fail_once(&failed, SyncFailure::SourceUnavailable);
                             continue;
                         };
                         if let Some((owner, before)) = paused.take()
                             && Arc::ptr_eq(&owner, &failed)
                         {
-                            let current = checkpoint(&source, &secret, &event).await;
-                            if !current
-                                .is_ok_and(|after| !changed_elsewhere(&before, &after, &event))
-                            {
-                                failed.store(true, Ordering::Relaxed);
+                            let Ok(after) = checkpoint(&source, &secret, &event).await else {
+                                fail_once(&failed, SyncFailure::CheckpointUnavailable);
+                                continue;
+                            };
+                            if changed_elsewhere(&before, &after, &event) {
+                                fail_once(&failed, SyncFailure::RemoteChanged);
                                 continue;
                             }
                         }
+                        if failed.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let result = source.check_in(&secret, &event).await;
                         if result.is_err() {
-                            failed.store(true, Ordering::Relaxed);
+                            fail_once(&failed, SyncFailure::ReportFailed);
                             continue;
                         }
                         if event.paused && event.event != "Stop" {
                             match checkpoint(&source, &secret, &event).await {
                                 Ok(current) => paused = Some((failed, current)),
-                                Err(()) => failed.store(true, Ordering::Relaxed),
+                                Err(()) => fail_once(&failed, SyncFailure::CheckpointUnavailable),
                             }
                         }
                     }
@@ -124,15 +146,25 @@ impl Queue {
         versions: &[Version],
         transcoding: bool,
     ) -> Option<Tracker> {
-        let version = versions.iter().find(|entry| entry.active)?;
+        let Some(Version {
+            id,
+            session: Some(session),
+            ..
+        }) = versions.iter().find(|entry| entry.active)
+        else {
+            if key.starts_with("video:") {
+                log::warn!("progress_sync {:?}", SyncFailure::MissingSession);
+            }
+            return None;
+        };
         Some(Tracker {
             queue: self.0.clone(),
             owner: owner.to_owned(),
             event: CheckIn {
                 transcoding,
                 key: key.to_owned(),
-                version: version.id.clone(),
-                session: version.session.clone()?,
+                version: id.clone(),
+                session: session.clone(),
                 position: 0.0,
                 paused: false,
                 event: "Start",
@@ -186,13 +218,18 @@ impl Clock {
 }
 
 impl Tracker {
+    /// 起播无法核对远端断点时禁止回写本机位置。
+    pub fn block_resume(&self) {
+        fail_once(&self.failed, SyncFailure::ResumeUnavailable);
+    }
+
     /// 断网重开时丢弃排队中的事件，析构也不再补发停止事件。
     pub fn retire(mut self) {
         self.failed.store(true, Ordering::Relaxed);
         self.last = None;
     }
 
-    /// 每次只入队一条不可变快照，失败只提示用户，不打断解码。
+    /// 每次只入队一条不可变快照，失败后仅保留本机断点，不打断解码。
     fn submit(&mut self, event: &'static str) {
         if self.failed.load(Ordering::Relaxed) {
             return;
@@ -200,7 +237,7 @@ impl Tracker {
         self.event.event = event;
         let job = Job::Send(self.owner.clone(), self.event.clone(), self.failed.clone());
         if self.queue.try_send(job).is_err() {
-            self.failed.store(true, Ordering::Relaxed);
+            fail_once(&self.failed, SyncFailure::QueueUnavailable);
             return;
         }
         self.last = Some(Instant::now());
@@ -355,12 +392,41 @@ mod tests {
         let Job::Send(_, _, failed) = receiver.try_recv().unwrap() else {
             panic!("expected initial report");
         };
-        failed.store(true, Ordering::Relaxed);
+        fail_once(&failed, SyncFailure::ReportFailed);
         snap.position = 30.0;
         tracker.observe(&mut snap, true);
         assert!(snap.sync_failed);
         tracker.finish(&snap);
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// 断点读取失败时，即使收到重复时钟与停止事件也不允许发起远端会话。
+    #[test]
+    fn unavailable_resume_never_reports() {
+        let (mut tracker, mut receiver) = tracking();
+        tracker.block_resume();
+        let mut snap = Snapshot {
+            loaded: true,
+            position: 8.0,
+            duration: 90.0,
+            ..Default::default()
+        };
+        tracker.observe(&mut snap, false);
+        tracker.observe(&mut snap, true);
+        tracker.finish(&snap);
+        assert!(snap.sync_failed);
+        assert!(Clock::sample(&snap).is_some());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// 后台队列关闭后不再启动上报计时。
+    #[test]
+    fn closed_queue_disables_reports() {
+        let (mut tracker, receiver) = tracking();
+        drop(receiver);
+        tracker.submit("Start");
+        assert!(tracker.failed.load(Ordering::Relaxed));
+        assert!(tracker.last.is_none());
     }
 
     /// 重连的旧会话不得在重新读取服务器之前覆盖另一端的断点。
@@ -410,6 +476,25 @@ mod tests {
             &Some(before),
             &event
         ));
+    }
+
+    /// 第一次暂停查询就已读到另一剪辑时，相同时间和位置也不属于本会话。
+    #[test]
+    fn pause_cannot_claim_another_cut() {
+        let (tracker, _) = tracking();
+        let mut event = tracker.event.clone();
+        event.position = 20.0;
+        for finished in [false, true] {
+            let other = Some(RemoteProgress {
+                position: 20,
+                duration: 100.0,
+                finished,
+                updated: None,
+                version: Some("other-cut".into()),
+            });
+            assert!(changed_elsewhere(&other, &other, &event));
+            assert!(changed_elsewhere(&None, &other, &event));
+        }
     }
 
     /// 远程文件异常截断时不把停止上报标记为完整播放。

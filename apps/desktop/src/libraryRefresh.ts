@@ -11,8 +11,10 @@ export function useLibraryRefresh(storage:Pick<Storage,'getItem'|'setItem'|'remo
   refresh:(target:Source,current:()=>boolean)=>Promise<boolean>,cancel:(target:Source)=>void) {
   const due=ref<number|null>(null)
   const key=computed(()=>JSON.stringify(['libraryRefresh',source.value?.id]))
+  const inactive=ref(new Map<string,boolean>())
 
   watch(key,value=>{
+    inactive.value.clear()
     const raw=storage.getItem(value)
     const time=Number(raw)
     due.value=raw!==null && raw!=='' && Number.isSafeInteger(time) && time>=0?time:null
@@ -33,6 +35,26 @@ export function useLibraryRefresh(storage:Pick<Storage,'getItem'|'setItem'|'remo
       storage.removeItem(key.value)
     }
   })
+
+  /** 只保存未选中来源的授权，切换片库后再安排检查，不在设置页发起远端扫描。 */
+  function preference(id:string,enabled?:boolean) {
+    if (id===source.value?.id) {
+      if (enabled!==undefined) {
+        automatic.value=enabled
+      }
+      return automatic.value
+    }
+    const name=JSON.stringify(['libraryRefresh',id])
+    if (enabled!==undefined) {
+      if (enabled) {
+        storage.setItem(name,'0')
+      } else {
+        storage.removeItem(name)
+      }
+      inactive.value.set(id,enabled)
+    }
+    return inactive.value.get(id)??(storage.getItem(name)!==null)
+  }
 
   /** 手动检查同样推迟下次自动任务，不能替其他来源修改计划。 */
   function completed(id:string,success:boolean) {
@@ -67,5 +89,5 @@ export function useLibraryRefresh(storage:Pick<Storage,'getItem'|'setItem'|'remo
     })
   },{immediate:true,flush:'sync'})
 
-  return {automatic,completed}
+  return {automatic,completed,preference}
 }

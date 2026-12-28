@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { Shortcuts } from './shortcuts'
 import { ArrowLeft, AudioLines, Captions, ChartNoAxesColumn, Check, ChevronRight, Gauge, ListVideo, Maximize, Minimize, Pause, Play, Ratio, SlidersHorizontal, Volume2, VolumeX } from 'lucide-vue-next'
 import { ContextMenuContent, ContextMenuItem, ContextMenuPortal, ContextMenuRadioGroup, ContextMenuRadioItem, ContextMenuRoot, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger } from 'reka-ui'
 
@@ -10,6 +11,7 @@ interface Options {current:string;choices:Choice[]}
 const props=defineProps<{
   open:boolean;ready:boolean;paused:boolean;muted:boolean;full:boolean;hasContents:boolean
   options?:Record<Group,Options>
+  shortcuts:Shortcuts
 }>()
 const emit=defineEmits<{
   'update:open':[open:boolean];toggle:[];fullscreen:[];mute:[];leave:[]
@@ -40,7 +42,7 @@ function keepBranch(event:PointerEvent) {
           <Play v-if="paused"/><Pause v-else/><span>{{t(paused?'playing':'pause')}}</span><kbd>{{t('spaceKey')}}</kbd>
         </ContextMenuItem>
         <ContextMenuItem class="play-command" data-testid="ctx-full" @select="emit('fullscreen')">
-          <Minimize v-if="full"/><Maximize v-else/><span>{{t(full?'exitFull':'fullscreen')}}</span><kbd>F</kbd>
+          <Minimize v-if="full"/><Maximize v-else/><span>{{t(full?'exitFull':'fullscreen')}}</span><kbd>{{shortcuts.fullscreen}}</kbd>
         </ContextMenuItem>
         <ContextMenuSeparator class="play-divider"/>
         <ContextMenuSub v-for="group in groups" :key="group.key">
@@ -59,11 +61,12 @@ function keepBranch(event:PointerEvent) {
               <template v-if="group.key!=='speed'">
                 <ContextMenuSeparator v-if="group.choices.length" class="play-divider"/>
                 <ContextMenuItem v-if="group.key==='audio'" class="play-command" data-testid="ctx-mute" @select="emit('mute')">
-                  <Volume2 v-if="muted"/><VolumeX v-else/><span>{{t(muted?'unmute':'mute')}}</span><kbd>M</kbd>
+                  <Volume2 v-if="muted"/><VolumeX v-else/><span>{{t(muted?'unmute':'mute')}}</span><kbd>{{shortcuts.mute}}</kbd>
                 </ContextMenuItem>
                 <ContextMenuItem class="play-command" :data-testid="'ctx-settings-'+group.key" @select="emit('panel',group.key)">
                   <SlidersHorizontal/><span>{{t(group.key+'Settings')}}</span>
-                  <kbd v-if="group.key==='subtitle'">S</kbd>
+                  <kbd v-if="group.key==='subtitle'">{{shortcuts.trackSettings}}</kbd>
+                  <kbd v-if="group.key==='picture'">{{shortcuts.picturePanel}}</kbd>
                 </ContextMenuItem>
               </template>
             </ContextMenuSubContent>
@@ -74,7 +77,7 @@ function keepBranch(event:PointerEvent) {
           <ListVideo/><span>{{t('contents')}}</span>
         </ContextMenuItem>
         <ContextMenuItem class="play-command" data-testid="ctx-stats" :disabled="!ready" @select="emit('panel','stats')">
-          <ChartNoAxesColumn/><span>{{t('stats')}}</span><kbd>I</kbd>
+          <ChartNoAxesColumn/><span>{{t('stats')}}</span><kbd>{{shortcuts.stats}}</kbd>
         </ContextMenuItem>
         <ContextMenuSeparator class="play-divider"/>
         <ContextMenuItem class="play-command" data-testid="ctx-back" @select="emit('leave')">

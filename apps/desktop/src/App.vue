@@ -10,6 +10,8 @@ import { sortModes, sortTitles, type SortMode } from './collections'
 import ChoiceMenu from './ChoiceMenu.vue'
 import WindowButtons from './WindowButtons.vue'
 import UpdateMenu from './UpdateMenu.vue'
+import SettingsPage from './SettingsPage.vue'
+import { backgroundFailure, type Section } from './settings'
 import LibraryNav from './LibraryNav.vue'
 import HomeLayout from './HomeLayout.vue'
 import { homeLayout, moveFilm, orderedFilms } from './discovery'
@@ -19,7 +21,7 @@ import { useLibraryRefresh } from './libraryRefresh'
 import { forgetArt, loadArtChoices } from './customArt'
 import { mergeShelf, progressBatch, rememberProgress, remoteWins } from './progress'
 import type { Card, Details } from './domain'
-import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, Eye, EyeOff, FolderOpen, Globe, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
+import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, CloudOff, Eye, EyeOff, FolderOpen, Settings, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
 import { nextSeason, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
 import { clearHistory, forgetSource, personalShelf, saveFavorites, saveTitle } from './history'
 import { favoriteFor, fileKey } from './movieGroups'
@@ -30,9 +32,23 @@ import LibraryEmpty from './LibraryEmpty.vue'
 import LibrarySearch from './LibrarySearch.vue'
 
 const {t,locale,te}=useI18n()
+const settingsOpen=ref(false)
+const managedId=ref('')
+const settingsTab=ref<Section>('general')
+const settingsTrigger=ref<HTMLButtonElement>()
+
+/** 保留片库 DOM 和导航栈；关闭后焦点回到入口。 */
+function toggleSettings(open:boolean) {
+  managedId.value=''
+  settingsOpen.value=open
+  if (!open) {
+    void nextTick(()=>settingsTrigger.value?.focus({preventScroll:true}))
+  }
+}
 const locales=[{value:'zh-CN',label:'简体中文'},{value:'zh-TW',label:'繁體中文'},{value:'en',label:'English'}]
 const sources=ref<Source[]>([])
 const active=ref<Source>()
+const managedSource=computed(()=>sources.value.find(item=>item.id===managedId.value)??active.value??sources.value[0])
 const trail=ref<Item[]>([])
 const rootTrail:Item[]=[]
 const singleLibrary=ref(false)
@@ -197,7 +213,6 @@ const scanning=ref(false)
 const davProgress=ref<[number,number]>([0,0])
 const davScan=ref<HTMLDialogElement>()
 const canIndex=computed(()=>active.value?.kind==='local' || active.value?.kind==='dav')
-const partial=ref(false)
 const indexed=shallowRef<Indexed[]>([])
 const visible=ref(!document.hidden)
 const canAutoRefresh=computed(()=>!unified.value && !!active.value && (
@@ -207,7 +222,23 @@ const canAutoRefresh=computed(()=>!unified.value && !!active.value && (
 const refreshReady=computed(()=>canAutoRefresh.value && visible.value && !playing.value && !loading.value &&
   !scanning.value && !retrying.value && !scraping.value && !correcting.value && !removing.value &&
   !seasonReport.value?.busy && !disconnected.value && !needsLogin.value && !failure.value)
-const {automatic,completed}=useLibraryRefresh(localStorage,active,refreshReady,refreshInBackground,cancelBackground)
+const {preference,completed}=useLibraryRefresh(localStorage,active,refreshReady,refreshInBackground,cancelBackground)
+const automatic=computed({
+  get:()=>!!managedSource.value && preference(managedSource.value.id),
+  set:enabled=>{
+    if (managedSource.value) {
+      preference(managedSource.value.id,enabled)
+    }
+  }
+})
+
+/** 片库自动更新只作用于已建索引的目录或支持剧集检查的媒体服务。 */
+function supportsRefresh(source:Source) {
+  if (isMediaServer(source.kind) || source.kind==='local') {
+    return true
+  }
+  return source.kind==='dav' && localStorage.getItem('davIndexed:'+source.id)==='true'
+}
 const needsMovies=computed(()=>unified.value || seasonPage.value || !!detail.value || saved.value.some(title=>title.pinned))
 
 /** 只有目录内容变化才使全库快照失效，不随前进后退重新读取。 */
@@ -358,6 +389,7 @@ watch(active,source=>{
 
 watch(playing,item=>{
   if (item) {
+    settingsOpen.value=false
     detailGate()
     detailLoading.value=false
     cancelDav()
@@ -371,7 +403,7 @@ function capturePage() {
     return
   }
   return {source:active.value,deferred:deferredSource.value,trail:trail.value,items:items.value,seasons:seasons.value,
-    smart:smart.value,indexed:indexed.value,single:singleLibrary.value,partial:partial.value,
+    smart:smart.value,indexed:indexed.value,single:singleLibrary.value,
     search:search.value,section:section.value,detail:detail.value,sort:sortMode.value,view:cinema.value?.capture()}
 }
 
@@ -434,7 +466,6 @@ async function travel(direction:number) {
   localStorage.setItem('lastSource',page.source.id)
   smart.value=page.smart
   indexed.value=page.indexed
-  partial.value=page.partial
   singleLibrary.value=page.single
   seasons.value=page.seasons
   trail.value=page.trail
@@ -853,7 +884,6 @@ async function browse(source:Source,path:Item[],enterOnlyLibrary=false,playFirst
   const current=begin()
   smart.value=false
   scanning.value=false
-  partial.value=false
   indexed.value=[]
   active.value=source
   localStorage.setItem('lastSource',source.id)
@@ -970,18 +1000,24 @@ async function refreshInBackground(source:Source,current:()=>boolean) {
   if (isMediaServer(source.kind)) {
     return (await checkSeasons(source,true))===true
   }
-  const result=await scanIndex(source)
+  const result=await scanIndex(source).catch(error=>{
+    if (current() && error!=='cancelled') {
+      backgroundFailure('scan')
+    }
+    throw error
+  })
+  if (current() && result.skipped) {
+    backgroundFailure('scan')
+  }
   if (!current() || result.skipped) {
     return false
   }
   indexed.value=result.entries
   updates.scan(source.id,result.entries,0)
-  partial.value=false
   invalidateMovies()
   for (const page of [...past.value,...future.value]) {
     if (page.smart && page.source.id===source.id) {
       page.indexed=result.entries
-      page.partial=false
       Object.assign(page,localView(page.trail))
     }
   }
@@ -1007,7 +1043,6 @@ async function library(source:Source,refresh=false) {
   localStorage.setItem('lastSource',source.id)
   loading.value=false
   failure.value=''
-  partial.value=false
   davProgress.value=[0,0]
   if (!reuse) {
     seasons.value=[]
@@ -1043,7 +1078,9 @@ async function library(source:Source,refresh=false) {
       updates.scan(source.id,result.entries,result.skipped)
       invalidateMovies()
       invalidate(source.id)
-      partial.value=result.skipped>0
+      if (result.skipped) {
+        backgroundFailure('scan')
+      }
       if (remote) {
         offline.value.delete(source.id)
         localStorage.setItem('davIndexed:'+source.id,'true')
@@ -1058,7 +1095,7 @@ async function library(source:Source,refresh=false) {
         return
       }
       if (items.value.length) {
-        partial.value=true
+        backgroundFailure('scan')
         return
       }
       fail(error)
@@ -1107,7 +1144,7 @@ async function enrich(source:Source) {
         previewed=matched
         void syncIndex().catch(()=>{
           if (valid()) {
-            metadataError.value='metadataFailed'
+            backgroundFailure('metadata')
           }
         })
       }
@@ -1118,7 +1155,7 @@ async function enrich(source:Source) {
     }
   } catch (error) {
     if (valid() && error!=='cancelled') {
-      metadataError.value='metadataFailed'
+      backgroundFailure('metadata')
     }
   } finally {
     if (valid()) {
@@ -1464,6 +1501,7 @@ async function add() {
     const source=await invoke<Source>('add_source',{input})
     invalidateMovies()
     sources.value.push(source)
+    managedId.value=source.id
     editor.value?.close()
     await selectSource(source)
   } catch (error) {
@@ -1529,7 +1567,6 @@ async function remove() {
     active.value=undefined
     deferredSource.value=false
     smart.value=false
-    partial.value=false
     scanning.value=false
     localStorage.removeItem('lastSource')
     indexed.value=[]
@@ -1777,6 +1814,18 @@ function findShortcut(event:KeyboardEvent) {
     return
   }
   if (!playing.value && !event.isComposing && !document.querySelector('dialog[open]')) {
+    if (event.code==='Comma' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault()
+      toggleSettings(true)
+      return
+    }
+    if (settingsOpen.value) {
+      if (event.key==='Escape' || event.altKey && event.key==='ArrowLeft') {
+        event.preventDefault()
+        toggleSettings(false)
+      }
+      return
+    }
     if (event.target instanceof HTMLInputElement && !(event.target.type==='search' && event.code==='KeyK' && (event.ctrlKey || event.metaKey))) {
       return
     }
@@ -1841,7 +1890,7 @@ onBeforeUnmount(()=>{
 <template>
   <AppTooltip/>
   <Player v-if="playing" ref="player" :item="playing" :intent="intent" :queue="queue" :account="shelf" :dragging="dragging" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" @renew="renewPlayback" />
-  <main v-show="!playing" class="library" @keydown.esc="menu?.open && (menu.open=false,$event.stopPropagation())">
+  <main v-show="!playing" :inert="settingsOpen" class="library" @keydown.esc="menu?.open && (menu.open=false,$event.stopPropagation())">
     <div v-if="dragging" class="drop-hint" data-testid="drop-hint"><FolderOpen/>{{t('dropVideo')}}</div>
     <LibraryNav :empty="!active" :multiple="sources.length>1" :section="sectionName" :catalog="isCatalog" :busy="loading || scanning" :search="search"
       @open="openSection" @filter="filterLibrary" @find="finder?.show(search)">
@@ -1866,17 +1915,10 @@ onBeforeUnmount(()=>{
             <button class="remove-source" data-testid="remove" :aria-label="t('remove')+' · '+source.name" @click="requestRemoval(source)"><Trash2/></button>
           </div>
           <hr/>
-          <ChoiceMenu v-model="locale" test-id="locale" :label="t('language')" :options="locales"><Globe/></ChoiceMenu>
           <button @click="pickFile"><FolderOpen/>{{t('open')}}</button>
           <button v-if="!unified && isMediaServer(active.kind)" data-testid="reconnect" @click="showEditor(active)"><Server/>{{t('reconnect')}}</button>
-          <button v-if="!unified && canIndex" data-testid="metadata" :disabled="scanning" @click="showMetadata(active)"><Search/>{{t('metadata')}}</button>
           <button v-if="canCheckSeasons" data-testid="check-seasons" :disabled="loading || retrying || seasonReport?.busy" @click="menu && (menu.open=false);checkNow(active)"><Bell/>{{t('checkSeasons')}}</button>
-          <label v-if="canAutoRefresh" class="row auth-choice" :data-tip="t(isMediaServer(active.kind)?'autoSeasonsHint':'autoLibraryHint')">
-            <RefreshCw/><span class="spacer">{{t(isMediaServer(active.kind)?'autoSeasons':'autoLibrary')}}</span>
-            <input v-model="automatic" type="checkbox" role="switch" data-testid="auto-library"/>
-          </label>
           <button data-testid="refresh" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw/>{{t('refresh')}}</button>
-          <button v-if="saved.some(title=>!title.pinned)" data-testid="clear-history" @click="erase?.showModal()"><Trash2/>{{t('clearHistory')}}</button>
         </div>
       </details>
       <button class="add" data-testid="add" :aria-label="t('add')" @click="showEditor()"><Plus/></button>
@@ -1891,7 +1933,7 @@ onBeforeUnmount(()=>{
       <strong class="cut spacer" data-tauri-drag-region>{{active?heading:t('home')}}</strong>
       <button v-if="active && seasonPage && !detail" data-testid="up" :aria-label="t('returnTo')" @click="navigate(active,trail.slice(0,-2))"><Layers/></button>
       <div v-if="active && !detail && !personal && !unavailable" class="row tools">
-        <HomeLayout v-if="!search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" :unified="unified"/>
+        <HomeLayout v-if="!settingsOpen && !search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" :unified="unified"/>
         <button v-if="canIndex && !unified" data-testid="mode" :aria-label="t(smart?'switchFolders':'switchLibrary')" @click="switchMode(active)">
           <FolderOpen v-if="smart"/><LayoutGrid v-else/>
         </button>
@@ -1927,8 +1969,8 @@ onBeforeUnmount(()=>{
         </details>
         <button data-testid="refresh-view" :aria-label="t('refresh')" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw :class="{rotating:retrying || scanning}"/></button>
       </div>
-      <ChoiceMenu v-if="!active" v-model="locale" test-id="locale" :label="t('language')" :options="locales"/>
-      <UpdateMenu :connected="!!active && !starting && !loading && !needsLogin && !disconnected" :playing="!!playing"/>
+      <UpdateMenu :playing="!!playing" :show-settings="settingsOpen && settingsTab==='updates'"/>
+      <button ref="settingsTrigger" data-testid="settings" :aria-label="t('settings.title')" :data-tip="t('settings.title')+' · Ctrl + ,'" @click="toggleSettings(true)"><Settings/></button>
       <WindowButtons/>
     </header>
     <div v-if="failure && !editor?.open" class="error row" role="alert">{{t(failure)}}
@@ -1939,8 +1981,8 @@ onBeforeUnmount(()=>{
       <small role="status" data-testid="dav-progress">{{t('davProgress',{folders:davProgress[0],videos:davProgress[1]})}}</small>
       <button data-testid="cancel-scan" @click="cancelDav">{{t('cancel')}}</button>
     </div>
-    <small v-else-if="scanning||partial" class="hint" role="status">{{t(scanning?'scanning':'skipped')}}</small>
-    <small v-else-if="scraping||metadataError" class="hint" role="status">{{t(metadataError||'scraping')}} {{scraping?scrapeProgress:''}}</small>
+    <small v-else-if="scanning" class="hint" role="status">{{t('scanning')}}</small>
+    <small v-else-if="scraping" class="hint" role="status">{{t('scraping')}} {{scrapeProgress}}</small>
     <LibraryEmpty v-if="!starting && !active" @add="showEditor()" @open="pickFile"/>
     <template v-else-if="active">
       <section v-if="unavailable && !loading" class="offline-page" role="status" data-testid="offline-page">
@@ -1966,6 +2008,37 @@ onBeforeUnmount(()=>{
     </template>
     </div>
   </main>
+  <Transition name="prefs">
+    <SettingsPage v-if="settingsOpen && !playing" v-model="settingsTab" @close="toggleSettings(false)">
+      <template #general>
+        <div class="pref">{{t('language')}}<ChoiceMenu v-model="locale" test-id="locale" :label="t('language')" :options="locales"/></div>
+        <div class="pref">{{t('posterSize')}}<ChoiceMenu :model-value="posterSize" test-id="settings-poster" :label="t('posterSize')" :options="posterSizes.map(value=>({value,label:t('posterSizes.'+value)}))" @update:model-value="posterSize=posterSizes.find(size=>size===$event)??'regular'"/></div>
+        <div class="pref">{{t('settings.layout')}}<HomeLayout v-model="layout" :unified="unified" settings/></div>
+        <small>{{t('settings.history')}}</small>
+        <div class="pref"><span>{{t('clearHistory')}}<small>{{t('clearHistoryScope')}}</small></span><button class="danger" data-testid="clear-history" :disabled="!saved.some(title=>!title.pinned)" @click="erase?.showModal()">{{t('settings.clear')}}</button></div>
+        <small v-if="failure==='error.storage'" class="error" role="alert">{{t(failure)}}</small>
+      </template>
+      <template #sources>
+        <div class="row"><small class="spacer">{{t('settings.connected')}}</small><button data-testid="settings-add" @click="showEditor()"><Plus/>{{t('add')}}</button></div>
+        <button v-for="source in sources" :key="source.id" class="pref source-link" data-testid="manage-source" :aria-current="source.id===managedSource?.id?'true':undefined" @click="managedId=source.id">
+          <component :is="icons[source.kind]" class="source-kind"/>
+          <span class="cut spacer">{{source.name}}<small>{{t(source.kind==='local'?'folders':source.kind==='http'?'urlSource':source.kind)}}</small></span>
+          <small v-if="supportsRefresh(source)">{{t(preference(source.id)?isMediaServer(source.kind)?'autoSeasons':'autoLibrary':'settings.manual')}}</small><ChevronRight/>
+        </button>
+        <template v-if="managedSource">
+          <small class="cut">{{managedSource.name}}</small>
+          <label v-if="supportsRefresh(managedSource)" class="pref auth-choice">
+            <span>{{t(isMediaServer(managedSource.kind)?'autoSeasons':'autoLibrary')}}<small>{{t(isMediaServer(managedSource.kind)?'autoSeasonsHint':'autoLibraryHint')}}</small></span>
+            <input v-model="automatic" type="checkbox" role="switch" data-testid="auto-library"/>
+          </label>
+          <div v-if="isMediaServer(managedSource.kind)" class="pref"><span class="cut">{{managedSource.name}}</span><button @click="showEditor(managedSource)">{{t('reconnect')}}</button></div>
+          <div v-if="managedSource.id===active?.id && canIndex && !unified" class="pref">{{t('metadata')}}<button class="pref-link" :aria-label="t('metadata')" :disabled="scanning" data-testid="metadata" @click="showMetadata(managedSource)"><ChevronRight/></button></div>
+          <div class="pref">{{t('remove')}}<button class="danger" data-testid="settings-remove" @click="requestRemoval(managedSource)"><Trash2/>{{t('remove')}}</button></div>
+        </template>
+        <small v-if="failure && !editor?.open" class="error" role="alert">{{t(failure)}}</small>
+      </template>
+    </SettingsPage>
+  </Transition>
   <LibrarySearch ref="finder" :sources="sources" :saved="shelf" @pick="pickHit"/>
   <dialog class="add-source" ref="editor" aria-labelledby="source-heading" @cancel.prevent="cancelEditor" @click.self="!saving && editor?.close()" @close="form.password='';revealPassword=false;failure=''">
     <div class="source-sheet">

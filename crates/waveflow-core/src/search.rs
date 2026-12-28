@@ -5,14 +5,14 @@ use crate::{
     sources::Item,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
-use serde_json::value::{RawValue, to_raw_value};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
 };
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Hit<Media = Item> {
     id: String,
     parent: String,
@@ -20,7 +20,7 @@ pub struct Hit<Media = Item> {
     series: Option<String>,
 }
 
-/// 已压缩的目录项只校验 JSON 并原样序列化，避免逐字段解码再编码整座片库。
+/// 需要逐项读取结果的调用方保留条目的原始 JSON。
 pub type LibraryHit = Hit<Box<RawValue>>;
 
 pub const MAX_CACHED_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
@@ -122,6 +122,21 @@ fn movie_aliases(
 }
 
 impl Catalog {
+    /// 仅读取封面和背景图的有效载荷；清除后空页由 SQLite 复用，不影响索引和自选图片。
+    pub fn artwork_cache_bytes(&self, clear: bool) -> Result<u64> {
+        let db = database(self.database_path())?;
+        if clear {
+            db.execute("DELETE FROM artwork_cache", [])
+                .map_err(|_| "storage")?;
+        }
+        db.query_row(
+            "SELECT COALESCE(SUM(length(image)),0) FROM artwork_cache",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "storage".into())
+    }
+
     /// 只复用同来源、同影片和同版本的封面，剧照与竖版海报分别缓存。
     pub fn cached_artwork(
         &self,
@@ -268,15 +283,24 @@ impl Catalog {
 
     /// 统一首页只返回电影和整剧代表项；季、单集和播放队列仍从原始来源读取。
     pub fn movie_library(&self) -> Result<Vec<LibraryHit>> {
+        let mut data = Vec::new();
+        self.write_movie_library(&mut data)?;
+        serde_json::from_slice(&data).map_err(|_| "storage".into())
+    }
+
+    /// 将统一片库直接追加为 JSON 数组。SQLite 校验并编码已发现的条目，本机索引由 serde 编码。
+    pub fn write_movie_library(&self, data: &mut Vec<u8>) -> Result<()> {
         let db = database(self.database_path())?;
         let mut discovered = db
             .prepare(
-                "SELECT parent,item,media FROM discovered WHERE source=?1
+                "SELECT media,json_object('id',source,'parent',parent,'item',json(item),'series',NULL)
+                 FROM discovered WHERE source=?1
                  AND parent NOT LIKE 'season:%' AND (json_extract(item,'$.folder')=0 OR media LIKE 'series:%')
                  AND json_extract(item,'$.key')=media ORDER BY rowid DESC",
             )
             .map_err(|_| "storage")?;
-        let mut hits = Vec::new();
+        data.push(b'[');
+        let start = data.len();
         for source in self.list()? {
             let id = source.id;
             let mut seen = HashSet::new();
@@ -289,29 +313,32 @@ impl Catalog {
                         continue;
                     }
                     entry.item.name = entry.title;
-                    hits.push(Hit {
+                    let hit = Hit {
                         id: id.clone(),
                         parent: String::new(),
-                        item: to_raw_value(&entry.item).map_err(|_| "storage")?,
-                        series: series.then_some(entry.item.name),
-                    });
+                        series: series.then(|| entry.item.name.clone()),
+                        item: entry.item,
+                    };
+                    if data.len() > start {
+                        data.push(b',');
+                    }
+                    serde_json::to_writer(&mut *data, &hit).map_err(|_| "storage")?;
                 }
             }
             let mut rows = discovered.query([&id]).map_err(|_| "storage")?;
             while let Some(row) = rows.next().map_err(|_| "storage")? {
-                if !seen.insert(row.get(2).map_err(|_| "storage")?) {
+                if !seen.insert(row.get(0).map_err(|_| "storage")?) {
                     continue;
                 }
-                let data: String = row.get(1).map_err(|_| "storage")?;
-                hits.push(Hit {
-                    id: id.clone(),
-                    parent: row.get(0).map_err(|_| "storage")?,
-                    item: RawValue::from_string(data).map_err(|_| "storage")?,
-                    series: None,
-                });
+                if data.len() > start {
+                    data.push(b',');
+                }
+                let value = row.get_ref(1).map_err(|_| "storage")?;
+                data.extend_from_slice(value.as_bytes().map_err(|_| "storage")?);
             }
         }
-        Ok(hits)
+        data.push(b']');
+        Ok(())
     }
 
     /// 仅查本机数据库；每个来源最多返回四十条，避免一个大库挤掉其他来源。
@@ -394,6 +421,45 @@ mod tests {
     use super::*;
     use crate::sources::{Credit, Feature, Kind, MovieIds, RemoteProgress, Source};
     use std::fs;
+
+    /// 独立清除两类缓存，不进入子目录，不动未识别文件。
+    #[test]
+    fn cache_categories_are_isolated() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        let dir = catalog.subtitle_dir();
+        assert_eq!(catalog.subtitle_cache_bytes(false).unwrap(), 0);
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        for file in [
+            "12-2.srt",
+            "xunlei-42.ass",
+            "open-2.srt",
+            "remote-9.vtt",
+            "nested/remote-9.srt",
+            "user.srt",
+            "open-42.zip",
+            "remote-manual.srt",
+        ] {
+            fs::write(dir.join(file), b"test").unwrap();
+        }
+        let db = database(catalog.database_path()).unwrap();
+        db.execute("INSERT INTO artwork_cache(source,media,wide,tag,image) VALUES ('a','film',0,'tag',x'010203')", []).unwrap();
+        assert_eq!(catalog.subtitle_cache_bytes(false).unwrap(), 16);
+        assert_eq!(catalog.artwork_cache_bytes(false).unwrap(), 3);
+        assert_eq!(catalog.artwork_cache_bytes(true).unwrap(), 0);
+        assert_eq!(catalog.artwork_cache_bytes(false).unwrap(), 0);
+        assert_eq!(catalog.subtitle_cache_bytes(false).unwrap(), 16);
+        assert_eq!(catalog.subtitle_cache_bytes(true).unwrap(), 0);
+        assert_eq!(catalog.subtitle_cache_bytes(false).unwrap(), 0);
+        for file in [
+            "nested/remote-9.srt",
+            "user.srt",
+            "open-42.zip",
+            "remote-manual.srt",
+        ] {
+            assert_eq!(fs::read(dir.join(file)).unwrap(), b"test");
+        }
+    }
 
     /// 两个不同编号通过服务器的双编号关联；纠错、撤销和移除只影响对应来源。
     #[test]
@@ -572,6 +638,7 @@ mod tests {
         for index in 0..60 {
             let mut film = item.clone();
             film.key = format!("video:{index}");
+            film.name = format!("海风 \"{index}\" · 第一行\n第二行 🐚");
             films.push(film);
         }
         catalog
@@ -587,7 +654,14 @@ mod tests {
                 }],
             )
             .unwrap();
-        assert_eq!(catalog.movie_library().unwrap().len(), 61);
+        let hits = catalog.movie_library().unwrap();
+        assert_eq!(hits.len(), 61);
+        let newest = hits
+            .iter()
+            .find(|hit| hit.id == "a" && hit.parent == "folder:all")
+            .unwrap();
+        let decoded = serde_json::from_str::<Item>(newest.item.get()).unwrap();
+        assert_eq!(decoded, films[59]);
         catalog.remember_directory("a", "folder:all", &[]).unwrap();
         catalog.remember_directory("a", "season:1", &[]).unwrap();
         let image = [255, 216, 255, 0];
