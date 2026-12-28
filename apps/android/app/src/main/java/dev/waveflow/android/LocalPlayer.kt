@@ -81,6 +81,7 @@ internal class LocalPlayer(
         private set
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
+    private var onlineTrack: Int? = null
     var audio by mutableStateOf(emptyList<PlaybackTrack>())
         private set
 
@@ -225,15 +226,24 @@ internal class LocalPlayer(
     }
 
     /** 外部文本已校验并写入私有目录后才交给播放器，回读新轨道确认选中。 */
-    fun applyCaption(file: File): Boolean {
+    fun applyCaption(file: File, label: String): Boolean {
         if (closed || closing || !loaded) {
             return false
         }
+        refreshTracks()
         val before = subtitles.map { it.id }.toSet()
-        engine.command(arrayOf("sub-add", file.absolutePath, "select", "Online", "und"))
+        engine.command(arrayOf("sub-add", file.absolutePath, "select", label, "und"))
         refreshTracks()
         val added = subtitles.firstOrNull { it.selected && it.id !in before } ?: return false
-        history.edit { putString("sid:$uri", added.identity) }
+        onlineTrack?.takeIf { it in before }?.let { previous ->
+            engine.command(arrayOf("sub-remove", previous.toString()))
+            refreshTracks()
+        }
+        onlineTrack = added.id
+        history.edit {
+            putString("online-label:$uri", label)
+            putString("sid:$uri", "online")
+        }
         return true
     }
 
@@ -255,7 +265,12 @@ internal class LocalPlayer(
         val tracks = if (isAudio) { audio } else { subtitles }
         val selected = tracks.firstOrNull { it.selected }
         if (selected?.id == id) {
-            history.edit { putString("$property:$uri", selected?.identity ?: "off") }
+            val identity = when {
+                selected == null -> "off"
+                !isAudio && selected.id == onlineTrack -> "online"
+                else -> selected.identity
+            }
+            history.edit { putString("$property:$uri", identity) }
         }
     }
 
@@ -270,10 +285,10 @@ internal class LocalPlayer(
         audio.singleOrNull { it.identity == sound }?.let {
             engine.setPropertyString("aid", it.id.toString())
         }
-        if (text == "off") {
-            engine.setPropertyString("sid", "no")
-        } else {
-            subtitles.singleOrNull { it.identity == text }?.let {
+        when (text) {
+            "off" -> engine.setPropertyString("sid", "no")
+            "online" -> onlineTrack?.let { engine.setPropertyString("sid", it.toString()) }
+            else -> subtitles.singleOrNull { it.identity == text }?.let {
                 engine.setPropertyString("sid", it.id.toString())
             }
         }
@@ -330,7 +345,16 @@ internal class LocalPlayer(
                 }
                 for (caption in captions) {
                     val language = caption.nameWithoutExtension.substringAfter('.')
-                    engine.command(arrayOf("sub-add", caption.absolutePath, "auto", language, language))
+                    if (caption.name.startsWith("9.online.")) {
+                        val label = history.getString("online-label:$uri", null) ?: "Online"
+                        refreshTracks()
+                        val before = subtitles.map { it.id }.toSet()
+                        engine.command(arrayOf("sub-add", caption.absolutePath, "auto", label, "und"))
+                        refreshTracks()
+                        onlineTrack = subtitles.firstOrNull { it.id !in before }?.id
+                    } else {
+                        engine.command(arrayOf("sub-add", caption.absolutePath, "auto", language, language))
+                    }
                 }
                 restoreTracks()
                 return@post

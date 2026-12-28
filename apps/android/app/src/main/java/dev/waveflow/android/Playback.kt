@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -84,7 +85,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 
-private enum class PlayerPanel { TRACKS, INFO, SEARCH }
+private enum class PlayerPanel { TRACKS, INFO }
 
 /** 视频始终在同一块 Surface 上播放；旋转、控制层动画和手势都不重建解码器。 */
 @Composable
@@ -101,11 +102,16 @@ internal fun Playback(
     val controls = remember { PlayerControls() }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
     var lastPanel by remember { mutableStateOf(PlayerPanel.TRACKS) }
-    val dismiss = {
+    val close = {
         panel = null
         controls.visible = true
         controls.interaction++
         Unit
+    }
+    val captions = rememberSubtitleSession(player, title, episode, close)
+    val dismiss = {
+        captions.leave()
+        close()
     }
     val openPanel: (PlayerPanel) -> Unit = {
         lastPanel = it
@@ -122,9 +128,9 @@ internal fun Playback(
         }
     }
     BackHandler {
-        when (panel) {
-            PlayerPanel.SEARCH -> openPanel(PlayerPanel.TRACKS)
-            null -> back()
+        when {
+            panel == null -> back()
+            captions.browsing -> captions.leave()
             else -> dismiss()
         }
     }
@@ -133,6 +139,7 @@ internal fun Playback(
             controls.visible = true
         }
         if (player.completed || player.failed) {
+            captions.leave()
             panel = null
         }
     }
@@ -226,17 +233,15 @@ internal fun Playback(
                 val label = when (sheet) {
                     PlayerPanel.TRACKS -> R.string.tracks
                     PlayerPanel.INFO -> R.string.media_info
-                    PlayerPanel.SEARCH -> R.string.caption_search
                 }
                 GestureSheet(
                     label = stringResource(label), dismiss = dismiss, background = Panel,
-                    previous = if (sheet == PlayerPanel.SEARCH) { { openPanel(PlayerPanel.TRACKS) } } else { null },
+                    previous = if (captions.browsing) { captions::leave } else { null },
                 ) {
                     val frame = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
                     when (sheet) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame, null) { openPanel(PlayerPanel.SEARCH) }
+                        PlayerPanel.TRACKS -> TrackPicker(player, frame, null, captions)
                         PlayerPanel.INFO -> MediaInfo(player, frame, null)
-                        PlayerPanel.SEARCH -> SubtitleSearch(player, title, frame, dismiss) { openPanel(PlayerPanel.TRACKS) }
                     }
                 }
             }
@@ -252,9 +257,8 @@ internal fun Playback(
                     val frame = Modifier.padding(14.dp).widthIn(max = 390.dp).fillMaxWidth()
                         .clip(RoundedCornerShape(26.dp)).background(Panel.copy(alpha = 0.98f)).padding(12.dp)
                     when (lastPanel) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame, dismiss) { openPanel(PlayerPanel.SEARCH) }
+                        PlayerPanel.TRACKS -> TrackPicker(player, frame, dismiss, captions)
                         PlayerPanel.INFO -> MediaInfo(player, frame, dismiss)
-                        PlayerPanel.SEARCH -> SubtitleSearch(player, title, frame, dismiss) { openPanel(PlayerPanel.TRACKS) }
                     }
                 }
             }
@@ -560,14 +564,14 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 
 /** 面板直接读取当前文件轨道，音轨与字幕的相同编号互不影响。 */
 @Composable
-private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, search: () -> Unit) {
+private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession) {
     var sound by remember { mutableStateOf(false) }
     val tracks = if (sound) {
         player.audio
     } else {
         player.subtitles
     }
-    Column(modifier) {
+    Column(modifier.imePadding()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).clip(CircleShape).background(Ink).padding(4.dp)) {
                 for (kind in listOf(false, true)) {
@@ -575,7 +579,12 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                     val tint by animateColorAsState(if (sound == kind) { Orange } else { Color.Transparent }, label = "trackTab")
                     Box(
                         Modifier.weight(1f).height(40.dp).clip(CircleShape).background(tint)
-                            .selectable(sound == kind, role = Role.Tab) { sound = kind },
+                            .selectable(sound == kind, role = Role.Tab) {
+                                if (kind != sound) {
+                                    captions.leave()
+                                    sound = kind
+                                }
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(stringResource(label), color = if (sound == kind) { Ink } else { Muted }, fontWeight = FontWeight.SemiBold)
@@ -586,31 +595,28 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                 RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
             }
         }
-        LazyColumn(Modifier.padding(top = 8.dp)) {
-            if (!sound) {
-                item {
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = search)
-                            .heightIn(min = 52.dp).padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(stringResource(R.string.caption_search), Modifier.weight(1f), Orange)
-                        Icon(painterResource(R.drawable.ic_search), null, Modifier.size(19.dp), Orange)
+        val choices: @Composable () -> Unit = {
+            LazyColumn(Modifier.padding(top = 8.dp)) {
+                if (!sound) {
+                    item {
+                        TrackRow(stringResource(R.string.sub_off), "", tracks.none { it.selected }) {
+                            player.selectTrack(false, null)
+                        }
                     }
                 }
-                item {
-                    TrackRow(stringResource(R.string.sub_off), "", tracks.none { it.selected }) {
-                        player.selectTrack(false, null)
-                    }
+                if (sound && tracks.isEmpty()) {
+                    item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
+                }
+                items(tracks, key = { it.id }) { track ->
+                    val name = track.name.ifBlank { stringResource(R.string.track_number, track.id) }
+                    TrackRow(name, track.codec, track.selected) { player.selectTrack(sound, track.id) }
                 }
             }
-            if (sound && tracks.isEmpty()) {
-                item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
-            }
-            items(tracks, key = { it.id }) { track ->
-                val name = track.name.ifBlank { stringResource(R.string.track_number, track.id) }
-                TrackRow(name, track.codec, track.selected) { player.selectTrack(sound, track.id) }
-            }
+        }
+        if (sound) {
+            choices()
+        } else {
+            SubtitlePicker(captions, choices)
         }
     }
 }

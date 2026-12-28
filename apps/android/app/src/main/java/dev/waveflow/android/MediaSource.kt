@@ -441,7 +441,15 @@ internal class MediaSource(
             val versions = connection.originals(entry.key)
             val version = versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
                 ?: throw DownloadError(R.string.wrong_version)
-            val fullTitle = listOfNotNull(folder?.show?.name, entry.detail, entry.name).joinToString(" · ")
+            val directory = folder
+            val season = directory?.seasons?.firstOrNull { it.key == directory.key }?.detail?.removePrefix("#")
+            val number = entry.detail.removePrefix("#")
+            val code = if (season?.toIntOrNull() != null && number.toIntOrNull() != null) {
+                "S${season}E$number"
+            } else {
+                entry.detail
+            }
+            val fullTitle = listOfNotNull(directory?.show?.name, code, entry.name).joinToString(" · ")
             online(resolveMovie(connection, identity, entry.copy(name = fullTitle), version, approved))
         }
     }

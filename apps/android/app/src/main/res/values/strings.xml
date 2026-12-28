@@ -194,6 +194,14 @@
     <string name="resolution">Resolution</string>
     <string name="file_size">Size</string>
     <string name="caption_search">Find subtitles</string>
+    <string name="caption_results">Results</string>
+    <string name="caption_all">All</string>
+    <string name="caption_simple">Simplified</string>
+    <string name="caption_traditional">Traditional</string>
+    <string name="caption_bilingual">Chinese + English</string>
+    <string name="caption_chinese">Chinese</string>
+    <string name="caption_english">English</string>
+    <string name="caption_use">Use</string>
     <string name="caption_term">Movie or series title</string>
     <string name="caption_error">Could not load subtitles</string>
     <string name="caption_applied">Subtitles loaded</string>

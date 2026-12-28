@@ -335,11 +335,10 @@ class FnDownloadTest {
                 click(context.getString(R.string.play_and_choose_tracks))
                 val off = context.getString(R.string.sub_off)
                 screen.waitUntil(15_000) { screen.onAllNodesWithText(off).fetchSemanticsNodes().isNotEmpty() }
-                click(context.getString(R.string.caption_search))
-                screen.onNode(hasSetTextAction()).assertExists()
+                screen.onNodeWithText(context.getString(R.string.caption_search)).assertExists()
+                screen.onNode(hasSetTextAction()).performClick()
                 screen.onNodeWithContentDescription(context.getString(R.string.clear)).performClick()
-                screen.onNodeWithText(context.getString(R.string.search)).assertIsNotEnabled()
-                screen.runOnIdle { screen.activity.onBackPressedDispatcher.onBackPressed() }
+                screen.onNodeWithText(context.getString(R.string.caption_search)).assertIsNotEnabled()
                 screen.onNodeWithText(off).assertExists()
                 screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
                 screen.onNodeWithContentDescription(context.getString(R.string.player_speed)).performClick()

@@ -1,50 +1,19 @@
 package dev.waveflow.android
 
 import android.widget.Toast
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import java.io.IOException
 import java.nio.charset.Charset
+import java.util.Locale
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,7 +26,7 @@ import okhttp3.Request
 import org.json.JSONException
 import org.json.JSONObject
 
-internal data class SubtitleMatch(val name: String, val url: HttpUrl, val format: String, val language: String)
+internal data class SubtitleMatch(val name: String, val url: HttpUrl, val format: String, val language: String, val seconds: Int = 0)
 
 /** 与桌面端一样只接受内容编号、格式和下载域名全部匹配的结果，拒绝任意外链。 */
 internal fun subtitleMatch(item: JSONObject): SubtitleMatch? {
@@ -74,8 +43,13 @@ internal fun subtitleMatch(item: JSONObject): SubtitleMatch? {
         return null
     }
     val languages = item.optJSONArray("languages")
-    val language = (0 until minOf(languages?.length() ?: 0, 8)).joinToString(" · ") { languages?.optString(it).orEmpty() }
-    return SubtitleMatch(name, url.toHttpUrl(), format, language)
+    val language = (0 until minOf(languages?.length() ?: 0, 8)).mapNotNull { index ->
+        (languages?.opt(index) as? String)?.trim()?.takeIf { tag ->
+            tag.length in 1..40 && tag !in setOf("未知语言", "未知語言", "unknown", "und") && tag.none(Char::isISOControl)
+        }
+    }.distinct().joinToString(" · ")
+    val seconds = (item.optLong("duration") / 1000).takeIf { it in 1..86400 }?.toInt() ?: 0
+    return SubtitleMatch(name, url.toHttpUrl(), format, language, seconds)
 }
 
 /** 公共字幕请求不复用媒体库授权头，限制解压后的响应大小，不跟随重定向。 */
@@ -92,7 +66,7 @@ private suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
 }
 
 /** 只有用户按搜索后才提交输入框里的文字，不传媒体地址、文件内容和观看记录。 */
-internal suspend fun searchSubtitles(app: WaveFlowApp, query: String): List<SubtitleMatch> = withContext(Dispatchers.IO) {
+private suspend fun searchSubtitles(app: WaveFlowApp, query: String): List<SubtitleMatch> = withContext(Dispatchers.IO) {
     val url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle".toHttpUrl().newBuilder()
         .addQueryParameter("name", query.trim()).build()
     val json = try {
@@ -118,141 +92,237 @@ private fun normalized(bytes: ByteArray): ByteArray {
     return String(bytes, encoding).removePrefix("\uFEFF").toByteArray()
 }
 
-/** 在 CC 内编辑关键词，提交后收键盘。修改或关闭时取消旧查询，不应用过期结果。 */
-@Composable
-internal fun SubtitleSearch(player: LocalPlayer, title: String, modifier: Modifier, dismiss: () -> Unit, back: () -> Unit) {
-    val context = LocalContext.current
-    val app = context.applicationContext as WaveFlowApp
-    val focus = LocalFocusManager.current
-    val scope = rememberCoroutineScope()
-    val initial = remember(title) { title.replace(Regex("(?i)\\.(mkv|mp4|avi|mov|webm|ts)$"), "").take(160) }
-    var query by remember(initial) { mutableStateOf(initial) }
-    var results by remember { mutableStateOf<List<SubtitleMatch>?>(null) }
-    var pending by remember { mutableStateOf<Job?>(null) }
-    var applying by remember { mutableStateOf<SubtitleMatch?>(null) }
-    var failure by remember { mutableStateOf<Int?>(null) }
-    val reset = {
+private val episodeTag = Regex("""(?i)S(\d{1,3})[ ._-]*E(\d{1,4})(?!\d)|第\s*(\d{1,3})\s*季\s*第?\s*(\d{1,4})\s*集|(?<![a-z0-9])EP?(\d{1,4})(?!\d)|第\s*(\d{1,4})\s*集""")
+private val seasonTag = Regex("""(?i)(?:Season\s*|第\s*)(\d{1,3})\s*(?:季|$)""")
+private val releaseTag = Regex("""(?i)[ ._\-\[(]+(?:2160p|1080[pi]|720p|4k|uhd|blu[ .-]?ray|web[ .-]?dl|hdtv|x26[45]|hevc|remux)\b.*""")
+
+/** 兼容常用季集标记，缺少标记时不凭数字猜测。 */
+private fun MatchResult.episodeCode(): String {
+    val single = groupValues[5].ifEmpty { groupValues[6] }
+    if (single.isNotEmpty()) {
+        return String.format(Locale.ROOT, "E%02d", single.toInt())
+    }
+    val season = groupValues[1].ifEmpty { groupValues[3] }.toInt()
+    val number = groupValues[2].ifEmpty { groupValues[4] }.toInt()
+    return String.format(Locale.ROOT, "S%02dE%02d", season, number)
+}
+
+/** 只预填可编辑的片名，剔除路径、扩展名和压制参数；分集优先使用结构化信息。 */
+internal fun subtitleTerm(title: String, episode: Episode?): String {
+    val file = title.substringAfterLast('/').substringAfterLast('\\').substringBefore('?')
+        .replace(Regex("""(?i)\.(mkv|mp4|avi|mov|webm|ts|m2ts|m4v|wmv|flv|strm)$"""), "")
+    val tag = episodeTag.find(file)
+    val group = episode?.label.orEmpty()
+    val season = seasonTag.find(group)?.groupValues?.get(1)?.toIntOrNull()
+    val index = Regex("""(?:^| · )#(\d{1,4})(?: · |$)""").find(file)?.groupValues?.get(1)
+    val code = when {
+        tag != null -> tag.episodeCode()
+        episode != null && season != null -> String.format(Locale.ROOT, "S%02dE%02d", season, episode.number)
+        episode != null -> String.format(Locale.ROOT, "E%02d", episode.number)
+        index != null -> "E$index"
+        else -> ""
+    }
+    val raw = when {
+        episode != null && group.isNotBlank() -> group.substringBefore(" · ").replace(seasonTag, "")
+        tag != null -> file.take(tag.range.first)
+        else -> file.substringBefore(" · #")
+    }
+    val name = raw.replace(releaseTag, "").replace(Regex("""[._\s]+"""), " ").trim(' ', '·', '-', '[')
+    if (name.isBlank() || name.matches(Regex("""#\s*\d+"""))) {
+        return ""
+    }
+    return listOf(name.take(148), code).joinToString(" ").trim()
+}
+
+private val simplified = Regex("""简体|簡體|简中|簡中|(?i)\b(?:chs|zh-hans|zh-cn|sc)\b""")
+private val traditional = Regex("""繁体|繁體|繁中|(?i)\b(?:cht|zh-hant|zh-tw|tc)\b""")
+private val chinese = Regex("""中文|汉语|漢語|(?i)\b(?:zh|chi|zho|chinese)\b""")
+private val english = Regex("""英[文语語]|(?i)\b(?:en|eng|english)\b""")
+
+/** 优先使用接口标记，只在未标明时从文件名识别语种，不把中文片名当成中文字幕。 */
+internal fun SubtitleMatch.languageLabel(): Int? {
+    val tags = language.ifBlank { name }.replace('_', ' ')
+    val simple = simplified.containsMatchIn(tags)
+    val complex = traditional.containsMatchIn(tags)
+    val hasChinese = simple || complex || chinese.containsMatchIn(tags)
+    val hasEnglish = english.containsMatchIn(tags)
+    return when {
+        tags.contains("中英") || tags.contains("英中") || (hasChinese && hasEnglish) -> R.string.caption_bilingual
+        simple -> R.string.caption_simple
+        complex -> R.string.caption_traditional
+        hasChinese -> R.string.caption_chinese
+        hasEnglish -> R.string.caption_english
+        else -> null
+    }
+}
+
+/** 排除明确错集的候选，其余按季集、界面语言、时长接近程度稳定排序。 */
+internal fun rankedSubtitles(rows: List<SubtitleMatch>, term: String, seconds: Int, locale: Locale): List<SubtitleMatch> {
+    val episode = episodeTag.find(term)?.episodeCode()
+    val name = episodeTag.replace(term, "").filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
+    val preferred = when {
+        locale.language != "zh" -> R.string.caption_english
+        locale.country in listOf("TW", "HK", "MO") || locale.script == "Hant" -> R.string.caption_traditional
+        else -> R.string.caption_simple
+    }
+    return rows.mapNotNull { row ->
+        val tags = episodeTag.findAll(row.name).map { it.episodeCode() }.toList()
+        if (episode != null && tags.isNotEmpty() && tags.none { tag ->
+                tag == episode || (tag.startsWith("E") && episode.endsWith(tag)) ||
+                    (episode.startsWith("E") && tag.endsWith(episode))
+            }
+        ) {
+            return@mapNotNull null
+        }
+        val language = row.languageLabel()
+        val priority = when {
+            language == preferred -> 0
+            language == R.string.caption_bilingual -> 1
+            locale.language == "zh" && language != null && language != R.string.caption_english -> 2
+            else -> 3
+        }
+        val distance = if (row.seconds > 0 && seconds > 0) { abs(row.seconds - seconds) } else { Int.MAX_VALUE }
+        val titlePenalty = if (name.length >= 3 && !row.name.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).contains(name)) { 4 } else { 0 }
+        val episodePenalty = if (episode != null && tags.isEmpty()) { 8 } else { 0 }
+        Triple(row, priority + titlePenalty + episodePenalty, distance)
+    }.sortedWith(compareBy({ it.second }, { it.third })).map { it.first }
+}
+
+/** 缓存仅属于本次播放。回到选轨保留列表和位置，换词、收起面板或退出时取消在途请求。 */
+internal class SubtitleSession(
+    private val initial: String,
+    private val scope: CoroutineScope,
+    private val lookup: suspend (String) -> List<SubtitleMatch>,
+    private val apply: suspend (SubtitleMatch) -> Unit,
+) {
+    var query by mutableStateOf(initial)
+        private set
+    var browsing by mutableStateOf(false)
+        private set
+    var results by mutableStateOf<List<SubtitleMatch>?>(null)
+        private set
+    var pending by mutableStateOf<Job?>(null)
+        private set
+    var applying by mutableStateOf<SubtitleMatch?>(null)
+        private set
+    var error by mutableStateOf<Int?>(null)
+        private set
+    var filter by mutableStateOf<Int?>(null)
+        private set
+    var scroll by mutableStateOf(LazyListState())
+        private set
+
+    /** 只在本地筛选已有结果，不为每种语言再次请求。 */
+    fun filterBy(language: Int?) {
+        if (language != filter) {
+            filter = language
+            scroll = LazyListState()
+        }
+    }
+
+    /** 改词时不自动搜索，避免输入法每次组词都发出请求。 */
+    fun edit(text: String) {
+        if (text == query) {
+            return
+        }
+        leave()
+        query = text.take(160)
+        results = null
+        filter = null
+        scroll = LazyListState()
+    }
+
+    /** 退回当前影片的轨道，已经返回的结果可再次展开。 */
+    fun leave() {
         pending?.cancel()
         pending = null
         applying = null
-        failure = null
+        error = null
+        browsing = false
+        if (query.isBlank()) {
+            query = initial
+        }
     }
-    val submit: (SubtitleMatch?) -> Unit = { match ->
+
+    /** 同一关键词再次打开时复用命中列表；明确重试才重新发起请求。 */
+    fun search(refresh: Boolean = false) {
+        if (pending != null || query.isBlank()) {
+            return
+        }
+        browsing = true
+        if (!refresh && !results.isNullOrEmpty()) {
+            return
+        }
         val term = query.trim()
-        if (pending == null && term.isNotEmpty()) {
-            focus.clearFocus()
-            applying = match
-            failure = null
-            pending = scope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    if (match == null) {
-                        val rows = searchSubtitles(app, term)
-                        ensureActive()
-                        results = rows
-                    } else {
-                        val file = withContext(Dispatchers.IO) {
-                            val bytes = normalized(subtitleBytes(app, match.url))
-                            ensureActive()
-                            app.library.captions.store(player.uri, match.format, bytes)
-                        }
-                        ensureActive()
-                        if (!player.applyCaption(file)) {
-                            throw IOException()
-                        }
-                        Toast.makeText(context, R.string.caption_applied, Toast.LENGTH_SHORT).show()
-                        dismiss()
-                    }
-                } catch (_: IOException) {
-                    ensureActive()
-                    failure = when {
-                        app.offline -> R.string.update_no_network
-                        match == null -> R.string.caption_search_failed
-                        else -> R.string.caption_error
-                    }
-                } catch (_: SecurityException) {
-                    failure = R.string.caption_error
-                } finally {
-                    if (pending == coroutineContext[Job]) {
-                        pending = null
-                    }
-                }
-            }
-            pending?.start()
+        results = null
+        filter = null
+        scroll = LazyListState()
+        run(null) {
+            val matches = lookup(term)
+            ensureActive()
+            results = matches
         }
     }
-    Column(modifier.imePadding()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { reset(); back() }) {
-                Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(21.dp), Color.White)
-            }
-            Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Ink).heightIn(min = 46.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                BasicTextField(
-                    value = query, onValueChange = {
-                        reset()
-                        query = it.take(160)
-                        results = null
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                    cursorBrush = SolidColor(Orange),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { submit(null) }),
-                    modifier = Modifier.weight(1f).padding(start = 12.dp, top = 12.dp, bottom = 12.dp),
-                    decorationBox = { field ->
-                        Box {
-                            if (query.isEmpty()) {
-                                Text(stringResource(R.string.caption_term), color = Muted, fontSize = 14.sp)
-                            }
-                            field()
-                        }
-                    },
-                )
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { reset(); query = ""; results = null }) {
-                        Icon(painterResource(R.drawable.ic_close), stringResource(R.string.clear), Modifier.size(16.dp), Muted)
-                    }
-                }
-            }
-            if (pending != null) {
-                TextButton(onClick = reset) { Text(stringResource(R.string.cancel)) }
-            } else {
-                TextButton(enabled = query.isNotBlank(), onClick = { submit(null) }) { Text(stringResource(R.string.search)) }
+
+    /** 点击结果直接切换字幕，失败保留列表供重试或改选。 */
+    fun select(match: SubtitleMatch) {
+        if (pending == null && browsing && results?.contains(match) == true) {
+            run(match) {
+                apply(match)
+                ensureActive()
+                browsing = false
             }
         }
-        val message = failure
-        when {
-            message != null -> Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(message), Modifier.weight(1f), Muted)
-                TextButton(onClick = { submit(applying) }) { Text(stringResource(R.string.retry)) }
-            }
-            pending != null && applying == null -> Row(
-                Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-            ) {
-                CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
-                Text(stringResource(R.string.caption_searching), color = Muted, fontSize = 14.sp)
-            }
-            results?.isEmpty() == true ->
-                Text(stringResource(R.string.caption_no_match), Modifier.padding(16.dp), color = Muted, fontSize = 14.sp)
-        }
-        LazyColumn {
-            items(results.orEmpty(), key = { it.url.toString() }) { match ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = pending == null) { submit(match) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text(match.name, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(listOf(match.language, match.format.uppercase()).filter { it.isNotBlank() }.joinToString(" · "),
-                            color = Orange, fontSize = 12.sp)
-                    }
-                    if (pending != null && applying == match) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(painterResource(R.drawable.ic_download), null, Modifier.size(19.dp), Muted)
-                    }
+    }
+
+    /** 取消的旧任务不可覆盖新查询状态，立即完成的任务也必须复位。 */
+    private fun run(match: SubtitleMatch?, action: suspend CoroutineScope.() -> Unit) {
+        error = null
+        applying = match
+        val failure = if (match == null) { R.string.caption_search_failed } else { R.string.caption_error }
+        pending = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                action()
+            } catch (_: IOException) {
+                ensureActive()
+                error = failure
+            } catch (_: SecurityException) {
+                ensureActive()
+                error = failure
+            } finally {
+                if (pending == coroutineContext[Job]) {
+                    pending = null
                 }
             }
         }
+        pending?.start()
+    }
+}
+
+/** 只有点击搜索或键盘提交才查询；字幕写入后必须由内核确认选中再收起面板。 */
+@Composable
+internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode: Episode?, dismiss: () -> Unit): SubtitleSession {
+    val app = LocalContext.current.applicationContext as WaveFlowApp
+    val scope = rememberCoroutineScope()
+    return remember(player) {
+        SubtitleSession(subtitleTerm(title, episode), scope, lookup = { term ->
+            val locale = app.resources.configuration.locales[0]
+            val duration = player.duration
+            withContext(Dispatchers.IO) {
+                rankedSubtitles(searchSubtitles(app, term), term, duration, locale)
+            }
+        }, apply = { match ->
+            val file = withContext(Dispatchers.IO) {
+                val bytes = normalized(subtitleBytes(app, match.url))
+                ensureActive()
+                app.library.captions.store(player.uri, match.format, bytes)
+            }
+            val label = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
+            if (!player.applyCaption(file, label)) {
+                throw IOException()
+            }
+            Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()
+            dismiss()
+        })
     }
 }

@@ -194,6 +194,14 @@
     <string name="resolution">分辨率</string>
     <string name="file_size">文件大小</string>
     <string name="caption_search">搜索字幕</string>
+    <string name="caption_results">查看结果</string>
+    <string name="caption_all">全部</string>
+    <string name="caption_simple">简体</string>
+    <string name="caption_traditional">繁体</string>
+    <string name="caption_bilingual">中英双语</string>
+    <string name="caption_chinese">中文</string>
+    <string name="caption_english">英语</string>
+    <string name="caption_use">使用</string>
     <string name="caption_term">片名或剧名</string>
     <string name="caption_error">字幕加载失败</string>
     <string name="caption_applied">已加载字幕</string>
