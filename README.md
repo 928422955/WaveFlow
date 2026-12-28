@@ -4,141 +4,126 @@
 
 # WaveFlow
 
-**支持 NAS 和本地片库的 Windows 视频播放器**
-
-飞牛影视 · Emby · Jellyfin · WebDAV · Windows 共享 · 本地目录 · HTTP(S)
-
-[核心功能](#核心功能) &nbsp; · &nbsp; [媒体源支持](#媒体源支持) &nbsp; · &nbsp; [功能清单](#功能清单) &nbsp; · &nbsp; [路线图](#路线图) &nbsp; · &nbsp; [快速开始](#快速开始)
+基于 libmpv 的桌面视频播放器，支持本地片库和网络媒体服务。
 
 [![Windows x64 下载](https://img.shields.io/github/v/release/928422955/WaveFlow?label=Windows%20x64&color=fa914d&style=flat-square)](https://github.com/928422955/WaveFlow/releases/latest)
 [![Windows 构建与升级测试](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml)
 
-### [下载 Windows 最新版 ↓](https://github.com/928422955/WaveFlow/releases/latest) &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [反馈问题](https://github.com/928422955/WaveFlow/issues)
+**[下载 Windows 版](https://github.com/928422955/WaveFlow/releases/latest)** &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [反馈问题](https://github.com/928422955/WaveFlow/issues)
 
 <a href=".github/readme/home.png"><img src=".github/readme/home.png" width="100%" alt="WaveFlow 首页：从上次暂停的电影继续播放，或浏览收藏和未观看的影片" /></a>
 
-<sub>Windows x64 开发预览版 · 简体中文 / 繁體中文 / English · 界面使用演示片库</sub>
+[支持平台](#支持平台) &nbsp; · &nbsp; [核心功能](#核心功能) &nbsp; · &nbsp; [路线图](#路线图)
 
 </div>
 
+## 支持平台
+
+**Windows x64** · [下载 v0.1.0 预览版](https://github.com/928422955/WaveFlow/releases/download/v0.1.0/WaveFlow_0.1.0_x64-setup.exe) · 简体中文、繁體中文、English
+
+| 媒体源 | 支持范围 | 播放进度 |
+| :--- | :--- | :--- |
+| Emby、Jellyfin、飞牛影视 | 服务器片库、电影与剧集详情、原画播放 | 与服务器双向同步 |
+| 本地目录、Windows 共享文件夹 | 增量索引、同名 NFO、TMDB 刮削 | 保存在本机 |
+| WebDAV | 匿名或 Basic 认证、目录索引、TMDB 刮削 | 保存在本机 |
+| HTTP / HTTPS | 单个视频文件直链 | 无服务器同步 |
+
 ## 核心功能
-
-### 原画播放与硬件解码
-
-WaveFlow 使用 **libmpv** 播放原始视频文件，无需服务器转码。支持 **D3D11VA** 硬件解码，显卡不支持当前视频编码时可回退到软件解码。
-
-### 字幕搜索与自动匹配
-
-播放器会根据片名、季号和集数搜索媒体服务器、迅雷和 OpenSubtitles 上的字幕，按首选语言筛选结果。迅雷搜索结果中，时长接近原片的字幕优先显示。
-
-开启自动匹配后，如果影片没有首选语言的字幕，播放器会尝试从迅雷下载并加载。也可以同时选择两条字幕，分别显示在画面上方和下方。
 
 <table>
 <tr>
-<td width="42%" valign="middle">
+<td width="44%" valign="middle">
 
-### 片库管理与跨来源搜索
+### 媒体库
 
-本地目录和 WebDAV 支持自动识别电影与剧集，生成海报墙。识别结果可以手动修正。
+按类型、评分或观看状态浏览电影和剧集。支持收藏、观看历史和跨媒体源搜索。
 
-按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 可跨来源搜索已浏览或已索引的影片。搜索结果会标明每部影片的来源。
+本地目录和 WebDAV 可按文件名识别影片、归并剧集。支持手动纠错和在线补全海报、简介。
 
 </td>
-<td width="58%">
-<a href=".github/readme/movies.png"><img src=".github/readme/movies.png" width="100%" alt="电影海报墙，显示评分、片长、类型和播放进度" /></a>
+<td width="56%">
+<a href=".github/readme/movies.png"><img src=".github/readme/movies.png" width="100%" alt="电影海报墙" /></a>
 </td>
 </tr>
 <tr>
 <td valign="middle">
 
-### 播放进度同步
+### 剧集与续播
 
-飞牛影视、Emby 和 Jellyfin 默认双向同步播放进度。使用同一服务器账号登录其他设备后，可从上次暂停的位置继续播放。
+按季选集，查看分集简介和剩余时长。支持自动连播，也可以单次取消。
 
-剧集支持分季浏览、分集简介和自动连播。取消本次连播不会更改默认设置。
+播放服务器上的影片时，自动读取上次观看位置。暂停、跳转或退出播放时同步进度。
 
 </td>
 <td>
-<a href=".github/readme/series.png"><img src=".github/readme/series.png" width="100%" alt="剧集详情：第一季第三集暂停在 22:18，底部可按缩略图选集" /></a>
+<a href=".github/readme/series.png"><img src=".github/readme/series.png" width="100%" alt="剧集详情与分季选集" /></a>
 </td>
 </tr>
 </table>
 
-## 媒体源支持
+### 播放器
 
-| 来源 | 片库与播放 | 观看进度 |
-| :--- | :--- | :--- |
-| **飞牛影视** | 通过影视兼容服务浏览媒体库、按季选集、原画播放、切换已有文件版本 | 与服务器双向同步 |
-| **Emby** | 使用服务器账号登录，读取电影、剧集和原片；不依赖 Emby Connect | 与服务器双向同步 |
-| **Jellyfin** | 浏览媒体库、播放原片，读取服务器提供的片段标记 | 与服务器双向同步 |
-| **本地目录** | 文件夹浏览、增量索引、同名 NFO、可选 TMDB 刮削 | 保存在本机 |
-| **Windows 共享目录** | 通过系统已授权的 SMB 共享路径访问，按本地目录管理 | 保存在本机 |
-| **WebDAV** | 匿名或 Basic 认证，按需递归索引、识别季集、可选 TMDB 刮削 | 保存在本机 |
-| **HTTP / HTTPS** | 播放单个原片直链，不支持网页解析或带签名参数的临时链接 | 不与服务器同步 |
+- **解码**　支持 D3D11VA 硬件解码和软件解码。直接播放原始文件，无需服务器转码。
+- **画面**　宽高比、色彩调节、HDR 跟随显示器、HDR 转 SDR。
+- **音频**　多音轨切换、首选语言、输出设备选择、音画同步调整。
+- **播放控制**　时间轴缩略图、章节跳转、逐帧定位、0.5–2 倍速、播放队列。可根据服务器或 IntroDB 标记跳过片头、前情和片尾。
+- **桌面集成**　全屏、置顶小窗、键盘快捷键和 Windows 系统媒体控制。
+- **播放信息**　解码器、帧率、码率、丢帧数、网络读取速度和缓冲状态。
 
-> **飞牛影视**：支持切换片库中已有的不同清晰度版本，暂不支持服务端实时转码。
+### 字幕
 
-## 功能清单
+- 支持内嵌字幕、外挂字幕和双轨字幕，可调整字号、位置与延迟。
+- 按片名、季和集搜索媒体服务器、OpenSubtitles 和迅雷的字幕，按首选语言筛选。
+- 开启自动匹配后，若缺少首选语言的字幕，播放器会从迅雷查找与原片时长相近的版本。
 
-**Windows x64 · v0.1.0**
+<details>
+<summary><strong>文件格式与编解码器</strong></summary>
 
-| 类别 | 已支持 |
+| 类别 | 格式 |
 | :--- | :--- |
-| **片库管理** | 多来源切换、海报墙、电影与剧集分类、分季选集、资料纠错、收藏、继续观看、最近看完 |
-| **离线浏览** | 来源离线时保留收藏与观看记录，可搜索已缓存的条目；播放远程原片仍需连接来源 |
-| **播放控制** | 进度条缩略图预览、章节跳转、逐帧前后定位、0.5–2 倍速、多文件拖放队列、自动连播 |
-| **跳过片段** | 根据服务器标记跳过前情、片头或片尾；缺少标记时可选用 IntroDB 社区数据 |
-| **画面与音频** | 画面比例、色彩调节、HDR 跟随显示器或映射到 SDR、多音轨、首选语言、输出设备选择、音画同步调整 |
-| **字幕** | 内嵌、外挂与在线字幕，双轨上下显示，字号、位置、延迟、语言偏好及下载缓存 |
-| **播放诊断** | 解码器、帧率、音视频码率、拉取速度、缓冲速度、预读时长、音画偏差 |
-| **桌面体验** | 全屏、置顶小窗、右键菜单、快捷键、Windows 系统媒体控制、简体中文 / 繁體中文 / English |
-| **版本更新** | 定时检查、静默下载、签名校验、重启安装、手动检查与更新日志 |
+| 视频文件 | MKV、MP4、MOV、AVI、WebM、M4V、TS、M2TS、MTS、FLV、WMV、MPG、MPEG |
+| 视频编码（已测试） | H.264、HEVC Main 10（4K）、AV1、VP9、MPEG-2 |
+| 音频编码（已测试） | FLAC、Opus、AC-3、E-AC-3 |
+| 外挂字幕 | SRT、ASS、SSA、VTT、SUP、IDX |
 
-<details>
-<summary><strong>视频、音频与字幕格式</strong></summary>
-
-- **视频文件**：MKV、MP4、MOV、AVI、WebM、M4V、TS、M2TS、MTS、FLV、WMV、MPG、MPEG。
-- **视频解码**：Windows 样片覆盖 H.264、4K HEVC Main 10、AV1、VP9 和 MPEG-2。实际硬解能力取决于显卡、驱动和片源，可按 <kbd>Shift</kbd> + <kbd>I</kbd> 查看当前解码方式。
-- **音频**：样片覆盖 FLAC、Opus、AC-3 和 E-AC-3。多声道音轨解码不等同于 HDMI 源码透传。
-- **外挂字幕**：SRT、ASS、SSA、VTT、SUP、IDX。
-
-</details>
-
-<details>
-<summary><strong>在线字幕来源</strong></summary>
-
-带有字幕库、FIX 字幕侠或人人影视标记的字幕由迅雷分发。WaveFlow 未直接接入这三个站点。
+硬件解码取决于显卡、驱动和视频编码。按 <kbd>Shift</kbd> + <kbd>I</kbd> 可查看实际解码方式。
 
 </details>
 
 ## 路线图
 
-### Windows 版开发计划
+### 播放与媒体库
 
-- [ ] **飞牛实时转码**：根据服务器提供的档位切换分辨率与码率，切换后保留播放位置。
-- [ ] **飞牛原生字幕聚合**：接入飞牛影视网页端使用的聚合搜索，沿用当前影片与语言偏好。
-- [ ] **字幕版本匹配**：结合文件指纹、帧率和发布组区分不同剪辑版本，降低同名误匹配。
-- [ ] **智能片库**：支持跨语言别名和 Bangumi 元数据，改善动画及多季剧集识别。
-- [ ] **独立画中画**：在现有置顶小窗之外，支持独立播放窗口。
+- [ ] 独立画中画窗口
+- [ ] 服务端实时转码与码率切换
+- [ ] 接入更多媒体服务器的原生字幕搜索接口
+- [ ] 根据文件指纹、帧率和发布组匹配字幕版本
+- [ ] 跨语言片名识别与 Bangumi 元数据
 
-### 兼容性与跨平台
+### 平台与兼容性
 
-- [ ] **Windows 实机验证**：覆盖更多显卡、HDR 显示器、多屏缩放和多声道输出设备。
-- [ ] **macOS**：接入原生播放视图与 VideoToolbox 硬解，提供安装包。
-- [ ] **Linux**：验证 X11、Wayland 下的播放与 VA-API、NVDEC 硬解，提供安装包。
+- [ ] Windows：多屏缩放、HDR 显示器及多声道输出验证
+- [ ] macOS：原生播放窗口、VideoToolbox 硬件解码与应用打包
+- [ ] Linux：X11 与 Wayland 支持、VA-API 与 NVDEC 硬件解码
 
-以上功能尚未排期。可在 [Issues](https://github.com/928422955/WaveFlow/issues) 提交功能建议。
-
-## 快速开始
-
-1. 下载并运行 [Windows x64 安装包 · v0.1.0](https://github.com/928422955/WaveFlow/releases/download/v0.1.0/WaveFlow_0.1.0_x64-setup.exe)，或查看 [最新发行版](https://github.com/928422955/WaveFlow/releases/latest)。安装包已包含 libmpv，无需另装解码包。
-2. 点击片库左下角 **＋** 添加媒体源。飞牛影视请填写影视兼容服务地址，通常使用 `8005` 端口。只想临时播放时，直接把文件拖进窗口即可。
-3. 播放时按 <kbd>S</kbd> 选择音轨与字幕。如需自动加载在线字幕，请在 **样式与同步** 中开启 **自动匹配在线字幕**。
+---
 
 <details>
-<summary><strong>海报与简介自动刮削</strong></summary>
+<summary><strong>安装与媒体源配置</strong></summary>
 
-在来源菜单开启 **智能片库**。本地目录可读取同名 NFO；WebDAV 扫描只根据路径和文件名识别，不下载远程 NFO。需要在线补全时，按来源开启 **在线刮削** 并配置自己的 TMDB API Read Access Token。播放和普通字幕搜索不需要这个令牌。
+从 [Releases](https://github.com/928422955/WaveFlow/releases/latest) 下载并运行 `x64-setup.exe` 安装包，内含 libmpv。点击片库左下角的 **＋** 添加媒体源，或直接拖入视频文件。
+
+- **媒体服务器**：使用服务地址和服务器账号登录。可切换片库中已有的文件版本，暂不支持实时转码切换码率。
+- **Windows 共享**：先在文件资源管理器中连接 SMB 共享，再以本地目录方式添加。
+- **本地目录与 WebDAV**：在来源菜单开启智能片库。仅本地目录读取 NFO。在线刮削需配置 TMDB API Read Access Token。
+- **HTTP(S)**：仅支持不含内嵌凭据和查询参数的视频文件地址。
+
+</details>
+
+<details>
+<summary><strong>字幕设置与来源</strong></summary>
+
+按 <kbd>S</kbd> 打开音轨与字幕面板。自动匹配默认关闭，可在 **样式与同步** 中开启。字幕库、FIX 字幕侠和人人影视等标记表示文件发布来源，相关文件由迅雷分发。
 
 </details>
 
@@ -178,18 +163,16 @@ WaveFlow 使用 **libmpv** 播放原始视频文件，无需服务器转码。�
 <details>
 <summary><strong>网络请求与隐私</strong></summary>
 
-- 飞牛影视、Emby 和 Jellyfin 会收到对应影片的播放进度。来源凭据保存在系统凭据库中。
+- 播放进度仅同步到影片所属的媒体服务器。来源凭据保存在系统凭据库中。
 - 在线字幕搜索会向字幕服务发送片名或影视编号、季集号。只使用内嵌或本地字幕时，无需在线搜索。
 - 开启 TMDB 刮削会查询影片信息。启用 IntroDB 社区标记后，在服务器缺少标记时会查询对应影片的片段信息。检查更新时会访问 GitHub Releases。
 
 </details>
 
-## 参与开发
+<details>
+<summary><strong>开发环境与本地构建</strong></summary>
 
 桌面端使用 Tauri 2、Vue 和 Rust，播放核心位于 [waveflow-core](crates/waveflow-core)。前端任务由 Turborepo 管理。
-
-<details>
-<summary><strong>在 Windows 上从源码运行</strong></summary>
 
 需要 Visual Studio C++ 构建工具、Windows SDK、WebView2、Rust MSVC、Node.js 24 和 pnpm 10.12.4。
 
@@ -221,4 +204,4 @@ pnpm dev
 
 </details>
 
-遇到问题时，请在 [Issues](https://github.com/928422955/WaveFlow/issues) 附上应用版本、Windows 版本、媒体源类型和复现步骤。请移除服务器地址、账号、令牌及私人文件路径。
+[报告问题](https://github.com/928422955/WaveFlow/issues) 时请附上应用版本、系统版本、媒体源类型和复现步骤，并隐去账号、服务器地址和私人文件路径。
