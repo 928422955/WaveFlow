@@ -29,7 +29,13 @@ import uniffi.waveflow_mobile.MediaLibrary
 import uniffi.waveflow_mobile.Original
 import uniffi.waveflow_mobile.connectSource
 
-internal class Folder(val title: String, val entries: List<LibraryEntry>, val key: String = "") {
+internal class Folder(
+    val title: String,
+    val entries: List<LibraryEntry>,
+    val key: String = "",
+    val seasons: List<LibraryEntry> = emptyList(),
+    val show: LibraryEntry? = null,
+) {
     val episodes = if (key.startsWith("season:")) { entries.filterNot { it.folder } } else { emptyList() }
     val last = episodes.mapNotNull { it.detail.removePrefix("#").toIntOrNull() }.maxOrNull()
     val posters = episodes.isEmpty() && entries.any { !it.folder || it.key.startsWith("series:") }
@@ -97,6 +103,11 @@ internal class MediaSource(
     private var transfer: Job? = null
     private var path by mutableStateOf(emptyList<Folder>())
     val folder get() = path.lastOrNull()
+    private var homeLibrary by mutableStateOf("")
+    val libraryName get() = homeLibrary.ifBlank {
+        path.getOrNull(1)?.takeIf { it.key.startsWith("folder:") }?.title
+            ?: path.firstOrNull()?.entries?.singleOrNull()?.takeIf { it.folder }?.name.orEmpty()
+    }
     var editions by mutableStateOf<Editions?>(null)
         private set
     var batch by mutableStateOf<List<Editions>?>(null)
@@ -157,6 +168,7 @@ internal class MediaSource(
             selectedServer = server
             provider = server.type
         }
+        homeLibrary = title.item.library
         openingTitle = title
         path = path.take(1)
         editions = null
@@ -169,7 +181,7 @@ internal class MediaSource(
             val library = session ?: return@request
             val entry = title.entry
             if (entry.folder) {
-                path = path + Folder(entry.name, library.children(entry.key), entry.key)
+                path = path + loadFolder(library, entry)
             } else {
                 editions = options(library, entry)
             }
@@ -322,10 +334,56 @@ internal class MediaSource(
         val connection = session ?: return
         request {
             if (entry.folder) {
-                path = path + Folder(entry.name, connection.children(entry.key), entry.key)
+                path = path + loadFolder(connection, entry)
                 return@request
             }
             editions = options(connection, entry)
+        }
+    }
+
+    /** 打开剧集时直达首季分集，只有非标准的季目录才保留原层级。 */
+    private suspend fun loadFolder(connection: MediaLibrary, entry: LibraryEntry): Folder {
+        val children = connection.children(entry.key)
+        if (!entry.key.startsWith("series:") || children.isEmpty() || children.any { !it.key.startsWith("season:") }) {
+            return Folder(entry.name, children, entry.key)
+        }
+        val first = children.first()
+        return Folder(entry.name, connection.children(first.key), first.key, children, entry)
+    }
+
+    /** 换季只替换当前分集列表，不增加返回层级。 */
+    fun chooseSeason(season: LibraryEntry) {
+        val connection = session ?: return
+        val current = folder ?: return
+        if (season !in current.seasons || current.key == season.key) {
+            return
+        }
+        request {
+            val rows = connection.children(season.key)
+            path = path.dropLast(1) + Folder(current.title, rows, season.key, current.seasons, current.show)
+        }
+    }
+
+    /** 单集和首页一样，已有副本无需联网确认。 */
+    fun episodeCopy(entry: LibraryEntry): Video? {
+        val identity = owner ?: return null
+        return app.videos.firstOrNull { library.copyKey(it, identity)?.item == entry.key }
+    }
+
+    /** 点分集直接续播，下载和手选版本仍可由旁边的详情按钮进入。 */
+    fun playEpisode(entry: LibraryEntry, approved: Network?, online: (OnlineMovie) -> Unit) {
+        val connection = session ?: return
+        val identity = owner ?: return
+        if (entry !in folder?.episodes.orEmpty() || loading || offline) {
+            return
+        }
+        quickPlayKey = entry.key
+        request {
+            val versions = connection.originals(entry.key)
+            val version = versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
+                ?: throw DownloadError(R.string.wrong_version)
+            val fullTitle = listOfNotNull(folder?.show?.name, entry.detail, entry.name).joinToString(" · ")
+            online(resolveMovie(connection, identity, entry.copy(name = fullTitle), version, approved))
         }
     }
 
@@ -338,6 +396,23 @@ internal class MediaSource(
         if (versions.isEmpty()) {
             throw DownloadError(R.string.wrong_version)
         }
+        return estimate(identity, video, versions)
+    }
+
+    /** 每次打开下载选项时按现有文件重算，避免删除或暂停后仍沿用旧容量。 */
+    fun refreshEstimate() {
+        val current = editions ?: return
+        val identity = owner ?: return
+        if (running || loading || removing) {
+            return
+        }
+        request {
+            editions = estimate(identity, current.video, current.versions)
+        }
+    }
+
+    /** 只读取本机索引、分区和断点，不额外向服务器请求原片。 */
+    private suspend fun estimate(identity: String, video: LibraryEntry, versions: List<Original>): Editions {
         val (space, needs) = withContext(Dispatchers.IO) {
             downloader.available() to versions.associate { it.id to downloader.remaining(identity, video.key, it) }
         }
@@ -554,6 +629,7 @@ internal class MediaSource(
                 homeDepth = 0
                 editions = null
                 path = path.take(1)
+                homeLibrary = ""
                 exit()
             }
             editions != null -> editions = null
@@ -563,35 +639,41 @@ internal class MediaSource(
         }
     }
 
-    /** 选定原片即进入下载页，目录和登录会话继续留在内存中。 */
-    fun select(version: Original, approved: Network? = null) {
-        if (loading) {
-            return
+    /** 入队只改变下载状态，保留详情和原来的返回路径。 */
+    fun select(version: Original, approved: Network? = null): Boolean {
+        val current = editions ?: return false
+        if (loading || version !in current.versions || localVersion(version) != null) {
+            return false
         }
-        val video = editions?.video ?: return
-        editions = null
-        homeDepth = 0
-        enqueue(listOf(video to version), approved)
+        return enqueue(listOf(current.video to version), approved)
     }
 
-    /** 多版本必须显式选中，整批确认前不创建任何文件。 */
-    fun selectBatch(choices: Map<String, String>, approved: Network? = null) {
+    /** 整批通过校验并成功入队后才收起版本选择。 */
+    fun selectBatch(choices: Map<String, String>, approved: Network? = null): Boolean {
         if (loading) {
-            return
+            return false
         }
         val chosen = batch?.map { entry ->
-            val version = entry.versions.singleOrNull { it.id == choices[entry.video.key] } ?: return
+            val version = entry.versions.singleOrNull { it.id == choices[entry.video.key] } ?: return false
             if (entry.remaining[version.id] == 0L) { null } else { entry.video to version }
-        } ?: return
+        } ?: return false
+        if (!enqueue(chosen.filterNotNull(), approved)) {
+            return false
+        }
         batch = null
-        enqueue(chosen.filterNotNull(), approved)
+        return true
     }
 
     /** 单集和整季共用版本隔离规则，原片变化的旧任务必须单独确认重下。 */
-    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>, approved: Network?) {
-        val identity = owner ?: return
-        val directory = folder ?: return
-        val label = path.takeLast(2).joinToString(" · ") { it.title }
+    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>, approved: Network?): Boolean {
+        val identity = owner ?: return false
+        val directory = folder ?: return false
+        val season = directory.seasons.find { it.key == directory.key }
+        val label = if (season == null) {
+            path.takeLast(2).joinToString(" · ") { it.title }
+        } else {
+            "${directory.title} · ${season.name}"
+        }
         val tasks = entries.mapNotNull { (video, version) ->
             val id = downloadId(identity, video.key, version.id)
             val existing = downloads.find { it.id == id }
@@ -607,7 +689,7 @@ internal class MediaSource(
             existing?.copy(captions = mediaServer && captions, info = video.info())
                 ?: Download(id, video.key, video.name, version, episode = episode, captions = mediaServer && captions, info = video.info())
         }
-        start(tasks, restart = false, approved = approved)
+        return start(tasks, restart = false, approved = approved)
     }
 
     /** 在请求原片前核对登录身份，绝不向新来源发送旧任务的影片标识。 */
@@ -738,11 +820,11 @@ internal class MediaSource(
     }
 
     /** 下载前重新解析所选版本；认证请求仅在本次传输调用栈内存活。 */
-    private fun start(tasks: List<Download>, restart: Boolean, approved: Network?) {
-        val connection = session ?: return
-        val identity = owner ?: return
+    private fun start(tasks: List<Download>, restart: Boolean, approved: Network?): Boolean {
+        val connection = session ?: return false
+        val identity = owner ?: return false
         if (offline || removing || tasks.isEmpty() || running || restoring || !tasks.all(::matches)) {
-            return
+            return false
         }
         val ids = tasks.map { it.id }.toSet()
         downloads = tasks.map { it.copy(error = R.string.queued) } + downloads.filterNot { it.id in ids }
@@ -805,6 +887,7 @@ internal class MediaSource(
                 }
             }
         }
+        return true
     }
 
     /** 暂停保留已落盘的部分，等旧任务关闭输出流后才能继续。 */
@@ -824,6 +907,7 @@ internal class MediaSource(
         selectedServer = null
         homeDepth = 0
         openingTitle = null
+        homeLibrary = ""
         provider = null
         refreshHome()
         posters.clear()

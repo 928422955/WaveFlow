@@ -3,23 +3,14 @@ package dev.waveflow.android
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -43,7 +35,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,88 +55,118 @@ internal fun videoSize(copies: List<Video>): String {
     return size
 }
 
-/** 离线开关和下载入口共用设置页，不在资料库重复显示任务清单。 */
+/** 我的只显示入口和任务数量，不在设置列表中展开队列。 */
 @Composable
-internal fun SettingsScreen(
-    source: MediaSource,
-    videos: List<Video>,
-    enabled: Boolean,
-    back: () -> Unit,
-    connect: () -> Unit,
-) {
-    val copies = remember(videos) { videos.filter(Video::downloaded) }
-    var storage by remember { mutableStateOf(false) }
-    BackHandler(enabled = storage) { storage = false }
-    AnimatedContent(
-        targetState = storage, label = "storageNavigation",
-        transitionSpec = {
-            val direction = if (targetState) { 1 } else { -1 }
-            (fadeIn(tween(200)) + slideInHorizontally(tween(280)) { direction * it / 4 })
-                .togetherWith(fadeOut(tween(145)) + slideOutHorizontally(tween(220)) { -direction * it / 6 })
-        },
-    ) { inside ->
-        if (inside) {
-            StorageScreen(source, copies, enabled) { storage = false }
-        } else {
-            Preferences(source, back, connect) { storage = true }
+internal fun SettingsScreen(source: MediaSource, connect: () -> Unit, downloads: () -> Unit, storage: () -> Unit) {
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
+                if (!source.offline) {
+                    val provider = source.provider?.takeIf { source.folder != null }
+                    SettingsRow(
+                        icon = provider?.icon ?: R.drawable.ic_server,
+                        label = R.string.sources,
+                        value = provider?.let { stringResource(it.label) },
+                        tint = provider?.tint ?: Color(0xFF75B6FF), click = connect,
+                    )
+                }
+                val count = source.downloads.size.takeIf { it > 0 }
+                SettingsRow(R.drawable.ic_download, R.string.manage_copies, count?.toString(), click = downloads)
+                SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
+            }
+        }
+        if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
+            item {
+                Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
+                    UpdateRow(source)
+                }
+            }
         }
     }
 }
 
-/** 设置首页只保留入口和正在处理的任务，容量统计进入存储页再读取。 */
+/** 下载管理始终可浏览，只有编辑本机副本需要等待文件操作结束。 */
 @Composable
-private fun Preferences(source: MediaSource, back: () -> Unit, connect: () -> Unit, storage: () -> Unit) {
-    var expanded by remember { mutableStateOf<Boolean?>(null) }
-    val visible = expanded ?: (source.running || source.downloads.any(source::matches))
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            RoundIcon(R.drawable.ic_back, R.string.back, click = back)
-            Text(stringResource(R.string.settings), Modifier.padding(start = 10.dp), Color.White,
-                fontSize = 24.sp, fontWeight = FontWeight.Bold)
+internal fun DownloadsScreen(
+    source: MediaSource, copies: List<Video>, opening: Boolean, failed: Boolean,
+    connect: () -> Unit, play: (Video) -> Unit, back: () -> Unit,
+) {
+    val editable = copies.isNotEmpty() && !opening && !source.running && !source.restoring &&
+        !source.removing && !source.fetchingCaptions
+    var editing by remember(editable) { mutableStateOf(false) }
+    val close = {
+        if (editing) {
+            editing = false
+        } else {
+            back()
         }
-        LazyColumn(
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "preferences") {
-                Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel).animateContentSize()) {
-                    if (!source.offline) {
-                        val provider = source.provider?.takeIf { source.folder != null }
-                        SettingsRow(
-                            icon = provider?.icon ?: R.drawable.ic_server,
-                            label = R.string.sources,
-                            value = provider?.let { stringResource(it.label) },
-                            tint = provider?.tint ?: Color(0xFF75B6FF), click = connect,
-                        )
-                    }
-                    SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
+    }
+    BackHandler(onBack = close)
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundIcon(R.drawable.ic_back, R.string.back, click = close)
+            Text(stringResource(R.string.manage_copies), Modifier.weight(1f).padding(start = 10.dp), Color.White,
+                fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (editable) {
+                TextButton(onClick = { editing = !editing }) {
+                    Text(stringResource(if (editing) { R.string.cancel } else { R.string.edit_downloads }))
                 }
             }
-            if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
-                item(key = "updates") {
-                    Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
-                        UpdateRow(source)
+        }
+        if (failed || source.removeFailed) {
+            Text(stringResource(if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }),
+                Modifier.padding(horizontal = 20.dp), Orange)
+        }
+        when {
+            editing -> ManageCopies(copies, source) { editing = false }
+            source.downloads.isEmpty() && copies.isEmpty() -> {
+                Column(
+                    Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                ) {
+                    if (source.restoring || source.removing) {
+                        CircularProgressIndicator()
+                    } else {
+                        Icon(painterResource(R.drawable.ic_download), null, Modifier.size(40.dp), Muted)
+                        Text(stringResource(R.string.no_downloads), color = Muted)
                     }
                 }
             }
-            if (source.downloads.isNotEmpty()) {
-                item(key = "queue") {
-                    val angle by animateFloatAsState(if (visible) { 90f } else { 0f }, label = "queue")
-                    val partial = source.downloads.sumOf { it.received }
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable { expanded = !visible }.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(stringResource(R.string.active_tasks), color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(source.downloads.size.toString(), Modifier.weight(1f), Muted)
-                        Text(Formatter.formatShortFileSize(LocalContext.current, partial), color = Muted, fontSize = 13.sp)
-                        Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(18.dp).rotate(angle), Muted)
-                    }
-                }
-                if (visible) {
+            else -> LazyColumn(
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (source.downloads.isNotEmpty()) {
+                    item { Text(stringResource(R.string.active_tasks), color = Muted, fontSize = 14.sp) }
                     items(source.downloads, key = { it.id }) { task ->
                         Column(Modifier.animateItem()) { DownloadCard(task, source, connect) }
+                    }
+                }
+                if (copies.isNotEmpty()) {
+                    item {
+                        Row(Modifier.padding(top = 6.dp)) {
+                            Text(stringResource(R.string.downloaded), Modifier.weight(1f), Muted, fontSize = 14.sp)
+                            Text(videoSize(copies), color = Muted, fontSize = 14.sp)
+                        }
+                    }
+                    items(copies, key = { it.uri.toString() }) { video ->
+                        Row(
+                            Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = !opening && !source.removing) { play(video) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Artwork(video, Modifier.size(96.dp, 60.dp).clip(RoundedCornerShape(10.dp)))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val info = listOfNotNull(video.episode?.label, videoSize(listOf(video)))
+                                Text(info.joinToString(" · "), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play), Modifier.size(20.dp), Muted)
+                        }
                     }
                 }
             }
@@ -189,7 +210,7 @@ internal fun SettingsRow(
 
 /** 按账号隔离的季标识分组；整季和单集都只选中当前列表中的本机副本。 */
 @Composable
-internal fun ManageCopies(copies: List<Video>, source: MediaSource, close: () -> Unit) {
+private fun ManageCopies(copies: List<Video>, source: MediaSource, close: () -> Unit) {
     val checks by produceState<Map<Uri, CopyCheck>>(emptyMap(), copies) {
         value = source.inspectCopies(copies)
     }
@@ -198,63 +219,52 @@ internal fun ManageCopies(copies: List<Video>, source: MediaSource, close: () ->
     var confirm by remember(copies) { mutableStateOf(false) }
     val chosen = copies.filter { it.uri in selected }
     val action = stringResource(R.string.remove_copies, chosen.size, videoSize(chosen))
-    val back = {
-        if (confirm) {
-            confirm = false
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        val readable = checks.values.count { it.issue == null }
+        val summary = if (checks.isEmpty()) {
+            stringResource(R.string.checking_copies)
         } else {
-            close()
+            stringResource(R.string.checked_copies, readable, copies.size)
         }
-    }
-    AlertDialog(
-        onDismissRequest = back,
-        title = {
-            Column {
-                Text(stringResource(R.string.manage_copies))
-                val readable = checks.values.count { it.issue == null }
-                val summary = if (checks.isEmpty()) {
-                    stringResource(R.string.checking_copies)
-                } else {
-                    stringResource(R.string.checked_copies, readable, copies.size)
-                }
-                Text(summary, color = if (readable < checks.size) { Orange } else { Muted }, fontSize = 13.sp)
-            }
-        },
-        text = {
-            if (confirm) {
-                Text(stringResource(R.string.remove_copies_hint))
-            } else {
-                LazyColumn {
-                    for ((key, entries) in groups) {
-                        val episode = entries.first().episode
-                        if (episode != null && entries.size > 1) {
-                            item(key = "season:$key") {
-                                val keys = entries.map { it.uri }.toSet()
-                                CopyChoice(episode.label, entries, selected.containsAll(keys)) { checked ->
-                                    selected = if (checked) { selected + keys } else { selected - keys }
-                                }
-                            }
-                        }
-                        items(entries.sortedBy { it.episode?.number }, key = { it.uri.toString() }) { entry ->
-                            CopyChoice(entry.title, listOf(entry), entry.uri in selected, checks[entry.uri]) { checked ->
-                                selected = if (checked) { selected + entry.uri } else { selected - entry.uri }
-                            }
+        Text(summary, color = if (readable < checks.size) { Orange } else { Muted }, fontSize = 13.sp)
+        LazyColumn(Modifier.weight(1f)) {
+            for ((key, entries) in groups) {
+                val episode = entries.first().episode
+                if (episode != null && entries.size > 1) {
+                    item(key = "season:$key") {
+                        val keys = entries.map { it.uri }.toSet()
+                        CopyChoice(episode.label, entries, selected.containsAll(keys)) { checked ->
+                            selected = if (checked) { selected + keys } else { selected - keys }
                         }
                     }
                 }
+                items(entries.sortedBy { it.episode?.number }, key = { it.uri.toString() }) { entry ->
+                    CopyChoice(entry.title, listOf(entry), entry.uri in selected, checks[entry.uri]) { checked ->
+                        selected = if (checked) { selected + entry.uri } else { selected - entry.uri }
+                    }
+                }
             }
-        },
-        confirmButton = {
-            TextButton(enabled = chosen.isNotEmpty(), onClick = {
-                if (confirm) {
+        }
+        Button(
+            onClick = { confirm = true }, enabled = chosen.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        ) { Text(action) }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            text = { Text(stringResource(R.string.remove_copies_hint)) },
+            confirmButton = {
+                TextButton(onClick = {
                     source.removeCopies(chosen)
                     close()
-                } else {
-                    confirm = true
-                }
-            }) { Text(action) }
-        },
-        dismissButton = { TextButton(onClick = back) { Text(stringResource(R.string.cancel)) } },
-    )
+                }) { Text(action) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
 }
 
 /** 每个选择项只有一个可访问的勾选目标，同时显示将清理的原片大小。 */

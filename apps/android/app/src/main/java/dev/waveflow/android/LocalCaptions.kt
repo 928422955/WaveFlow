@@ -16,16 +16,50 @@ internal class LocalCaptions(context: Context) {
     private val root = File(context.filesDir, "captions")
     private val downloads = File(context.filesDir, "downloads")
 
-    /** 只加载当前下载副本配套的文本，不扫描外部文档或相邻影片。 */
-    fun files(uri: Uri): List<File> {
-        if (uri.scheme != "file") {
-            return emptyList()
+    /** 外部文档以本机 URI 派生独立目录，网络和下载版本则与原片断点使用同一标识。 */
+    private fun folder(uri: Uri): File {
+        val file = uri.path?.let(::File)
+        val id = if (uri.scheme == "file" && file?.parentFile == downloads) {
+            file.name
+        } else {
+            downloadId("caption", uri.toString(), "import")
         }
-        val video = File(uri.path ?: return emptyList())
-        if (video.parentFile != downloads) {
-            return emptyList()
+        return File(root, id)
+    }
+
+    /** 用户选择的字幕独立于服务器提供的轨道，校验后原子替换上一次选择。 */
+    fun store(uri: Uri, format: String, bytes: ByteArray): File {
+        if (format !in listOf("srt", "ass", "vtt") || bytes.size.toLong() !in 1..TRACK_LIMIT ||
+            !valid(format, String(bytes, 0, minOf(8192, bytes.size), Charsets.UTF_8))
+        ) {
+            throw IOException()
         }
-        return tracks(File(root, video.name))
+        val directory = folder(uri)
+        directory.mkdirs()
+        val target = File(directory, "9.online.$format")
+        val part = File.createTempFile("subtitle", ".part", directory)
+        try {
+            part.writeBytes(bytes)
+            if (!part.renameTo(target)) {
+                throw IOException()
+            }
+            for (file in tracks(directory)) {
+                if (file != target && file.name.startsWith("9.online.")) {
+                    file.delete()
+                }
+            }
+        } finally {
+            part.delete()
+        }
+        return target
+    }
+
+    /** 只加载当前片子的有效文本，不扫描外部文档或相邻影片。 */
+    fun files(uri: Uri): List<File> = tracks(folder(uri))
+
+    /** 移除导入条目时只删除本应用保存的字幕。 */
+    fun removeImported(uri: Uri) {
+        remove(folder(uri).name)
     }
 
     /** 播放和补下载共用同一份有效轨道清单，忽略未写完的临时文件。 */

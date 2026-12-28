@@ -6,6 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.view.SurfaceHolder
+import android.text.format.Formatter
+import java.util.Locale
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -186,6 +188,53 @@ internal class LocalPlayer(
         }
         subtitles = textTracks
         audio = soundTracks
+    }
+
+    /** 只在用户打开信息面板时读取当前文件的真实解码属性，不根据扩展名猜测。 */
+    fun mediaInfo(context: Context): List<Pair<Int, String>> {
+        if (closed || !loaded || closing) {
+            return emptyList()
+        }
+        val rows = mutableListOf<Pair<Int, String>>()
+        val width = engine.getPropertyInt("video-params/w")
+        val height = engine.getPropertyInt("video-params/h")
+        if (width != null && height != null) {
+            rows.add(R.string.resolution to "$width × $height")
+        }
+        val fields = listOf(
+            R.string.file_format to "file-format",
+            R.string.video_format to "video-format",
+            R.string.audio to "audio-codec-name",
+            R.string.decode_type to "hwdec-current",
+        )
+        for ((label, property) in fields) {
+            val value = engine.getPropertyString(property)?.takeIf { it.isNotBlank() } ?: continue
+            val text = if (property == "hwdec-current" && value == "no") { "CPU" } else { value }
+            rows.add(label to text)
+        }
+        engine.getPropertyDouble("container-fps")?.takeIf { it.isFinite() && it > 0 }?.let {
+            rows.add(R.string.frame_rate to String.format(Locale.ROOT, "%.3f fps", it))
+        }
+        engine.getPropertyString("file-size")?.toLongOrNull()?.takeIf { it > 0 }?.let {
+            rows.add(R.string.file_size to Formatter.formatFileSize(context, it))
+        }
+        if (duration > 0) {
+            rows.add(R.string.media_duration to clock(duration))
+        }
+        return rows
+    }
+
+    /** 外部文本已校验并写入私有目录后才交给播放器，回读新轨道确认选中。 */
+    fun applyCaption(file: File): Boolean {
+        if (closed || closing || !loaded) {
+            return false
+        }
+        val before = subtitles.map { it.id }.toSet()
+        engine.command(arrayOf("sub-add", file.absolutePath, "select", "Online", "und"))
+        refreshTracks()
+        val added = subtitles.firstOrNull { it.selected && it.id !in before } ?: return false
+        history.edit { putString("sid:$uri", added.identity) }
+        return true
     }
 
     /** 关闭字幕不会禁用音轨；选轨后以播放器回读状态为准。 */

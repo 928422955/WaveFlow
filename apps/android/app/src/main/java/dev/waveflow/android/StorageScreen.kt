@@ -138,12 +138,11 @@ private fun CacheRow(icon: Int, label: Int, bytes: Long?, tint: Color) {
 
 /** 清理缓存无需确认，移除原片仍通过单独的选择和二次确认。 */
 @Composable
-internal fun StorageScreen(source: MediaSource, copies: List<Video>, enabled: Boolean, back: () -> Unit) {
+internal fun StorageScreen(source: MediaSource, copies: List<Video>, enabled: Boolean, downloads: () -> Unit, back: () -> Unit) {
     val context = LocalContext.current
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val idle = enabled && !source.running && !source.restoring && !source.removing && !source.fetchingCaptions
-    var managing by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
     var snapshot by remember { mutableStateOf<Usage?>(null) }
     LaunchedEffect(copies, idle) {
@@ -161,9 +160,7 @@ internal fun StorageScreen(source: MediaSource, copies: List<Video>, enabled: Bo
         ) {
             StorageMeter(snapshot, remember(copies) { copies.sumOf { it.bytes } })
             Box(Modifier.clip(RoundedCornerShape(20.dp)).background(Panel)) {
-                SettingsRow(R.drawable.ic_download, R.string.manage_copies, videoSize(copies), copies.isNotEmpty() && idle) {
-                    managing = true
-                }
+                SettingsRow(R.drawable.ic_download, R.string.manage_copies, videoSize(copies), click = downloads)
             }
             Text(stringResource(R.string.cache_group), Modifier.padding(top = 10.dp), Muted, fontSize = 14.sp)
             Column(Modifier.background(Panel, RoundedCornerShape(20.dp))) {
@@ -200,8 +197,5 @@ internal fun StorageScreen(source: MediaSource, copies: List<Video>, enabled: Bo
             }
             Text(stringResource(R.string.cache_safe), Modifier.align(Alignment.CenterHorizontally), Muted, fontSize = 13.sp)
         }
-    }
-    if (managing && idle) {
-        ManageCopies(copies, source) { managing = false }
     }
 }

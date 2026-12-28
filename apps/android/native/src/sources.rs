@@ -101,7 +101,7 @@ async fn library_shelves(source: &Source, secret: &str) -> Result<Vec<super::Hom
     let mut pending = std::collections::VecDeque::new();
     for root in roots {
         if let Some(id) = root.key.strip_prefix("folder:") {
-            pending.push_back((identifier(id)?.to_owned(), 0));
+            pending.push_back((identifier(id)?.to_owned(), 0, root.name));
         }
     }
     let user = identifier(&source.account)?;
@@ -114,7 +114,7 @@ async fn library_shelves(source: &Source, secret: &str) -> Result<Vec<super::Hom
     let mut seen = std::collections::HashSet::new();
     let mut titles = Vec::new();
     let mut loaded = false;
-    while let Some((parent, depth)) = pending.pop_front() {
+    while let Some((parent, depth, library)) = pending.pop_front() {
         if seen.len() >= 12 || titles.len() >= 384 {
             break;
         }
@@ -142,7 +142,8 @@ async fn library_shelves(source: &Source, secret: &str) -> Result<Vec<super::Hom
         for entry in items.iter().take(96) {
             let kind = entry["Type"].as_str().unwrap_or_default();
             if matches!(kind, "Movie" | "Series" | "Video") {
-                if let Some(title) = home_item(entry, kind) {
+                if let Some(mut title) = home_item(entry, kind) {
+                    title.library.clone_from(&library);
                     titles.push(title);
                 }
                 continue;
@@ -153,7 +154,7 @@ async fn library_shelves(source: &Source, secret: &str) -> Result<Vec<super::Hom
                     .as_str()
                     .and_then(|value| identifier(value).ok())
             {
-                pending.push_back((id.to_owned(), depth + 1));
+                pending.push_back((id.to_owned(), depth + 1, library.clone()));
             }
         }
     }
@@ -223,6 +224,7 @@ fn home_item(item: &Value, section: &str) -> Option<super::HomeItem> {
         .into(),
         date: date.as_str().unwrap_or_default().to_owned(),
         work,
+        library: String::new(),
         progress,
     })
 }

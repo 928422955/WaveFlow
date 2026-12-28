@@ -32,13 +32,16 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,8 +68,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected as isSelected
 import androidx.compose.ui.semantics.semantics
@@ -79,7 +84,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
-private enum class PlayerPanel { TRACKS, SPEED }
+private enum class PlayerPanel { TRACKS, SPEED, INFO, SEARCH }
 
 /** 视频始终在同一块 Surface 上播放；旋转、控制层动画和手势都不重建解码器。 */
 @Composable
@@ -101,11 +106,16 @@ internal fun Playback(
         controls.interaction++
         Unit
     }
+    val openPanel: (PlayerPanel) -> Unit = {
+        lastPanel = it
+        panel = it
+        controls.interaction++
+    }
     BackHandler {
-        if (panel != null) {
-            dismiss()
-        } else {
-            back()
+        when (panel) {
+            PlayerPanel.SEARCH -> openPanel(PlayerPanel.TRACKS)
+            null -> back()
+            else -> dismiss()
         }
     }
     LaunchedEffect(player.paused, player.completed, player.failed) {
@@ -166,7 +176,7 @@ internal fun Playback(
                 )
             }
             Box(Modifier.align(Alignment.TopCenter).chrome(progress, placed, -1)) {
-                PlayerHeader(player, title, landscape, back) { controls.interaction++ }
+                PlayerHeader(player, title, landscape, back, openPanel) { controls.interaction++ }
             }
             if (!player.failed) {
                 Box(
@@ -185,10 +195,7 @@ internal fun Playback(
                 }
                 Box(Modifier.align(Alignment.BottomCenter).chrome(progress, placed, 1)) {
                     if (!loading) {
-                        PlayerFooter(player, controls, episode, next, play, portrait, compact) {
-                            lastPanel = it
-                            panel = it
-                        }
+                        PlayerFooter(player, controls, episode, next, play, portrait, compact, openPanel)
                     }
                 }
             }
@@ -224,10 +231,11 @@ internal fun Playback(
             ) {
                 val frame = Modifier.padding(14.dp).widthIn(max = 390.dp).fillMaxWidth()
                     .clip(RoundedCornerShape(26.dp)).background(Panel.copy(alpha = 0.98f)).padding(12.dp)
-                if (lastPanel == PlayerPanel.SPEED) {
-                    SpeedPicker(player, frame, dismiss)
-                } else {
-                    TrackPicker(player, frame, dismiss)
+                when (lastPanel) {
+                    PlayerPanel.SPEED -> SpeedPicker(player, frame, dismiss)
+                    PlayerPanel.TRACKS -> TrackPicker(player, frame, dismiss) { openPanel(PlayerPanel.SEARCH) }
+                    PlayerPanel.INFO -> MediaInfo(player, frame, dismiss)
+                    PlayerPanel.SEARCH -> SubtitleSearch(player, title, frame, dismiss) { openPanel(PlayerPanel.TRACKS) }
                 }
             }
         }
@@ -269,7 +277,7 @@ private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolea
 
 /** 收起、画面裁剪和横竖屏分别控制；不通过缩放整个视图改变视频比例。 */
 @Composable
-private fun PlayerHeader(player: LocalPlayer, title: String, landscape: Boolean, back: () -> Unit, touched: () -> Unit) {
+private fun PlayerHeader(player: LocalPlayer, title: String, landscape: Boolean, back: () -> Unit, open: (PlayerPanel) -> Unit, touched: () -> Unit) {
     val activity = LocalActivity.current
     val shade = Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent))
     Row(
@@ -287,6 +295,9 @@ private fun PlayerHeader(player: LocalPlayer, title: String, landscape: Boolean,
             }
         }
         Row(Modifier.background(Color.White.copy(alpha = 0.12f), CircleShape), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { player.refreshTracks(); open(PlayerPanel.TRACKS) }, enabled = player.ready && !player.completed) {
+                Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(25.dp), Color.White)
+            }
             IconButton(onClick = { player.toggleCrop(); touched() }) {
                 val fit = if (player.cropped) { R.string.fit } else { R.string.fill }
                 val icon = if (player.cropped) { R.drawable.ic_fit } else { R.drawable.ic_expand }
@@ -455,16 +466,37 @@ private fun PlayerFooter(
                     }
                 }
             }
+            IconButton(onClick = { open(PlayerPanel.INFO) }, enabled = player.ready) {
+                Icon(painterResource(R.drawable.ic_info), stringResource(R.string.media_info), Modifier.size(22.dp), Color.White)
+            }
             val speed = stringResource(R.string.player_speed)
             TextButton(onClick = { open(PlayerPanel.SPEED) }, modifier = Modifier.semantics { contentDescription = speed }) {
                 Text(rateLabel(player.speed), color = if (player.speed == 1.0) { Color.White } else { Orange }, fontWeight = FontWeight.Bold)
             }
-            IconButton(onClick = { player.refreshTracks(); open(PlayerPanel.TRACKS) }, enabled = !player.completed) {
-                Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(26.dp), Color.White)
-            }
         }
         if (episode != null && episode.number < episode.last && next == null && player.completed) {
             Text(stringResource(R.string.missing_episode), color = Orange, fontSize = 14.sp)
+        }
+    }
+}
+
+/** 信息面板只显示播放器返回的可用字段，横屏时可滚动。 */
+@Composable
+private fun MediaInfo(player: LocalPlayer, modifier: Modifier, dismiss: () -> Unit) {
+    val context = LocalContext.current
+    val rows = remember(player) { player.mediaInfo(context) }
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.media_info), Modifier.weight(1f).padding(start = 12.dp), Color.White, fontWeight = FontWeight.Bold)
+            RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
+        }
+        LazyColumn {
+            items(rows) { (label, value) ->
+                Row(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(stringResource(label), Modifier.weight(1f), Muted)
+                    Text(value, color = Color.White)
+                }
+            }
         }
     }
 }
@@ -503,7 +535,7 @@ private fun SpeedPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
 
 /** 面板直接读取当前文件轨道，音轨与字幕的相同编号互不影响。 */
 @Composable
-private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> Unit) {
+private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> Unit, search: () -> Unit) {
     var sound by remember { mutableStateOf(false) }
     val tracks = if (sound) {
         player.audio
@@ -517,7 +549,8 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
                     val label = if (kind) { R.string.audio } else { R.string.subtitles }
                     val tint by animateColorAsState(if (sound == kind) { Orange } else { Color.Transparent }, label = "trackTab")
                     Box(
-                        Modifier.weight(1f).height(40.dp).clip(CircleShape).background(tint).clickable { sound = kind },
+                        Modifier.weight(1f).height(40.dp).clip(CircleShape).background(tint)
+                            .selectable(sound == kind, role = Role.Tab) { sound = kind },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(stringResource(label), color = if (sound == kind) { Ink } else { Muted }, fontWeight = FontWeight.SemiBold)
@@ -528,6 +561,16 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
         }
         LazyColumn(Modifier.padding(top = 8.dp)) {
             if (!sound) {
+                item {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = search)
+                            .heightIn(min = 52.dp).padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.caption_search), Modifier.weight(1f), Orange)
+                        Icon(painterResource(R.drawable.ic_search), null, Modifier.size(19.dp), Orange)
+                    }
+                }
                 item {
                     TrackRow(stringResource(R.string.sub_off), "", tracks.none { it.selected }) {
                         player.selectTrack(false, null)
@@ -547,22 +590,20 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: () -> 
 
 /** 选中状态使用原生回读值，同时展示封装内的编码类型。 */
 @Composable
-private fun TrackRow(name: String, codec: String, selected: Boolean, choose: () -> Unit) {
+internal fun TrackRow(name: String, codec: String, selected: Boolean, choose: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(if (selected) { Orange.copy(alpha = 0.1f) } else { Color.Transparent }).semantics { isSelected = selected }
-            .clickable(onClick = choose).padding(horizontal = 14.dp, vertical = 15.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(if (selected) { Orange.copy(alpha = 0.1f) } else { Color.Transparent })
+            .selectable(selected, role = Role.RadioButton, onClick = choose)
+            .heightIn(min = 52.dp).wrapContentHeight().padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        val color = if (selected) {
-            Orange
-        } else {
-            Color.White
-        }
-        Text(name, Modifier.weight(1f), color, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(codec, color = Muted, fontSize = 12.sp)
-        if (selected) {
-            Icon(painterResource(R.drawable.ic_check), null, Modifier.size(18.dp), Orange)
+        val color = if (selected) { Orange } else { Color.White }
+        Text(name, Modifier.weight(1f).alignByBaseline(), color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (codec.isNotBlank()) {
+            Text(codec, Modifier.widthIn(max = 96.dp).alignByBaseline(), Muted, fontSize = 12.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

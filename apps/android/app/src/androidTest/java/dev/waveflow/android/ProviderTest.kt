@@ -233,7 +233,8 @@ class ProviderTest {
                     runBlocking { app.library.forget(copy) }
                     screen.runOnIdle { app.refresh() }
                 }
-                screen.onNodeWithText(app.getString(R.string.disconnect)).performClick()
+                screen.runOnIdle { app.source.disconnect() }
+                screen.activityRule.scenario.recreate()
             }
         }
     }

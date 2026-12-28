@@ -1,20 +1,20 @@
 {
   "zh": [
-    "首页直接展示飞牛影视、Emby 和 Jellyfin 的续播、电影和剧集，点海报查看详情",
-    "影片详情支持直接播放原片，优先使用已下载版本，在线和离线共用本机断点",
-    "点下载图标再选版本和字幕，空间不足不影响在线播放",
-    "断网自动显示本机影片，无需切换模式。查找飞牛影视时可直接验证最近地址"
+    "首页聚合多个媒体库，点开剧集直接选集，断网自动显示本机影片",
+    "在「我的」里打开下载管理，查看队列或播放已下载影片",
+    "下载后留在当前页，点「查看」进入队列，返回继续选片",
+    "横竖屏都能用 CC 切换音轨、搜索字幕，也可查看媒体信息"
   ],
   "zh-Hant": [
-    "首頁直接顯示飛牛影視、Emby 和 Jellyfin 的續播、電影和影集，點海報查看詳情",
-    "影片詳情支援直接播放原片，優先使用已下載版本，線上和離線共用本機播放進度",
-    "點下載圖示再選版本和字幕，空間不足不影響線上播放",
-    "斷線自動顯示本機影片，無須切換模式。尋找飛牛影視時可直接驗證最近位址"
+    "首頁整合多個媒體庫，點開影集直接選集，離線時自動顯示本機影片",
+    "從「我的」開啟下載管理，查看佇列或播放已下載影片",
+    "加入下載後停留在原頁，點「查看」開啟佇列，返回繼續選片",
+    "直向與橫向播放都支援用 CC 切換音軌、搜尋字幕，也可查看媒體資訊"
   ],
   "en": [
-    "Home brings together Continue Watching, movies and series from FN Media, Emby and Jellyfin.",
-    "Play originals directly. Downloads take priority and share playback progress with the same online version.",
-    "Choose versions and subtitles from the download sheet. Low storage does not block streaming.",
-    "See local videos automatically when offline. FN Media discovery also checks your recent server address."
+    "Home combines your libraries. Open a series to pick an episode, or watch local videos offline.",
+    "Manage downloads from your profile to check the queue or play saved videos.",
+    "Adding a download keeps you on the current page. Tap View to open the queue and go back to keep browsing.",
+    "Use CC for audio tracks and subtitle search in portrait or landscape. Media info is available during playback."
   ]
 }

@@ -2,7 +2,6 @@ package dev.waveflow.android
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -15,6 +14,9 @@ import androidx.compose.animation.togetherWith
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +40,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -61,6 +67,9 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -83,10 +92,10 @@ internal val Orange = Color(0xFFFF9855)
 private enum class Tab(@StringRes val label: Int, @DrawableRes val icon: Int) {
     HOME(R.string.home, R.drawable.ic_house),
     LIBRARY(R.string.library, R.drawable.ic_library),
-    SEARCH(R.string.search, R.drawable.ic_search),
+    PROFILE(R.string.profile, R.drawable.ic_profile),
 }
 
-private enum class Page { BROWSE, SETTINGS, DETAIL, LIBRARY }
+private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS }
 
 internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val icon: Int) {
     ALL(R.string.local_files, R.drawable.ic_clapperboard),
@@ -123,8 +132,12 @@ internal fun LibraryScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var byName by rememberSaveable { mutableStateOf(false) }
     var detailKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var browsing by remember { mutableStateOf(false) }
-    var settings by rememberSaveable { mutableStateOf(false) }
+    var browsing by rememberSaveable { mutableStateOf(false) }
+    var storage by rememberSaveable { mutableStateOf(false) }
+    var downloads by rememberSaveable { mutableStateOf(false) }
+    var reconnecting by rememberSaveable { mutableStateOf(false) }
+    val copies = remember(videos) { videos.filter(Video::downloaded) }
+    var searching by remember { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf<Video?>(null) }
     val quick: (Video) -> Unit = { menu = it }
@@ -140,8 +153,10 @@ internal fun LibraryScreen(
         tab = Tab.LIBRARY
     }
     val page = when {
-        browsing && !source.offline -> Page.BROWSE
-        settings -> Page.SETTINGS
+        reconnecting && source.provider != null && !source.offline -> Page.BROWSE
+        downloads -> Page.DOWNLOADS
+        storage -> Page.STORAGE
+        browsing && source.provider != null && !source.offline -> Page.BROWSE
         detail != null -> Page.DETAIL
         else -> Page.LIBRARY
     }
@@ -152,18 +167,29 @@ internal fun LibraryScreen(
             choosing = true
         }
     }
+    val showSource = {
+        reconnecting = downloads
+        browsing = !downloads
+    }
     val openServer = rememberServerAccess(source) { server ->
         choosing = false
         source.switchTo(server)
-        browsing = true
+        showSource()
     }
     var lastAdded by remember { mutableLongStateOf(source.addedServer) }
+    LaunchedEffect(reconnecting, source.folder, source.offline) {
+        if (reconnecting && (source.folder != null || source.offline)) {
+            reconnecting = false
+        }
+    }
     LaunchedEffect(source.addedServer, source.offline) {
         if (lastAdded != source.addedServer || source.offline) {
             lastAdded = source.addedServer
             browsing = false
-            settings = false
-            tab = Tab.HOME
+            searching = false
+            if (!downloads && !storage) {
+                tab = Tab.HOME
+            }
         }
     }
     val openTitle: (HomeTitle) -> Unit = { title ->
@@ -182,28 +208,24 @@ internal fun LibraryScreen(
     }
     val showServers = !source.offline && source.servers.isNotEmpty()
     val shelf: @Composable () -> Unit = { ServerShelf(source, addMedia, openServer) }
-    val openSettings = {
+    val openDownloads = {
         snack.currentSnackbarData?.dismiss()
-        browsing = false
-        settings = true
+        downloads = true
     }
     val queued = {
-        browsing = false
-        settings = false
-        browse(LibraryGroup.ALL)
+        snack.currentSnackbarData?.dismiss()
         scope.launch {
-            val result = snack.showSnackbar(queuedMessage, openQueue)
+            val result = snack.showSnackbar(queuedMessage, openQueue, duration = SnackbarDuration.Short)
             if (result == SnackbarResult.ActionPerformed) {
-                openSettings()
+                openDownloads()
             }
         }
         Unit
     }
-    BackHandler(enabled = !browsing && (settings || detail != null || tab != Tab.HOME)) {
+    BackHandler(enabled = page == Page.STORAGE) { storage = false }
+    BackHandler(enabled = page == Page.DETAIL || (page == Page.LIBRARY && tab != Tab.HOME)) {
         when {
-            settings -> settings = false
             detail != null -> detailKey = null
-            tab == Tab.SEARCH && query.isNotBlank() -> query = ""
             else -> tab = Tab.HOME
         }
     }
@@ -215,6 +237,9 @@ internal fun LibraryScreen(
             targetState = page,
             transitionSpec = {
                 when {
+                    initialState == Page.DOWNLOADS || (initialState == Page.STORAGE && targetState == Page.LIBRARY) ->
+                        (fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 8 })
+                            .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 4 })
                     targetState == Page.DETAIL ->
                         (fadeIn(tween(190)) + scaleIn(tween(270), initialScale = 0.93f))
                             .togetherWith(fadeOut(tween(130)) + scaleOut(tween(220), targetScale = 1.04f))
@@ -228,13 +253,15 @@ internal fun LibraryScreen(
             label = "library-page",
         ) { destination ->
             when (destination) {
-                Page.BROWSE -> MediaSourceScreen(source, { browsing = false }, openSettings, queued, onPlay, onStream)
-                Page.SETTINGS -> SettingsScreen(source, videos, !opening, { settings = false }) {
-                    if (source.folder == null || source.servers.isNotEmpty()) {
-                        choosing = true
-                    } else {
-                        browsing = true
-                    }
+                Page.DOWNLOADS -> DownloadsScreen(source, copies, opening, failed, { choosing = true }, onPlay) {
+                    downloads = false
+                }
+                Page.STORAGE -> StorageScreen(source, copies, !opening, openDownloads) { storage = false }
+                Page.BROWSE -> pages.SaveableStateProvider(Page.BROWSE.name) {
+                    MediaSourceScreen(source, {
+                        reconnecting = false
+                        browsing = false
+                    }, openDownloads, queued, onPlay, onStream)
                 }
                 Page.DETAIL -> {
                     val entering = remember { detail }
@@ -260,7 +287,9 @@ internal fun LibraryScreen(
                             RoundIcon(R.drawable.ic_arrow_down_up, action) { byName = !byName }
                         }
                         RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
-                        SettingsButton(source, openSettings)
+                        if (tab != Tab.PROFILE) {
+                            RoundIcon(R.drawable.ic_search, R.string.search) { searching = true }
+                        }
                     }
 
                     if (failed || source.removeFailed) {
@@ -289,24 +318,22 @@ internal fun LibraryScreen(
                                                 val matches = videos.filter(group::includes)
                                                 if (byName) { matches.sortedBy { it.title.lowercase() } } else { matches }
                                             }
+                                            val titles = if (group == LibraryGroup.ALL) {
+                                                val items = source.catalog.section("Movie") + source.catalog.section("Series")
+                                                val remote = items.filter { source.homeCopy(it) == null }
+                                                if (byName) { remote.sortedBy { it.entry.name.lowercase() } } else { remote.sortedByDescending { it.item.date } }
+                                            } else {
+                                                emptyList()
+                                            }
                                             when {
-                                                videos.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
-                                                filtered.isEmpty() -> EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
+                                                videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
+                                                filtered.isEmpty() && titles.isEmpty() -> EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
                                                     group = LibraryGroup.ALL
                                                 }
-                                                else -> PosterGrid(filtered, show, quick)
+                                                else -> PosterGrid(filtered, show, quick, titles, openTitle)
                                             }
                                         }
-                                        Tab.SEARCH -> {
-                                            SearchBar(query) { query = it }
-                                            val matches = remember(videos, query) {
-                                                videos.filter { it.title.contains(query.trim(), ignoreCase = true) }
-                                            }
-                                            val online = listOf("Movie", "Series", "Resume").flatMap(source.catalog::section)
-                                                .distinctBy(HomeTitle::key)
-                                                .filter { it.entry.name.contains(query.trim(), ignoreCase = true) }
-                                            SearchResults(matches, show, quick, online, openTitle)
-                                        }
+                                        Tab.PROFILE -> SettingsScreen(source, { choosing = true }, openDownloads) { storage = true }
                                     }
                                 }
                             }
@@ -314,10 +341,16 @@ internal fun LibraryScreen(
                         if (opening) {
                             CircularProgressIndicator(Modifier.align(Alignment.TopCenter).size(20.dp), strokeWidth = 2.dp)
                         }
-                        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
                     }
                     NavigationBar(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).height(68.dp)
+                        modifier = Modifier.pointerInput(Unit) {
+                            var distance = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { distance = 0f },
+                                onVerticalDrag = { _, change -> distance += change },
+                                onDragEnd = { if (distance < -28.dp.toPx()) { searching = true } },
+                            )
+                        }.padding(horizontal = 20.dp, vertical = 8.dp).height(68.dp)
                             .clip(RoundedCornerShape(32.dp)),
                         windowInsets = WindowInsets(0),
                         containerColor = Panel,
@@ -326,7 +359,14 @@ internal fun LibraryScreen(
                             NavigationBarItem(
                                 selected = tab == target,
                                 onClick = { tab = target },
-                                icon = { Icon(painterResource(target.icon), null, Modifier.size(22.dp)) },
+                                icon = {
+                                    Box {
+                                        Icon(painterResource(target.icon), null, Modifier.size(22.dp))
+                                        if (target == Tab.PROFILE && source.running) {
+                                            Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(Orange, CircleShape))
+                                        }
+                                    }
+                                },
                                 label = { Text(stringResource(target.label), fontSize = 12.sp, maxLines = 1) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = Orange, selectedTextColor = Orange,
@@ -336,6 +376,20 @@ internal fun LibraryScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+        val bottom = if (page == Page.LIBRARY) { 84.dp } else { 0.dp }
+        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = bottom))
+        if (searching && page == Page.LIBRARY) {
+            SearchSheet(query, { query = it }, { searching = false }) {
+                val term = query.trim()
+                val matches = videos.filter { it.title.contains(term, ignoreCase = true) }
+                val online = listOf("Movie", "Series", "Resume").flatMap(source.catalog::section)
+                    .distinctBy(HomeTitle::key).filter { it.entry.name.contains(term, ignoreCase = true) }
+                SearchResults(matches, { searching = false; show(it) }, { searching = false; quick(it) }, online) {
+                    searching = false
+                    openTitle(it)
                 }
             }
         }
@@ -350,21 +404,24 @@ internal fun LibraryScreen(
                         source.disconnect()
                         source.choose(type)
                     }
-                    browsing = true
+                    showSource()
                 }
             }
         }
     }
 }
 
-/** 离线状态仅更换图标，后台传输用小圆点标注。 */
+/** 只从底栏上滑或点放大镜打开搜索，片库正常滚动不触发。 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsButton(source: MediaSource, open: () -> Unit) {
-    Box {
-        val icon = if (source.offline) { R.drawable.ic_offline } else { R.drawable.ic_settings }
-        RoundIcon(icon, R.string.settings, click = open)
-        AnimatedVisibility(source.running, Modifier.align(Alignment.TopEnd)) {
-            Box(Modifier.padding(5.dp).size(8.dp).background(Orange, CircleShape))
+private fun SearchSheet(query: String, update: (String) -> Unit, close: () -> Unit, results: @Composable () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = close, containerColor = Ink,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(Modifier.fillMaxHeight(0.9f).imePadding()) {
+            SearchBar(query, focus = true, change = update)
+            results()
         }
     }
 }
@@ -441,7 +498,13 @@ private fun CollectionArt() {
 
 /** 输入即筛选，清除时不改变其他页签的分类。 */
 @Composable
-internal fun SearchBar(query: String, @StringRes hint: Int = R.string.search_hint, change: (String) -> Unit) {
+internal fun SearchBar(query: String, @StringRes hint: Int = R.string.search_hint, focus: Boolean = false, change: (String) -> Unit) {
+    val requester = remember { FocusRequester() }
+    LaunchedEffect(focus) {
+        if (focus) {
+            requester.requestFocus()
+        }
+    }
     Row(
         Modifier.padding(horizontal = 20.dp).fillMaxWidth().clip(CircleShape).background(Panel)
             .padding(start = 16.dp, end = 4.dp),
@@ -454,7 +517,7 @@ internal fun SearchBar(query: String, @StringRes hint: Int = R.string.search_hin
             singleLine = true,
             cursorBrush = SolidColor(Orange),
             textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
-            modifier = Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 14.dp),
+            modifier = Modifier.weight(1f).focusRequester(requester).padding(horizontal = 10.dp, vertical = 14.dp),
             decorationBox = { input ->
                 Box {
                     if (query.isEmpty()) {

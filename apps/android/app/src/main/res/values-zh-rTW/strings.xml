@@ -111,7 +111,6 @@
     <string name="no_local_tracks">未儲存外掛字幕</string>
     <string name="check_size">查詢大小</string>
     <string name="no_measure">伺服器未能確認所有檔案的大小。</string>
-    <string name="settings">設定</string>
     <string name="sources">媒體來源</string>
     <string name="source_add">加入媒體</string>
     <string name="server_group">媒體伺服器</string>
@@ -189,4 +188,22 @@
     <string name="save_login_failed">已連線，登入狀態未能儲存</string>
     <string name="home_movies">最新電影</string>
     <string name="home_shows">最新影集</string>
+    <string name="profile">我的</string>
+    <string name="media_info">媒體資訊</string>
+    <string name="video_format">影片</string>
+    <string name="file_format">容器格式</string>
+    <string name="frame_rate">影格率</string>
+    <string name="resolution">解析度</string>
+    <string name="file_size">檔案大小</string>
+    <string name="caption_search">搜尋字幕</string>
+    <string name="caption_term">片名或劇名</string>
+    <string name="caption_error">字幕載入失敗</string>
+    <string name="caption_applied">已載入字幕</string>
+    <string name="caption_no_match">找不到相符字幕</string>
+    <string name="caption_notice">搜尋時僅向迅雷傳送上方關鍵字。</string>
+    <string name="source_library">來自 %1$s</string>
+    <string name="media_duration">片長</string>
+    <string name="decode_type">解碼方式</string>
+    <string name="no_downloads">暫無下載</string>
+    <string name="edit_downloads">編輯</string>
 </resources>

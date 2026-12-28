@@ -305,6 +305,8 @@ internal class VideoLibrary(context: Context) {
                 throw IOException()
             }
             captions.remove(file.name)
+        } else {
+            captions.removeImported(video.uri)
         }
         removeIndex(key, video.downloaded)
         video.cover.delete()

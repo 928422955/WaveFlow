@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +40,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import dev.waveflow.offline.StorageEstimate
 import dev.waveflow.offline.estimateStorage
 import uniffi.waveflow_mobile.Original
+import uniffi.waveflow_mobile.LibraryEntry
 
 /** 通知权限不影响下载；仅对本次请求所在的蜂窝网络询问是否继续。 */
 @Composable
@@ -129,6 +133,7 @@ internal fun MediaSourceScreen(
     val type = source.provider ?: return
     val folder = source.folder
     val begin = rememberTransferAction()
+    val watch = rememberTransferAction(playing = true)
     val editions = source.editions
     val batch = source.batch
     var choosing by remember(folder) { mutableStateOf(false) }
@@ -145,13 +150,13 @@ internal fun MediaSourceScreen(
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)
-            Text(
-                title, Modifier.weight(1f).padding(horizontal = 8.dp), Color.White, fontSize = 22.sp,
-                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            if (folder != null && editions == null && source.openingTitle == null && !source.running) {
-                TextButton(onClick = { source.disconnect(); exit() }, enabled = !source.loading) {
-                    Text(stringResource(R.string.disconnect))
+            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                Text(title, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (folder != null && (editions != null || folder.key.isNotEmpty())) {
+                    val library = source.libraryName.ifBlank { stringResource(type.label) }
+                    Text(stringResource(R.string.source_library, library), color = Muted, fontSize = 12.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (source.downloads.isNotEmpty()) {
@@ -181,6 +186,17 @@ internal fun MediaSourceScreen(
                 Text(label, Modifier.padding(horizontal = 20.dp), Muted)
             }
         }
+        if (folder != null && folder.seasons.isNotEmpty() && editions == null && batch == null && !choosing) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(folder.seasons, key = { it.key }) { season ->
+                    FilterChip(selected = season.key == folder.key, onClick = { source.chooseSeason(season) },
+                        enabled = !source.loading, label = { Text(season.name) })
+                }
+            }
+        }
         when {
             source.openingTitle != null -> {
                 val pending = source.openingTitle
@@ -194,8 +210,11 @@ internal fun MediaSourceScreen(
             folder == null -> key(type) { SourceLogin(source, type) }
             batch != null -> BatchVersions(source, batch) { choices ->
                 begin {
-                    source.selectBatch(choices, it)
-                    queued()
+                    if (source.selectBatch(choices, it)) {
+                        choosing = false
+                        selection = emptySet()
+                        queued()
+                    }
                 }
             }
             editions != null -> {
@@ -205,7 +224,10 @@ internal fun MediaSourceScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     SourcePreview(source, editions.video)
-                    PlayOriginal(source, editions, play, stream) { options = true }
+                    PlayOriginal(source, editions, play, stream, downloads) {
+                        source.refreshEstimate()
+                        options = true
+                    }
                     if (editions.video.overview.isNotBlank()) {
                         Text(editions.video.overview, color = Muted, lineHeight = 23.sp)
                     }
@@ -213,8 +235,10 @@ internal fun MediaSourceScreen(
                 if (options) {
                     DownloadOptions(source, editions, { options = false }) { version ->
                         begin {
-                            source.select(version, it)
-                            queued()
+                            if (source.select(version, it)) {
+                                options = false
+                                queued()
+                            }
                         }
                     }
                 }
@@ -252,12 +276,48 @@ internal fun MediaSourceScreen(
                                 selection = if (checked) { selection - entry.key } else { selection + entry.key }
                             }
                         } else {
-                            SourceRow(entry.name, entry.detail, icon, !source.loading) { source.open(entry) }
+                            if (!entry.folder && folder.episodes.isNotEmpty()) {
+                                EpisodeRow(entry, source) {
+                                    val copy = source.episodeCopy(entry)
+                                    if (copy == null) {
+                                        watch { source.playEpisode(entry, it, stream) }
+                                    } else {
+                                        play(copy)
+                                    }
+                                }
+                            } else {
+                                SourceRow(entry.name, entry.detail, icon, !source.loading) { source.open(entry) }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/** 分集行主操作是播放，右侧信息按钮保留版本和下载入口。 */
+@Composable
+private fun EpisodeRow(entry: LibraryEntry, source: MediaSource, play: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).clickable(enabled = !source.loading, onClick = play).padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play), Modifier.size(19.dp), Orange)
+            Column(Modifier.weight(1f)) {
+                Text(entry.detail, color = Orange, fontSize = 12.sp)
+                Text(entry.name, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (source.episodeCopy(entry) != null) {
+                DownloadMark(Modifier)
+            }
+        }
+        RoundIcon(R.drawable.ic_info, R.string.detail, !source.loading) { source.open(entry) }
     }
 }
 
@@ -277,10 +337,11 @@ private fun StorageEstimate.label(available: Long): String {
 /** 单版本直接播放，多版本优先已下载副本，可独立选择网络版本，不影响下载选项。 */
 @Composable
 private fun PlayOriginal(
-    source: MediaSource, editions: Editions, play: (Video) -> Unit, stream: (OnlineMovie) -> Unit, download: () -> Unit,
+    source: MediaSource, editions: Editions, play: (Video) -> Unit, stream: (OnlineMovie) -> Unit,
+    downloads: () -> Unit, download: () -> Unit,
 ) {
     val versions = editions.versions
-    var chosen by remember(editions.video.key) { mutableStateOf<String?>(null) }
+    var chosen by rememberSaveable(editions.video.key) { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     val version = versions.find { it.id == chosen }
         ?: versions.firstOrNull { source.localVersion(it) != null }
@@ -316,7 +377,7 @@ private fun PlayOriginal(
                             },
                             trailingIcon = {
                                 if (source.localVersion(option) != null) {
-                                    Icon(painterResource(R.drawable.ic_check), stringResource(R.string.downloaded), tint = Orange)
+                                    Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(18.dp), Orange)
                                 }
                             },
                             onClick = {
@@ -328,10 +389,15 @@ private fun PlayOriginal(
                 }
             }
         }
-        if (versions.all { source.localVersion(it) != null }) {
-            Icon(painterResource(R.drawable.ic_check), stringResource(R.string.downloaded), Modifier.size(28.dp), Orange)
-        } else {
-            RoundIcon(R.drawable.ic_download, R.string.originals, !source.loading, download)
+        val task = source.downloads.firstOrNull { it.item == editions.video.key && source.matches(it) }
+        when {
+            versions.all { source.localVersion(it) != null } ->
+                TextButton(onClick = downloads) { Text(stringResource(R.string.downloaded)) }
+            task != null && (source.running || versions.size == 1) -> {
+                val status = if (task.error == null) { "${task.percent}%" } else { stringResource(R.string.manage_copies) }
+                TextButton(onClick = downloads) { Text(status) }
+            }
+            else -> RoundIcon(R.drawable.ic_download, R.string.originals, !source.loading && !source.removing, download)
         }
     }
 }
@@ -358,7 +424,7 @@ private fun DownloadOptions(source: MediaSource, editions: Editions, dismiss: ()
             }
             items(editions.versions) { version ->
                 val estimate = estimateStorage(listOf(editions.remaining[version.id]))
-                val allowed = !source.loading && !source.running && !source.restoring && estimate.fits(source.available) &&
+                val allowed = !source.loading && !source.running && !source.restoring && !source.removing && estimate.fits(source.available) &&
                     (estimate.incomplete || estimate.knownBytes > 0)
                 SourceRow(version.title, estimate.label(source.available), R.drawable.ic_download, allowed) {
                     download(version)
@@ -420,7 +486,7 @@ private fun BatchVersions(source: MediaSource, batch: List<Editions>, confirm: (
         }
         Button(
             onClick = { confirm(choices) },
-            enabled = !source.loading && choices.size == batch.size && estimate.fits(source.available) &&
+            enabled = !source.loading && !source.restoring && !source.removing && choices.size == batch.size && estimate.fits(source.available) &&
                 (estimate.incomplete || estimate.knownBytes > 0),
             modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
         ) { Text(stringResource(R.string.batch_start, choices.size)) }
@@ -635,7 +701,7 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
             R.string.download_paused -> R.string.download_continue
             else -> R.string.retry
         }
-        if (matches && task.error != null && task.error != R.string.download_paused) {
+        if (matches && task.error != null && (source.offline || task.error != R.string.download_paused)) {
             Text(stringResource(task.error), color = Muted, fontSize = 14.sp)
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

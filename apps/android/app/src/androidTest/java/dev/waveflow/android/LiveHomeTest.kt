@@ -16,7 +16,7 @@ import org.junit.Test
 class LiveHomeTest {
     /** 仅用户明确指定时在真机读取片架、图片与详情，不打印媒体内容，也不写观看进度。 */
     @Test
-    fun savedLibraryHasHomeContent() = runBlocking {
+    fun savedLibraryHasHomeContent() = runBlocking<Unit> {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("liveHome") == "true")
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as WaveFlowApp
@@ -56,6 +56,17 @@ class LiveHomeTest {
                             }
                         }
                     }
+                }
+                source.catalog.section("Series").firstOrNull()?.let { show ->
+                    check(source.openTitle(show))
+                    withTimeout(12_000) {
+                        while (source.loading) {
+                            delay(80)
+                        }
+                    }
+                    val folder = requireNotNull(source.folder)
+                    check(folder.episodes.isNotEmpty()) { "Series opened without episodes" }
+                    check(source.libraryName.isNotBlank())
                 }
             } finally {
                 app.detach()

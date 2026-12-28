@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -68,7 +70,7 @@ private fun ServerIdentity(server: SavedServer, active: Boolean, modifier: Modif
             )
         }
         if (active) {
-            Icon(painterResource(R.drawable.ic_check), null, Modifier.size(18.dp), Orange)
+            Box(Modifier.size(7.dp).background(Orange, CircleShape))
         }
     }
 }
@@ -146,6 +148,15 @@ internal fun ProviderSheet(source: MediaSource, dismiss: () -> Unit, open: (Save
         containerColor = Ink,
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
+            if (source.folder != null && !source.running) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val label = source.activeServer?.label ?: source.provider?.let { stringResource(it.label) }.orEmpty()
+                    Text(label, Modifier.weight(1f), Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { source.disconnect(); dismiss() }, enabled = !source.loading) {
+                        Text(stringResource(R.string.disconnect))
+                    }
+                }
+            }
             val saved = !source.offline && source.servers.isNotEmpty()
             if (saved) {
                 ServerList(source, open)
@@ -174,8 +185,7 @@ internal fun ProviderSheet(source: MediaSource, dismiss: () -> Unit, open: (Save
                                 tint,
                             )
                             Text(stringResource(type.label), Modifier.weight(1f), if (enabled) { Color.White } else { Muted })
-                            val icon = if (connected) { R.drawable.ic_check } else { R.drawable.ic_chevron_right }
-                            Icon(painterResource(icon), null, Modifier.size(17.dp), if (connected) { Orange } else { Muted })
+                            Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(17.dp), Muted)
                         }
                     }
                 }

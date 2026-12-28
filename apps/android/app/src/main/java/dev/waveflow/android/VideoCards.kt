@@ -97,7 +97,7 @@ private val localArtwork = object : LruCache<String, ImageBitmap>(16 * 1024 * 10
 
 /** 只从应用私有目录读取已生成的缩略图，缺图时显示品牌占位。 */
 @Composable
-private fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false) {
+internal fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false) {
     val key = "${video.cover.name}:${video.added}:$portrait"
     val cached = remember(key) { localArtwork.get(key) }
     val image by produceState(cached, key) {
@@ -274,7 +274,7 @@ private fun VideoShelf(
 @Composable
 internal fun DownloadMark(modifier: Modifier) {
     Icon(
-        painterResource(R.drawable.ic_check), stringResource(R.string.downloaded),
+        painterResource(R.drawable.ic_download), stringResource(R.string.downloaded),
         modifier.size(21.dp).background(Color(0xFF64E2AB), CircleShape).padding(4.dp), Ink,
     )
 }
@@ -407,7 +407,10 @@ internal fun Filters(selected: LibraryGroup, change: (LibraryGroup) -> Unit) {
 
 /** 按可用宽度自适应列数，稳定索引保证收藏及排序后不串图。 */
 @Composable
-internal fun PosterGrid(videos: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit) {
+internal fun PosterGrid(
+    videos: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
+    remote: List<HomeTitle>, open: (HomeTitle) -> Unit,
+) {
     LazyVerticalGrid(
         modifier = Modifier.testTag("library-posters"),
         columns = GridCells.Adaptive(98.dp),
@@ -417,6 +420,9 @@ internal fun PosterGrid(videos: List<Video>, show: (Video) -> Unit, quick: (Vide
     ) {
         items(videos, key = { it.uri.toString() }) { video ->
             Poster(video, Modifier.fillMaxWidth().animateItem(), show, quick)
+        }
+        items(remote, key = { it.key }) { title ->
+            HomePoster(title, Modifier.fillMaxWidth().animateItem(), open)
         }
     }
 }

@@ -1,0 +1,115 @@
+package dev.waveflow.android
+
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.performScrollTo
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class MobileInteractionTest {
+    @get:Rule
+    val screen = if (InstrumentationRegistry.getArguments().getString("externalActivity") == "true") {
+        createEmptyComposeRule()
+    } else {
+        createAndroidComposeRule<MainActivity>()
+    }
+
+    /** 设备限制后台启动时，由调试命令显式打开开发包的主界面。 */
+    private fun activity(): MainActivity {
+        val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
+        screen.waitUntil(15_000) {
+            screen.runOnUiThread { lifecycle.getActivitiesInStage(Stage.RESUMED).any { it is MainActivity } }
+        }
+        return screen.runOnUiThread {
+            lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().single()
+        }
+    }
+
+    /** 窄屏长名称和不同长度的编码切换选中态，左右边界与行高都应保持稳定。 */
+    @Test
+    fun trackSelectionKeepsColumnsAligned() {
+        val activity = activity()
+        val first = "简体中文 · 双语字幕 · 测试长名称"
+        val second = "English"
+        screen.runOnUiThread {
+            activity.setContent {
+                var selected by remember { mutableStateOf(true) }
+                Column(Modifier.width(264.dp)) {
+                    TrackRow(first, "ASS", selected) { selected = true }
+                    TrackRow(second, "WEBVTT", !selected) { selected = false }
+                }
+            }
+        }
+        val bounds = { label: String -> screen.onNodeWithText(label, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot }
+        screen.onNodeWithText(first).assertIsSelected()
+        val initial = bounds("ASS").right
+        assertEquals(initial, bounds("WEBVTT").right, 1f)
+        screen.onNodeWithText(second).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithText(second).assertIsSelected()
+        assertEquals(bounds(first).left, bounds(second).left, 1f)
+        assertEquals(initial, bounds("ASS").right, 1f)
+        assertEquals(initial, bounds("WEBVTT").right, 1f)
+        val upper = screen.onNodeWithText(first).fetchSemanticsNode().boundsInRoot
+        val lower = screen.onNodeWithText(second).fetchSemanticsNode().boundsInRoot
+        assertEquals(upper.height, lower.height, 1f)
+    }
+
+    /** 只检查入口、空状态和两条返回路径，不启动传输或删除设备上的副本。 */
+    @Test
+    fun downloadsOpenFromProfileAndStorage() {
+        val activity = activity()
+        val app = activity.application as WaveFlowApp
+        val profile = app.getString(R.string.profile)
+        val storage = app.getString(R.string.storage_title)
+        val manager = app.getString(R.string.manage_copies)
+        val queue = app.getString(R.string.active_tasks)
+        val back = app.getString(R.string.back)
+        screen.waitUntil(10_000) { !app.source.restoring }
+        screen.onNode(hasText(profile) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithText(queue).assertDoesNotExist()
+        screen.onNodeWithText(app.getString(R.string.pause_download)).assertDoesNotExist()
+        for (fromStorage in listOf(false, true)) {
+            if (fromStorage) {
+                screen.onNodeWithText(storage).performSemanticsAction(SemanticsActions.OnClick)
+            }
+            screen.onNodeWithText(manager).performScrollTo().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+            screen.onNodeWithText(manager).assertIsDisplayed()
+            screen.onNode(hasText(profile) and hasClickAction()).assertDoesNotExist()
+            when {
+                app.source.downloads.isNotEmpty() -> screen.onNodeWithText(queue).assertIsDisplayed()
+                app.videos.none(Video::downloaded) -> screen.onNodeWithText(app.getString(R.string.no_downloads)).assertIsDisplayed()
+                else -> screen.onNodeWithText(app.getString(R.string.downloaded)).assertIsDisplayed()
+            }
+            screen.onNodeWithContentDescription(back).performSemanticsAction(SemanticsActions.OnClick)
+            screen.onNodeWithText(storage).assertIsDisplayed()
+            if (fromStorage) {
+                screen.onNode(hasText(profile) and hasClickAction()).assertDoesNotExist()
+                screen.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+            }
+            screen.onNode(hasText(profile) and hasClickAction()).assertIsDisplayed()
+            screen.onNodeWithText(queue).assertDoesNotExist()
+        }
+    }
+}

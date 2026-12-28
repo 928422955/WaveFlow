@@ -106,21 +106,23 @@ class FnDownloadTest {
         val requests = service.requestCount
         screen.runOnIdle { source.disconnect() }
         screen.activityRule.scenario.recreate()
-        screen.onNodeWithText(app.getString(R.string.sources)).assertExists()
+        screen.onNodeWithText(app.getString(R.string.manage_copies)).assertExists()
+        screen.onNodeWithText(app.getString(R.string.connect)).assertExists()
         assertTrue(source.folder == null && !source.loading && !source.running)
         assertEquals(requests, service.requestCount)
         assertTrue(!source.matches(task))
     }
 
     /** 用回环桩的临时端口登录，不向测试报告输出表单内容。 */
-    private fun login(port: Int, user: String) {
+    private fun login(port: Int, user: String, reconnecting: Boolean = false) {
         val fields = screen.onAllNodes(hasSetTextAction())
         fields[0].performTextInput("http://127.0.0.1:$port")
         fields[1].performTextInput(user)
         fields[2].performTextInput("sample")
         val connect = screen.activity.getString(R.string.connect)
         screen.onNodeWithText(connect).performScrollTo().performClick()
-        screen.waitUntil(10_000) { screen.onAllNodesWithText("Test Cinema").fetchSemanticsNodes().isNotEmpty() }
+        val destination = if (reconnecting) { screen.activity.getString(R.string.active_tasks) } else { "Test Cinema" }
+        screen.waitUntil(10_000) { screen.onAllNodesWithText(destination).fetchSemanticsNodes().isNotEmpty() }
     }
 
     /** 设备状态切换只用于专用模拟器，命令输出不进入日志。 */
@@ -281,7 +283,7 @@ class FnDownloadTest {
             chooseServer()
             login(service.port, "tester")
             click("Test Cinema")
-            click("Season One")
+            screen.onNodeWithText("Season One").assertExists()
             click(context.getString(R.string.pick_episodes))
             click(context.getString(R.string.season_all))
             click("#03  " + titles.getValue(3))
@@ -306,6 +308,10 @@ class FnDownloadTest {
             assertEquals("Offline synopsis 1", copies.first().info.overview)
             assertEquals(120, BitmapFactory.decodeFile(copies.first().poster.path).height)
             assertTrue(!copies.last().poster.exists())
+            screen.onNodeWithText("Season One").assertExists()
+            screen.onNodeWithText(context.getString(R.string.pick_episodes)).assertExists()
+            repeat(2) { screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick() }
+            click(context.getString(R.string.library))
             screen.onNode(hasTestTag("library-posters")).performScrollToNode(hasText(titles.getValue(1)))
             screen.onNode(hasText(titles.getValue(1)) and hasContentDescription(context.getString(R.string.downloaded))).assertExists()
             screen.onNodeWithText(titles.getValue(1)).performSemanticsAction(SemanticsActions.OnLongClick)
@@ -510,7 +516,12 @@ class FnDownloadTest {
             screen.onNodeWithText("#2 Large").assertIsNotEnabled()
             screen.onNodeWithText(context.getString(R.string.space_low)).assertExists()
             click("#1 HD")
-            screen.onNodeWithContentDescription(context.getString(R.string.settings)).performClick()
+            screen.onNodeWithText("Film overview").assertExists()
+            click(context.getString(R.string.open_queue))
+            screen.onNodeWithText(context.getString(R.string.active_tasks)).assertExists()
+            screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+            screen.onNodeWithText("Film overview").assertExists()
+            screen.onNodeWithContentDescription(context.getString(R.string.downloads)).performClick()
             repeat(2) { attempt ->
                 screen.waitUntil(15_000) {
                     streams.get() == attempt * 2 + 1 && downloads.listFiles().orEmpty().any {
@@ -525,18 +536,16 @@ class FnDownloadTest {
                     checkDisconnected(service, title)
                     val saved = downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }
                     val length = saved.length()
-                    click(context.getString(R.string.sources))
+                    click(context.getString(R.string.connect))
                     click(context.getString(R.string.fn_title))
-                    login(service.port, "guest")
-                    screen.onNodeWithContentDescription(context.getString(R.string.downloads)).performClick()
+                    login(service.port, "guest", reconnecting = true)
                     screen.onNodeWithText(context.getString(R.string.download_continue)).assertDoesNotExist()
                     assertEquals(3, streams.get())
-                    click(context.getString(R.string.sources))
+                    click(context.getString(R.string.connect))
                     click(context.getString(R.string.disconnect))
-                    click(context.getString(R.string.sources))
+                    click(context.getString(R.string.connect))
                     click(context.getString(R.string.fn_title))
-                    login(service.port, "tester")
-                    screen.onNodeWithContentDescription(context.getString(R.string.downloads)).performClick()
+                    login(service.port, "tester", reconnecting = true)
                     assertEquals(length, saved.length())
                     click(context.getString(R.string.download_continue))
                     return@repeat
@@ -562,6 +571,7 @@ class FnDownloadTest {
                 library.videos().any { it.uri !in existing && it.downloaded && it.title == title }
             }
             screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+            click(context.getString(R.string.library))
             screen.onNode(hasTestTag("library-posters")).performScrollToNode(hasText(title))
             screen.onNodeWithText(title).assertExists()
             val copy = library.videos().single { it.uri !in existing && it.downloaded && it.title == title }

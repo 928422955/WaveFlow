@@ -10,6 +10,8 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -39,7 +41,7 @@ class OfflineSeasonTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("offlineSeason") == "true")
         val app = screen.activity.application as WaveFlowApp
         assertTrue(app.offline)
-        screen.onNodeWithContentDescription(app.getString(R.string.settings)).assertExists()
+        screen.onNodeWithText(app.getString(R.string.profile)).assertExists()
         screen.onNodeWithText(app.getString(R.string.fn_title)).assertDoesNotExist()
         verifySeason()
     }
@@ -81,7 +83,7 @@ class OfflineSeasonTest {
         assertNull(network.activeNetwork)
         screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
         val preserved = library.videos().filterNot { it.uri.toString() in keys }.map { it.uri }.toSet()
-        screen.onNodeWithContentDescription(context.getString(R.string.settings)).performClick()
+        screen.onNodeWithText(context.getString(R.string.profile)).performClick()
         val updates = File(context.cacheDir, "updates").apply { mkdirs() }
         val temporary = File.createTempFile("update-", ".part", updates)
         val retained = File.createTempFile("unrelated-", ".part", updates)
@@ -100,6 +102,7 @@ class OfflineSeasonTest {
             retained.delete()
         }
         screen.onNodeWithText(context.getString(R.string.manage_copies)).performClick()
+        screen.onNodeWithText(context.getString(R.string.edit_downloads)).performClick()
         val season = requireNotNull(first.episode).label
         val captions = context.getString(R.string.local_tracks, 1)
         screen.waitUntil(5_000) {
@@ -118,7 +121,7 @@ class OfflineSeasonTest {
         assertEquals("off", history.getString("sid:${copies[1].uri}", null))
         val position = history.getInt(first.uri.toString(), 0)
         assertTrue(position > 0)
-        screen.onNodeWithText(remove).performClick()
+        screen.onNode(hasText(remove) and hasAnyAncestor(isDialog())).performClick()
         screen.waitUntil(5_000) { library.videos().none { it.uri.toString() in keys } }
         assertEquals(preserved, library.videos().map { it.uri }.toSet())
         assertEquals(position, history.getInt(first.uri.toString(), 0))

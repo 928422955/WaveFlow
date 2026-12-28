@@ -196,7 +196,7 @@ class MainActivity : ComponentActivity() {
         }
         val file = input.open(applicationContext)
         try {
-            LocalPlayer(applicationContext, movie.uri, file, emptyList(), input, movie.resumeAt)
+            LocalPlayer(applicationContext, movie.uri, file, library.captions.files(movie.uri), input, movie.resumeAt)
         } catch (failure: Exception) {
             input.close()
             file.close()

@@ -53,6 +53,7 @@ pub struct LibraryEntry {
 pub struct HomeItem {
     pub entry: LibraryEntry,
     pub work: Option<String>,
+    pub library: String,
     pub date: String,
     pub progress: i32,
 }
