@@ -53,6 +53,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -156,6 +157,29 @@ internal fun LibraryScreen(
         source.switchTo(server)
         browsing = true
     }
+    var lastAdded by remember { mutableLongStateOf(source.addedServer) }
+    LaunchedEffect(source.addedServer, source.offline) {
+        if (lastAdded != source.addedServer || source.offline) {
+            lastAdded = source.addedServer
+            browsing = false
+            settings = false
+            tab = Tab.HOME
+        }
+    }
+    val openTitle: (HomeTitle) -> Unit = { title ->
+        if (source.openTitle(title)) {
+            browsing = true
+        }
+    }
+    val confirmStream = rememberTransferAction(playing = true)
+    val playTitle: (HomeTitle) -> Unit = { title ->
+        val copy = source.homeCopy(title)
+        if (copy == null) {
+            confirmStream { source.playHome(title, it, onStream) }
+        } else {
+            onPlay(copy)
+        }
+    }
     val showServers = !source.offline && source.servers.isNotEmpty()
     val shelf: @Composable () -> Unit = { ServerShelf(source, addMedia, openServer) }
     val openSettings = {
@@ -254,8 +278,8 @@ internal fun LibraryScreen(
                                     when (section) {
                                         Tab.HOME -> {
                                             when {
-                                                videos.isNotEmpty() -> Home(videos, onPlay, show, quick, browse, shelf.takeIf { showServers })
-                                                showServers -> shelf()
+                                                videos.isNotEmpty() || showServers || source.catalog.feeds.isNotEmpty() ->
+                                                    Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle, shelf.takeIf { showServers })
                                                 else -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
                                             }
                                         }
@@ -278,7 +302,10 @@ internal fun LibraryScreen(
                                             val matches = remember(videos, query) {
                                                 videos.filter { it.title.contains(query.trim(), ignoreCase = true) }
                                             }
-                                            SearchResults(matches, show, quick)
+                                            val online = listOf("Movie", "Series", "Resume").flatMap(source.catalog::section)
+                                                .distinctBy(HomeTitle::key)
+                                                .filter { it.entry.name.contains(query.trim(), ignoreCase = true) }
+                                            SearchResults(matches, show, quick, online, openTitle)
                                         }
                                     }
                                 }

@@ -94,7 +94,6 @@
     <string name="include_captions">Download subtitles</string>
     <string name="on_phone">Already downloaded</string>
     <string name="filter_folder">Filter by title, year or genre</string>
-    <string name="offline_mode">Offline mode</string>
     <string name="manage_copies">Manage downloads</string>
     <string name="remove_copies">Delete selected (%1$d) · %2$s</string>
     <string name="remove_copies_hint">Delete the selected videos and their subtitles from this device? NAS originals and playback positions are kept.</string>
@@ -188,4 +187,6 @@
     <string name="remove_server_hint">Removes the saved sign-in. Downloads stay on this device.</string>
     <string name="server_expired">Sign in again to continue.</string>
     <string name="save_login_failed">Connected, but could not save sign-in.</string>
+    <string name="home_movies">Recently added movies</string>
+    <string name="home_shows">Recently added series</string>
 </resources>

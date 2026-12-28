@@ -68,9 +68,8 @@ if ($RecoveryOnly) {
 Invoke-Device test -s /sdcard/Download/WaveFlow-fixture.mp4
 try {
     Invoke-Suite 'PreviewUpdateTest' 4 @()
-    Invoke-Suite 'ProviderTest' 2 @()
+    Invoke-Suite 'ProviderTest' 4 @()
     Invoke-Suite 'FnDownloadTest' 2 @('-e','fixture','true','-e','screenOff','true','-e','dropWifi','true','-e','keepSeason','true')
-    Invoke-Suite 'OfflineSeasonTest#enableOffline' 1 @('-e','offlineSeason','true')
     Invoke-Device am force-stop $package
     Invoke-Device cmd connectivity airplane-mode enable
     Invoke-Device svc wifi disable

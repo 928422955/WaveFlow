@@ -69,6 +69,14 @@ internal class MediaSource(
     val activeServer get() = selectedServer?.takeIf { session != null }
     private val downloader = OriginalDownload(app, library)
     val posters = PosterCache(downloader.transport)
+    val catalog = HomeCatalog(scope, accounts, posters)
+    var addedServer by mutableLongStateOf(0L)
+        private set
+    private var homeDepth = 0
+    var openingTitle by mutableStateOf<HomeTitle?>(null)
+        private set
+    var quickPlayKey by mutableStateOf<String?>(null)
+        private set
     private val posterJobs = mutableSetOf<Job>()
     var provider by mutableStateOf<Provider?>(null)
         private set
@@ -113,6 +121,7 @@ internal class MediaSource(
         scope.launch {
             val saved = accounts.list()
             servers = (servers + saved).distinctBy { it.id }
+            refreshHome()
         }
         scope.launch {
             try {
@@ -124,9 +133,50 @@ internal class MediaSource(
         }
     }
 
-    /** 离线时退出来源，任务留在本机等待用户重新登录。 */
-    fun setOffline(enabled: Boolean) {
-        app.setOffline(enabled)
+    /** 断网或页面退出时不拉取片架，当前未保存的媒体连接也参加聚合。 */
+    fun refreshHome(reload: Boolean = false) {
+        if (!offline && app.visible) {
+            catalog.update(servers, session, provider, reload)
+        }
+    }
+
+    /** 从首页或搜索直接进入所选影片或剧集，内容按所属账号解析，不经过下载列表。 */
+    fun openTitle(title: HomeTitle): Boolean {
+        if (loading || offline || title.feed !in catalog.feeds) {
+            return false
+        }
+        val current = session
+        val same = current != null && accounts.identity(current) == title.feed.id
+        if (!same) {
+            val server = title.feed.server ?: return false
+            if (running) {
+                Toast.makeText(app, R.string.download_busy, Toast.LENGTH_SHORT).show()
+                return false
+            }
+            disconnect()
+            selectedServer = server
+            provider = server.type
+        }
+        openingTitle = title
+        path = path.take(1)
+        editions = null
+        batch = null
+        request {
+            if (!same) {
+                val server = requireNotNull(selectedServer)
+                enter(accounts.restore(server), server.type, server.address, server.username, false)
+            }
+            val library = session ?: return@request
+            val entry = title.entry
+            if (entry.folder) {
+                path = path + Folder(entry.name, library.children(entry.key), entry.key)
+            } else {
+                editions = options(library, entry)
+            }
+            homeDepth = path.size
+            openingTitle = null
+        }
+        return true
     }
 
     /** 先选来源再输入账号；使用中的会话必须先断开，不能覆盖当前下载身份。 */
@@ -187,6 +237,7 @@ internal class MediaSource(
         }
         accounts.remove(server)
         servers = servers.filterNot { it.id == server.id }
+        refreshHome()
         if (recentAddress(server.type) == server.address) {
             forgetAddress(server.type)
         }
@@ -213,6 +264,10 @@ internal class MediaSource(
             }
             if (type != Provider.HTTP && url.host != "127.0.0.1") {
                 addresses.edit { putString(type.key, url.toString()) }
+            }
+            if (type.mediaServer && url.host != "127.0.0.1") {
+                refreshHome()
+                addedServer++
             }
         }
     }
@@ -312,19 +367,47 @@ internal class MediaSource(
         val identity = owner ?: return
         val connection = session ?: return
         val item = editions?.video ?: return
-        val id = downloadId(identity, item.key, version.id)
         request {
-            val network = downloader.transport.downloadNetwork(approved)
-            val stream = connection.transfer(item.key, version.id)
-            if (session !== connection || offline || network != downloader.transport.downloadNetwork(approved)) {
-                throw DownloadError(R.string.network_changed)
-            }
-            currentCoroutineContext().ensureActive()
-            if ("${stream.server}\u0000${stream.account}" != identity) {
-                throw DownloadError(R.string.wrong_account)
-            }
-            online(OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream))
+            online(resolveMovie(connection, identity, item, version, approved))
         }
+    }
+
+    /** 首页从原账号查找已下载的同一作品，找不到才允许询问蜂窝流量。 */
+    fun homeCopy(title: HomeTitle): Video? {
+        val identity = title.feed.connection?.downloadScope() ?: return null
+        return app.videos.firstOrNull { library.copyKey(it, identity)?.item == title.entry.key }
+    }
+
+    /** 续播直接解析同一来源的版本，优先使用有进度的原片，不切换目录或中断下载。 */
+    fun playHome(title: HomeTitle, approved: Network?, online: (OnlineMovie) -> Unit) {
+        val connection = title.feed.connection ?: return
+        if (loading || offline || title.feed !in catalog.feeds || title.entry.folder) {
+            return
+        }
+        quickPlayKey = title.key
+        request {
+            val versions = connection.originals(title.entry.key)
+            val version = versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
+                ?: throw DownloadError(R.string.wrong_version)
+            online(resolveMovie(connection, connection.downloadScope(), title.entry, version, approved))
+        }
+    }
+
+    /** 从首页和详情发起原片请求都核对网络和账号；不把认证信息传给界面。 */
+    private suspend fun resolveMovie(
+        connection: MediaLibrary, identity: String, item: LibraryEntry, version: Original, approved: Network?,
+    ): OnlineMovie {
+        val network = downloader.transport.downloadNetwork(approved)
+        val stream = connection.transfer(item.key, version.id)
+        currentCoroutineContext().ensureActive()
+        if (offline || network != downloader.transport.downloadNetwork(approved)) {
+            throw DownloadError(R.string.network_changed)
+        }
+        if ("${stream.server}\u0000${stream.account}" != identity) {
+            throw DownloadError(R.string.wrong_account)
+        }
+        val id = downloadId(identity, item.key, version.id)
+        return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream)
     }
 
     /** 用户明确查询时才请求缺少大小的原片；整季只查询已勾选的版本。 */
@@ -446,6 +529,11 @@ internal class MediaSource(
             } catch (_: SecurityException) {
                 error = R.string.local_permission
             } finally {
+                if (quickPlayKey != null) {
+                    error?.let { Toast.makeText(app, it, Toast.LENGTH_SHORT).show() }
+                    error = null
+                    quickPlayKey = null
+                }
                 loading = false
             }
         }
@@ -455,8 +543,19 @@ internal class MediaSource(
     fun back(exit: () -> Unit) {
         error = null
         when {
+            openingTitle != null -> {
+                query?.cancel()
+                openingTitle = null
+                exit()
+            }
             loading -> query?.cancel()
             batch != null -> batch = null
+            homeDepth == path.size && homeDepth > 0 && (editions == null || homeDepth == 1) -> {
+                homeDepth = 0
+                editions = null
+                path = path.take(1)
+                exit()
+            }
             editions != null -> editions = null
             !folder?.filter.isNullOrEmpty() -> folder?.filter = ""
             path.size > 1 -> path = path.dropLast(1)
@@ -471,6 +570,7 @@ internal class MediaSource(
         }
         val video = editions?.video ?: return
         editions = null
+        homeDepth = 0
         enqueue(listOf(video to version), approved)
     }
 
@@ -722,7 +822,10 @@ internal class MediaSource(
         session?.close()
         session = null
         selectedServer = null
+        homeDepth = 0
+        openingTitle = null
         provider = null
+        refreshHome()
         posters.clear()
         path = emptyList()
         error = null

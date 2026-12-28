@@ -1,20 +1,20 @@
 {
   "zh": [
-    "首页可切换已保存的飞牛影视、Emby 和 Jellyfin 服务器，登录时可选「保持登录」",
+    "首页直接展示飞牛影视、Emby 和 Jellyfin 的续播、电影和剧集，点海报查看详情",
     "影片详情支持直接播放原片，优先使用已下载版本，在线和离线共用本机断点",
     "点下载图标再选版本和字幕，空间不足不影响在线播放",
-    "使用蜂窝网络播放或下载前分别确认，Wi-Fi 和热点不提示"
+    "断网自动显示本机影片，无需切换模式。查找飞牛影视时可直接验证最近地址"
   ],
   "zh-Hant": [
-    "首頁可切換已儲存的飛牛影視、Emby 和 Jellyfin 伺服器，登入時可選「保持登入」",
+    "首頁直接顯示飛牛影視、Emby 和 Jellyfin 的續播、電影和影集，點海報查看詳情",
     "影片詳情支援直接播放原片，優先使用已下載版本，線上和離線共用本機播放進度",
     "點下載圖示再選版本和字幕，空間不足不影響線上播放",
-    "使用行動數據播放或下載前分別確認，Wi-Fi 和熱點不提示"
+    "斷線自動顯示本機影片，無須切換模式。尋找飛牛影視時可直接驗證最近位址"
   ],
   "en": [
-    "Stay signed in and switch between saved FN Media, Emby and Jellyfin servers from Home.",
+    "Home brings together Continue Watching, movies and series from FN Media, Emby and Jellyfin.",
     "Play originals directly. Downloads take priority and share playback progress with the same online version.",
     "Choose versions and subtitles from the download sheet. Low storage does not block streaming.",
-    "Streaming and downloads ask separately before using cellular data. Wi-Fi and hotspots need no confirmation."
+    "See local videos automatically when offline. FN Media discovery also checks your recent server address."
   ]
 }

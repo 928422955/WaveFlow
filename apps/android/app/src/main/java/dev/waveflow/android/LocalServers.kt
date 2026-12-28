@@ -4,6 +4,10 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.NetworkCapabilities
+import android.net.Network
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.SystemClock
 import java.io.IOException
 import java.net.DatagramPacket
@@ -12,9 +16,16 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
 import kotlinx.coroutines.flow.flowOn
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -82,7 +93,7 @@ internal fun announcedServer(text: String, sender: String, type: Provider): Loca
 }
 
 /** 仅在当前 Wi-Fi 广播，并单独询问用户已填或已选的私网设备；不遍历网段。 */
-internal fun discoverServers(context: Context, type: Provider, known: HttpUrl?) = flow {
+private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) = flow {
     val questions = when (type) {
         Provider.EMBY -> listOf("who is EmbyServer?")
         Provider.JELLYFIN -> listOf("Who is JellyfinServer?")
@@ -137,6 +148,119 @@ internal fun discoverServers(context: Context, type: Provider, known: HttpUrl?) 
             val server = announcedServer(String(packet.data, 0, packet.length, Charsets.UTF_8), sender, type) ?: continue
             if (seen.add(server.address)) {
                 emit(server)
+            }
+        }
+    }
+}.flowOn(Dispatchers.IO)
+
+/** 只解析由局域网主动发布的 NAS 服务，不枚举网段或端口。关闭面板后立即撤销监听。 */
+@Suppress("DEPRECATION")
+private fun announcedNas(manager: NsdManager, type: String, network: Network) = callbackFlow {
+    val listener = object : NsdManager.DiscoveryListener {
+        /** 仅处理当前网络的服务。 */
+        override fun onServiceFound(info: NsdServiceInfo) {
+            if (Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) {
+                return
+            }
+            manager.resolveService(info, object : NsdManager.ResolveListener {
+                /** 只接收服务公布的私网 IPv4 地址，不使用设备提供的跳转链接。 */
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    val hosts = if (Build.VERSION.SDK_INT >= 34) { resolved.hostAddresses } else { listOfNotNull(resolved.host) }
+                    for (host in hosts.filterIsInstance<Inet4Address>()) {
+                        val ip = host.hostAddress ?: continue
+                        if (localAddress(ip) && !host.isLoopbackAddress) {
+                            trySend(ip)
+                        }
+                    }
+                }
+
+                /** 单个设备无法解析时继续等待其他设备。 */
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+            })
+        }
+
+        /** 服务注册成功后等待回调。 */
+        override fun onDiscoveryStarted(type: String) = Unit
+
+        /** 已验证的结果由本轮面板持有。 */
+        override fun onServiceLost(info: NsdServiceInfo) = Unit
+
+        /** 系统不支持该类型时保留其他发现路径。 */
+        override fun onStartDiscoveryFailed(type: String, code: Int) { close() }
+
+        /** 收到系统停止通知后结束该类型监听。 */
+        override fun onDiscoveryStopped(type: String) { close() }
+
+        /** 关闭失败也不再向已退出的面板投递结果。 */
+        override fun onStopDiscoveryFailed(type: String, code: Int) { close() }
+    }
+    manager.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+    awaitClose { runCatching { manager.stopServiceDiscovery(listener) } }
+}
+
+/** 仅访问发现设备的公开媒体信息，不携带凭据、不跳转，不把普通文件服务器误认成影视库。 */
+private suspend fun publicMedia(app: WaveFlowApp, network: Network, address: HttpUrl): LocalServer? {
+    val request = Request.Builder().url(address.newBuilder().addPathSegments("System/Info/Public").build()).build()
+    return try {
+        WifiTransfer(app).execute(network, request) { response ->
+            if (response.code != 200) {
+                return@execute null
+            }
+            val data = JSONObject(response.peekBody(16_384).string())
+            val name = data.optString("ServerName").filterNot { it.isISOControl() || it in '\u202a'..'\u202e' }.trim().take(48)
+            if (name.isBlank() || data.optString("Id").isBlank()) {
+                return@execute null
+            }
+            LocalServer(name, address.toString().trimEnd('/'))
+        }
+    } catch (_: IOException) {
+        null
+    } catch (_: JSONException) {
+        null
+    }
+}
+
+/** 飞牛兼容接口不一定响应媒体广播，同时监听系统发布的 NAS 服务和用户上次选择的地址。 */
+internal fun discoverServers(context: Context, type: Provider, known: HttpUrl?) = channelFlow {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    val network = manager.activeNetwork ?: throw IOException()
+    val caps = manager.getNetworkCapabilities(network) ?: throw IOException()
+    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    ) {
+        throw IOException()
+    }
+    launch {
+        try {
+            broadcastServers(context, type, known).collect { send(it) }
+        } catch (_: IOException) {
+            if (type != Provider.FN) {
+                throw IOException()
+            }
+        }
+    }
+    if (type != Provider.FN) {
+        return@channelFlow
+    }
+    val nsd = context.getSystemService(NsdManager::class.java)
+    val app = context.applicationContext as WaveFlowApp
+    val candidates = mutableSetOf<HttpUrl>()
+    withTimeoutOrNull(4500L) {
+        val recent = flow {
+            if (known != null && localAddress(known.host)) {
+                emit(known)
+            }
+        }
+        val announced = flow {
+            merge(announcedNas(nsd, "_smb._tcp", network), announcedNas(nsd, "_http._tcp", network)).collect { ip ->
+                mediaAddress(ip, type)?.let { emit(it) }
+            }
+        }
+        merge(recent, announced).collect { url ->
+            if (candidates.size < 12 && candidates.add(url) && manager.activeNetwork == network) {
+                launch {
+                    publicMedia(app, network, url)?.let { send(it) }
+                }
             }
         }
     }

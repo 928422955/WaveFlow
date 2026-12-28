@@ -153,91 +153,102 @@ internal fun Home(
     show: (Video) -> Unit,
     quick: (Video) -> Unit,
     browse: (LibraryGroup) -> Unit,
-    servers: (@Composable () -> Unit)? = null,
+    source: MediaSource,
+    openTitle: (HomeTitle) -> Unit,
+    playTitle: (HomeTitle) -> Unit,
+    servers: (@Composable () -> Unit)?,
 ) {
     val featured = remember(videos) {
         videos.filter(LibraryGroup.STARTED::includes).sortedByDescending { it.played }
             .ifEmpty { videos }.take(8)
     }
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
-    val pager = rememberPagerState { featured.size }
+    val localResume = featured.firstOrNull()?.position?.let { it > 0 } == true
     LazyColumn(
         contentPadding = PaddingValues(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        item {
-            HorizontalPager(
-                state = pager,
-                contentPadding = PaddingValues(horizontal = 18.dp),
-                pageSpacing = 12.dp,
-                key = { featured[it].uri.toString() },
-            ) { index ->
-                val video = featured[index]
-                val action = if (video.position > 0) { R.string.resume } else { R.string.play }
-                val description = stringResource(action)
-                Box(
-                    Modifier.fillMaxWidth().aspectRatio(1.18f).graphicsLayer {
-                        val offset = (pager.currentPage - index + pager.currentPageOffsetFraction).absoluteValue.coerceAtMost(1f)
-                        scaleY = 1f - 0.08f * offset
-                        alpha = 1f - 0.38f * offset
-                    }.clip(RoundedCornerShape(24.dp))
-                        .semantics { testTagsAsResourceId = true }.testTag("resume_card")
-                        .clickable(onClickLabel = description) { onPlay(video) },
-                ) {
-                    Artwork(video, Modifier.fillMaxSize().graphicsLayer {
-                        val fraction = (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
-                        translationX = size.width * fraction * 0.08f
-                        scaleX = 1.16f
-                        scaleY = 1.16f
-                    })
-                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                        0f to Color.Transparent, 0.35f to Color.Black.copy(alpha = 0.1f),
-                        0.78f to Color.Black.copy(alpha = 0.76f), 1f to Color(0xFF12141A),
-                    )))
-                    if (video.downloaded) {
-                        DownloadMark(Modifier.align(Alignment.TopEnd).padding(14.dp))
-                    }
-                    Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 18.dp)) {
-                        Text(video.title, color = Color.White, fontSize = 26.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.Bold,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(video.subtitle(), color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp)
-                            Progress(video, Modifier.padding(start = 14.dp).weight(1f))
-                        }
-                        Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                Modifier.background(Color.White, CircleShape).padding(horizontal = 18.dp, vertical = 11.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(painterResource(R.drawable.ic_play), description, Modifier.size(15.dp), Ink)
-                                Text(description, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            }
-                            RoundIcon(R.drawable.ic_info, R.string.detail) { show(video) }
-                        }
-                    }
-                }
-            }
-            if (featured.size > 1) {
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.Center) {
-                    repeat(featured.size) { index ->
-                        val active = pager.currentPage == index
-                        val width by animateDpAsState(if (active) { 18.dp } else { 5.dp }, label = "page-dot")
-                        Box(Modifier.padding(horizontal = 3.dp).width(width).height(5.dp)
-                            .background(if (active) { Orange } else { Muted.copy(alpha = 0.36f) }, CircleShape))
-                    }
-                }
-            }
+        if (featured.isNotEmpty() && (localResume || source.catalog.feeds.isEmpty())) {
+            item("local-feature") { LocalFeature(featured, onPlay, show) }
+        }
+        onlineShelves(source, localResume, openTitle, playTitle)
+        if (videos.isNotEmpty()) {
+            item { VideoShelf(videos.take(15), R.string.recent, show, quick) { browse(LibraryGroup.ALL) } }
+        }
+        if (favorites.isNotEmpty()) {
+            item { VideoShelf(favorites, R.string.favorites, show, quick) { browse(LibraryGroup.FAVORITES) } }
         }
         if (servers != null) {
             item { servers() }
         }
-        item {
-            VideoShelf(videos.take(15), R.string.recent, show, quick) { browse(LibraryGroup.ALL) }
+    }
+}
+
+/** 有本机影片时才创建轮播，断网时保留原有的续播交互。 */
+@Composable
+private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit) {
+    val pager = rememberPagerState { featured.size }
+    HorizontalPager(
+        state = pager,
+        contentPadding = PaddingValues(horizontal = 18.dp),
+        pageSpacing = 12.dp,
+        key = { featured[it].uri.toString() },
+    ) { index ->
+        val video = featured[index]
+        val action = if (video.position > 0) { R.string.resume } else { R.string.play }
+        val description = stringResource(action)
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(1.18f).graphicsLayer {
+                val offset = (pager.currentPage - index + pager.currentPageOffsetFraction).absoluteValue.coerceAtMost(1f)
+                scaleY = 1f - 0.08f * offset
+                alpha = 1f - 0.38f * offset
+            }.clip(RoundedCornerShape(24.dp))
+                .semantics { testTagsAsResourceId = true }.testTag("resume_card")
+                .clickable(onClickLabel = description) { onPlay(video) },
+        ) {
+            Artwork(video, Modifier.fillMaxSize().graphicsLayer {
+                val fraction = (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+                translationX = size.width * fraction * 0.08f
+                scaleX = 1.16f
+                scaleY = 1.16f
+            })
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                0f to Color.Transparent, 0.35f to Color.Black.copy(alpha = 0.1f),
+                0.78f to Color.Black.copy(alpha = 0.76f), 1f to Color(0xFF12141A),
+            )))
+            if (video.downloaded) {
+                DownloadMark(Modifier.align(Alignment.TopEnd).padding(14.dp))
+            }
+            Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 18.dp)) {
+                Text(video.title, color = Color.White, fontSize = 26.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.Bold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(video.subtitle(), color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp)
+                    Progress(video, Modifier.padding(start = 14.dp).weight(1f))
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.background(Color.White, CircleShape).padding(horizontal = 18.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(painterResource(R.drawable.ic_play), description, Modifier.size(15.dp), Ink)
+                        Text(description, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                    RoundIcon(R.drawable.ic_info, R.string.detail) { show(video) }
+                }
+            }
         }
-        if (favorites.isNotEmpty()) {
-            item { VideoShelf(favorites, R.string.favorites, show, quick) { browse(LibraryGroup.FAVORITES) } }
+    }
+    if (featured.size > 1) {
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.Center) {
+            repeat(featured.size) { index ->
+                val active = pager.currentPage == index
+                val width by animateDpAsState(if (active) { 18.dp } else { 5.dp }, label = "page-dot")
+                Box(Modifier.padding(horizontal = 3.dp).width(width).height(5.dp)
+                    .background(if (active) { Orange } else { Muted.copy(alpha = 0.36f) }, CircleShape))
+            }
         }
     }
 }
@@ -410,11 +421,23 @@ internal fun PosterGrid(videos: List<Video>, show: (Video) -> Unit, quick: (Vide
     }
 }
 
-/** 按文件名展示本地结果，不发起服务器搜索。 */
+/** 同时匹配本机文件和加载过的远端片架，不把关键词发给服务器。 */
 @Composable
-internal fun SearchResults(matches: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit) {
+internal fun SearchResults(
+    matches: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
+    online: List<HomeTitle>, open: (HomeTitle) -> Unit,
+) {
     LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (matches.isEmpty()) {
+        if (online.isNotEmpty()) {
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(online, key = { it.key }) { title ->
+                        HomePoster(title, Modifier.fillParentMaxWidth(0.34f), open)
+                    }
+                }
+            }
+        }
+        if (matches.isEmpty() && online.isEmpty()) {
             item { Text(stringResource(R.string.results_empty), color = Muted) }
         }
         items(matches, key = { it.uri.toString() }) { video ->

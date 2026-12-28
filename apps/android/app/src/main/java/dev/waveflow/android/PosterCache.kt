@@ -32,16 +32,17 @@ internal class PosterCache(private val transport: WifiTransfer) {
         item: String,
         tag: String,
         required: Network? = null,
+        wide: Boolean = false,
     ): Bitmap? {
         if (tag.isBlank()) {
             return null
         }
-        val key = downloadId(owner, item, tag)
+        val key = downloadId(owner, item, if (wide) { "wide:$tag" } else { tag })
         images.get(key)?.let { return it }
         return slots[Math.floorMod(key.hashCode(), slots.size)].withLock {
             images.get(key)?.let { return@withLock it }
             val request = try {
-                connection.poster(item, tag)
+                connection.poster(item, tag, wide)
             } catch (_: MediaException) {
                 return@withLock null
             } catch (_: IllegalStateException) {
@@ -62,7 +63,7 @@ internal class PosterCache(private val transport: WifiTransfer) {
                             ) {
                                 return@execute null
                             }
-                            decode(body.bytes())
+                            decode(body.bytes(), wide)
                         }
                     } catch (_: IOException) {
                         null
@@ -79,7 +80,7 @@ internal class PosterCache(private val transport: WifiTransfer) {
     }
 
     /** 先看尺寸和真实编码，再以接近海报展示宽度采样，拒绝超大图和非图片。 */
-    private fun decode(bytes: ByteArray): Bitmap? {
+    private fun decode(bytes: ByteArray, wide: Boolean): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
         if (options.outMimeType !in setOf("image/jpeg", "image/png", "image/webp") ||
@@ -88,7 +89,8 @@ internal class PosterCache(private val transport: WifiTransfer) {
             return null
         }
         options.inJustDecodeBounds = false
-        while (options.outWidth / options.inSampleSize.coerceAtLeast(1) > 720 ||
+        val width = if (wide) { 1600 } else { 720 }
+        while (options.outWidth / options.inSampleSize.coerceAtLeast(1) > width ||
             options.outHeight / options.inSampleSize.coerceAtLeast(1) > 1080
         ) {
             options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2

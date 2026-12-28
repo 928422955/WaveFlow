@@ -1,16 +1,17 @@
 package dev.waveflow.android
 
 import android.app.Application
-import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.core.content.edit
 import androidx.work.Configuration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class WaveFlowApp : Application(), Configuration.Provider {
     override val workManagerConfiguration: Configuration
@@ -18,35 +19,55 @@ class WaveFlowApp : Application(), Configuration.Provider {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var screens = 0
-    private val settings by lazy { getSharedPreferences("network_policy", Context.MODE_PRIVATE) }
-    private val offlineMode by lazy { mutableStateOf(settings.getBoolean("offline", false)) }
-    internal val offline get() = offlineMode.value
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val network by lazy { mutableStateOf(connectivity.activeNetwork) }
+    internal val offline get() = network.value == null
+    internal val visible get() = screens > 0
+    private val monitor = object : ConnectivityManager.NetworkCallback() {
+        /** 恢复网络后重新拉取片架，不恢复传输或播放。 */
+        override fun onAvailable(available: Network) {
+            scope.launch {
+                if (network.value != available && connectivity.activeNetwork == available) {
+                    network.value = available
+                    source.refreshHome(true)
+                }
+            }
+        }
+
+        /** 只有系统确实没有可用网络时才回落到本机内容。 */
+        override fun onLost(lost: Network) {
+            scope.launch {
+                if (network.value == lost && connectivity.activeNetwork == null) {
+                    network.value = null
+                    source.disconnect()
+                    source.catalog.close()
+                }
+            }
+        }
+    }
     internal val library by lazy { VideoLibrary(this) }
     internal val source by lazy { MediaSource(this, scope, library, ::refresh) }
     internal var videos by mutableStateOf(emptyList<Video>())
         private set
 
-    /** 先关闭所有网络入口再释放会话；恢复在线只解除限制。 */
-    internal fun setOffline(enabled: Boolean) {
-        if (offline == enabled) {
-            return
-        }
-        offlineMode.value = enabled
-        settings.edit { putBoolean("offline", enabled) }
-        if (enabled) {
-            source.disconnect()
-        }
-    }
-
-    /** 页面重新出现时只刷新本地索引，不启动登录或恢复传输。 */
+    /** 先展示本机索引，已保存的片架独立刷新。 */
     internal fun attach() {
         screens++
         refresh()
+        if (screens == 1) {
+            network.value = connectivity.activeNetwork
+            connectivity.registerDefaultNetworkCallback(monitor)
+            source.refreshHome()
+        }
     }
 
     /** 最后一个页面退出时，正在执行的系统任务仍可使用当前内存会话。 */
     internal fun detach() {
         screens--
+        if (screens == 0) {
+            connectivity.unregisterNetworkCallback(monitor)
+            source.catalog.close()
+        }
         releaseIfIdle()
     }
 

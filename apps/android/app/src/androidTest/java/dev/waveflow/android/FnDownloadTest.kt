@@ -94,34 +94,22 @@ class FnDownloadTest {
         click(app.getString(R.string.fn_title))
     }
 
-    /** 离线开关暂停当前传输，关闭后只解锁入口，不恢复登录和网络请求。 */
-    private fun checkOfflineMode(service: MockWebServer, title: String) {
+    /** 暂停后断开连接并重建页面，不自动恢复旧账号传输。 */
+    private fun checkDisconnected(service: MockWebServer, title: String) {
         val app = screen.activity.application as WaveFlowApp
         val source = app.source
-        val toggle = app.getString(R.string.offline_mode)
+        click(app.getString(R.string.pause_download))
+        screen.waitUntil(5_000) { !source.running }
+        val task = source.downloads.single { it.title == title }
+        assertEquals(R.string.download_paused, task.error)
+        assertTrue(task.received > 0)
         val requests = service.requestCount
-        try {
-            click(toggle)
-            screen.waitUntil(5_000) { !source.running && source.offline }
-            val task = source.downloads.single { it.title == title }
-            assertEquals(R.string.download_paused, task.error)
-            assertTrue(task.received > 0)
-            screen.activityRule.scenario.recreate()
-            screen.onNodeWithText(app.getString(R.string.fn_title)).assertDoesNotExist()
-            screen.onNodeWithText(app.getString(R.string.sources)).assertDoesNotExist()
-            screen.runOnIdle {
-                source.connect("http://127.0.0.1:${service.port}", "tester", "sample")
-                source.retry(task)
-                source.syncProgress()
-            }
-            assertTrue(source.folder == null && !source.loading && !source.running)
-            click(toggle)
-            screen.onNodeWithText(app.getString(R.string.sources)).assertExists()
-            assertEquals(requests, service.requestCount)
-            assertTrue(!source.matches(task))
-        } finally {
-            screen.runOnIdle { source.setOffline(false) }
-        }
+        screen.runOnIdle { source.disconnect() }
+        screen.activityRule.scenario.recreate()
+        screen.onNodeWithText(app.getString(R.string.sources)).assertExists()
+        assertTrue(source.folder == null && !source.loading && !source.running)
+        assertEquals(requests, service.requestCount)
+        assertTrue(!source.matches(task))
     }
 
     /** 用回环桩的临时端口登录，不向测试报告输出表单内容。 */
@@ -534,7 +522,7 @@ class FnDownloadTest {
                 }
                 val interrupted = attempt == 0 && InstrumentationRegistry.getArguments().getString("dropWifi") == "true"
                 if (attempt == 1) {
-                    checkOfflineMode(service, title)
+                    checkDisconnected(service, title)
                     val saved = downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }
                     val length = saved.length()
                     click(context.getString(R.string.sources))

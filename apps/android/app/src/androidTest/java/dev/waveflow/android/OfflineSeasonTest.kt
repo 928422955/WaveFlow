@@ -33,31 +33,15 @@ class OfflineSeasonTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
 
-    /** 在仍有 Wi-Fi 时打开离线模式，供主机强停后用新进程验证。 */
-    @Test
-    fun enableOffline() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("offlineSeason") == "true")
-        val app = screen.activity.application as WaveFlowApp
-        assertTrue(!app.offline)
-        screen.onNodeWithContentDescription(app.getString(R.string.settings)).performClick()
-        screen.onNodeWithText(app.getString(R.string.offline_mode)).performClick()
-        screen.onNodeWithText(app.getString(R.string.offline_mode)).assertIsOn()
-        screen.waitUntil(5_000) { app.offline }
-    }
-
     /** 冷启动阶段不启动任何接口桩，验证旧断点、跨集重建画面、字幕和缺集停止。 */
     @Test
     fun resumeAndChangeEpisode() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("offlineSeason") == "true")
         val app = screen.activity.application as WaveFlowApp
-        try {
-            assertTrue(app.offline)
-            screen.onNodeWithContentDescription(app.getString(R.string.settings)).assertExists()
-            screen.onNodeWithText(app.getString(R.string.fn_title)).assertDoesNotExist()
-            verifySeason()
-        } finally {
-            screen.runOnIdle { app.source.setOffline(false) }
-        }
+        assertTrue(app.offline)
+        screen.onNodeWithContentDescription(app.getString(R.string.settings)).assertExists()
+        screen.onNodeWithText(app.getString(R.string.fn_title)).assertDoesNotExist()
+        verifySeason()
     }
 
     /** 核对本机续播和字幕，并从管理页只删除本次回归下载的三集。 */
@@ -98,7 +82,6 @@ class OfflineSeasonTest {
         screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
         val preserved = library.videos().filterNot { it.uri.toString() in keys }.map { it.uri }.toSet()
         screen.onNodeWithContentDescription(context.getString(R.string.settings)).performClick()
-        screen.onNodeWithText(context.getString(R.string.offline_mode)).assertIsOn()
         val updates = File(context.cacheDir, "updates").apply { mkdirs() }
         val temporary = File.createTempFile("update-", ".part", updates)
         val retained = File.createTempFile("unrelated-", ".part", updates)

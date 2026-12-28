@@ -96,7 +96,7 @@ internal fun ServerDiscoverySheet(type: Provider, known: HttpUrl?, dismiss: () -
         searching = true
         failure = 0
         try {
-            discoverServers(context, type, known).collect { results = results + it }
+            discoverServers(context, type, known).collect { results = (results + it).distinctBy(LocalServer::address) }
         } catch (_: SecurityException) {
             failure = R.string.local_permission
         } catch (_: IOException) {

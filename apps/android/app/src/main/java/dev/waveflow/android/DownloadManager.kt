@@ -32,7 +32,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -118,17 +117,6 @@ private fun Preferences(source: MediaSource, back: () -> Unit, connect: () -> Un
                             value = provider?.let { stringResource(it.label) },
                             tint = provider?.tint ?: Color(0xFF75B6FF), click = connect,
                         )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().toggleable(source.offline, role = Role.Switch, onValueChange = source::setOffline)
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        SettingIcon(R.drawable.ic_offline, Color(0xFF68DAB8))
-                        Text(stringResource(R.string.offline_mode), Modifier.weight(1f), Color.White,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Switch(checked = source.offline, onCheckedChange = null)
                     }
                     SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
                 }

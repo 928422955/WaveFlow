@@ -94,7 +94,6 @@
     <string name="include_captions">下載外掛字幕</string>
     <string name="on_phone">已下載</string>
     <string name="filter_folder">依片名、年份或類型篩選</string>
-    <string name="offline_mode">離線模式</string>
     <string name="manage_copies">下載管理</string>
     <string name="remove_copies">刪除 %1$d 個副本 · %2$s</string>
     <string name="remove_copies_hint">刪除所選的本機副本和配套字幕？NAS 原片和播放進度會保留。</string>
@@ -188,4 +187,6 @@
     <string name="remove_server_hint">移除登入資訊，保留已下載的影片。</string>
     <string name="server_expired">請重新登入</string>
     <string name="save_login_failed">已連線，登入狀態未能儲存</string>
+    <string name="home_movies">最新電影</string>
+    <string name="home_shows">最新影集</string>
 </resources>

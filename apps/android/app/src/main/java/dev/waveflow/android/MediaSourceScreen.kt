@@ -70,7 +70,7 @@ import uniffi.waveflow_mobile.Original
 
 /** 通知权限不影响下载；仅对本次请求所在的蜂窝网络询问是否继续。 */
 @Composable
-private fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Unit) -> Unit {
+internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Unit) -> Unit {
     val context = LocalContext.current
     val manager = remember { context.getSystemService(ConnectivityManager::class.java) }
     var pending by remember { mutableStateOf<((Network?) -> Unit)?>(null) }
@@ -140,7 +140,7 @@ internal fun MediaSourceScreen(
             source.back(exit)
         }
     }
-    val title = editions?.video?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
+    val title = source.openingTitle?.entry?.name ?: editions?.video?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
     BackHandler(onBack = back)
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -149,7 +149,7 @@ internal fun MediaSourceScreen(
                 title, Modifier.weight(1f).padding(horizontal = 8.dp), Color.White, fontSize = 22.sp,
                 fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (folder != null && !source.running) {
+            if (folder != null && editions == null && source.openingTitle == null && !source.running) {
                 TextButton(onClick = { source.disconnect(); exit() }, enabled = !source.loading) {
                     Text(stringResource(R.string.disconnect))
                 }
@@ -182,6 +182,12 @@ internal fun MediaSourceScreen(
             }
         }
         when {
+            source.openingTitle != null -> {
+                val pending = source.openingTitle
+                if (pending != null && !source.loading) {
+                    TextButton(onClick = { source.openTitle(pending) }) { Text(stringResource(R.string.retry)) }
+                }
+            }
             folder == null && source.loading && source.selectedServer != null -> {
                 Text(source.selectedServer?.label.orEmpty(), Modifier.padding(20.dp), Muted)
             }
@@ -472,7 +478,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
     val saved = source.selectedServer
     var address by remember { mutableStateOf(saved?.address.orEmpty()) }
     var username by remember { mutableStateOf(saved?.username.orEmpty()) }
-    var keep by remember { mutableStateOf(saved != null) }
+    var keep by remember { mutableStateOf(type.mediaServer) }
     var password by remember { mutableStateOf("") }
     var denied by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }

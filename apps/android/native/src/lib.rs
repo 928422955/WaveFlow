@@ -43,9 +43,36 @@ pub struct LibraryEntry {
     pub folder: bool,
     pub detail: String,
     pub cover_tag: String,
+    pub backdrop_tag: String,
     pub overview: String,
     pub genres: Vec<String>,
     pub rating: Option<f64>,
+}
+
+#[derive(uniffi::Record)]
+pub struct HomeItem {
+    pub entry: LibraryEntry,
+    pub work: Option<String>,
+    pub date: String,
+    pub progress: i32,
+}
+
+impl From<sources::Item> for LibraryEntry {
+    /// 目录与首页共用精简元数据，播放时再查询文件版本。
+    fn from(item: sources::Item) -> Self {
+        let feature = item.feature.unwrap_or_default();
+        Self {
+            key: item.key,
+            name: item.name,
+            folder: item.folder,
+            detail: item.detail,
+            cover_tag: feature.tags[0].clone(),
+            backdrop_tag: feature.tags[1].clone(),
+            overview: feature.overview.chars().take(2000).collect(),
+            genres: feature.genres,
+            rating: feature.rating,
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -270,19 +297,16 @@ impl MediaLibrary {
     }
 
     /// 只接收片库条目标识和图片版本，不接收任意 URL。
-    pub fn poster(&self, key: String, tag: String) -> Result<TransferRequest, MediaError> {
-        if !self.source.kind.is_media_server() {
-            return Err(MediaError::Invalid);
-        }
-        let id = sources::identifier(key.rsplit(':').next().ok_or(MediaError::Invalid)?)?;
-        let request = sources::client()?
-            .get(format!("{}Items/{id}/Images/Primary", self.source.endpoint))
-            .query(&[
-                ("tag", sources::identifier(&tag)?),
-                ("maxWidth", "420"),
-                ("quality", "90"),
-            ]);
-        self.authorized(self.source.media_request(request, &self.secret), Vec::new())
+    pub fn poster(
+        &self,
+        key: String,
+        tag: String,
+        wide: bool,
+    ) -> Result<TransferRequest, MediaError> {
+        let request = self
+            .source
+            .artwork_request(&self.secret, &key, wide, &tag)?;
+        self.authorized(request, Vec::new())
     }
 }
 
@@ -291,22 +315,12 @@ impl MediaLibrary {
     /// 以空键打开根目录，子层只传已返回的条目键。
     pub async fn children(&self, key: String) -> Result<Vec<LibraryEntry>, MediaError> {
         let entries = self.source.browse(&self.secret, &key).await?;
-        Ok(entries
-            .into_iter()
-            .map(|item| {
-                let feature = item.feature.unwrap_or_default();
-                LibraryEntry {
-                    key: item.key,
-                    name: item.name,
-                    folder: item.folder,
-                    detail: item.detail,
-                    cover_tag: feature.tags[0].clone(),
-                    overview: feature.overview.chars().take(2000).collect(),
-                    genres: feature.genres,
-                    rating: feature.rating,
-                }
-            })
-            .collect())
+        Ok(entries.into_iter().map(LibraryEntry::from).collect())
+    }
+
+    /// 首页按类型读取有限的最近条目，单个片架超时不拖住其他来源。
+    pub async fn home_items(&self, section: String) -> Result<Vec<HomeItem>, MediaError> {
+        Ok(sources::home_items(&self.source, &self.secret, &section).await?)
     }
 
     /// 只返回服务器现有原片，不把多个文件误标为转码清晰度。
