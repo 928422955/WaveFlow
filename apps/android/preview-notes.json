@@ -1,0 +1,17 @@
+{
+  "zh": [
+    "支持飞牛、Emby、Jellyfin、WebDAV 和直链",
+    "下载原片和字幕，离线也能续播、切集",
+    "资料库标记已下载影片，设置里统一管理"
+  ],
+  "zh-Hant": [
+    "支援飛牛、Emby、Jellyfin、WebDAV 和直連",
+    "下載原片和字幕，離線也能續播、切集",
+    "資料庫標記已下載影片，在設定中統一管理"
+  ],
+  "en": [
+    "Browse fnOS, Emby, Jellyfin, WebDAV and direct links",
+    "Download originals and subtitles for offline playback",
+    "Find downloads in your library and manage them in Settings"
+  ]
+}

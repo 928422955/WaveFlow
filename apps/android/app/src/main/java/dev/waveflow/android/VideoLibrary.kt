@@ -1,0 +1,330 @@
+package dev.waveflow.android
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.core.content.edit
+import androidx.core.net.toUri
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.waveflow_mobile.LocalWatch
+
+internal data class PendingWatch(val uri: Uri, val revision: Long, val watch: LocalWatch?)
+internal data class CopyKey(val id: String, val item: String, val version: String)
+internal data class CopyCheck(val issue: Int? = null, val tracks: Int = 0)
+
+internal data class Video(
+    val uri: Uri,
+    val title: String,
+    val added: Long,
+    val played: Long,
+    val duration: Int,
+    val position: Int,
+    val favorite: Boolean,
+    val cover: File,
+    val downloaded: Boolean,
+    val episode: Episode?,
+    val info: MovieInfo,
+    val poster: File,
+    val bytes: Long = 0,
+)
+
+internal class VideoLibrary(context: Context) {
+    private val resolver = context.contentResolver
+    private val history = context.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
+    private val covers = File(context.filesDir, "covers")
+    private val downloads = File(context.filesDir, "downloads")
+    val captions = LocalCaptions(context)
+
+    /** 已登记的副本按入库时的真实字节数核对，旧索引仅兼容非空文件。 */
+    fun hasCopy(file: File): Boolean {
+        val key = Uri.fromFile(file).toString()
+        if (key !in history.getStringSet("videos", emptySet()).orEmpty() || !file.isFile) {
+            return false
+        }
+        return validSize(key, file.length())
+    }
+
+    /** 播放前核对已经打开的描述符，避免截断的影片被误记为自然完播。 */
+    fun validSize(key: String, actual: Long): Boolean =
+        actual > 0 && history.getLong("length:$key", actual) == actual
+
+    /** 仅在后台核对私有副本能否打开及长度是否一致，不解码视频或探测网络。 */
+    fun inspect(video: Video): CopyCheck {
+        val unavailable = CopyCheck(R.string.copy_unavailable)
+        if (!video.downloaded || video.uri.scheme != "file") {
+            return unavailable
+        }
+        val file = File(video.uri.path ?: return unavailable)
+        return try {
+            if (file.canonicalFile.parentFile != downloads.canonicalFile || !file.isFile) {
+                return unavailable
+            }
+            file.inputStream().use { input ->
+                if (!validSize(video.uri.toString(), input.channel.size())) {
+                    return CopyCheck(R.string.copy_size_changed)
+                }
+                if (input.read() < 0) {
+                    return unavailable
+                }
+            }
+            CopyCheck(tracks = captions.files(video.uri).size)
+        } catch (_: IOException) {
+            unavailable
+        } catch (_: SecurityException) {
+            unavailable
+        }
+    }
+
+    /** 读取已获授权的本地索引，旧版单条历史在首次打开时保留，不主动探测文件。 */
+    fun videos(): List<Video> {
+        val previous = history.getString("uri", null)
+        val keys = history.getStringSet("videos", null) ?: setOfNotNull(previous)
+        return keys.map { key ->
+            val title = history.getString("name:$key", null)
+                ?: history.getString("title", null).orEmpty()
+            Video(
+                uri = key.toUri(),
+                title = title,
+                added = history.getLong("added:$key", 0),
+                played = history.getLong("played:$key", 0),
+                duration = history.getInt("duration:$key", 0),
+                position = history.getInt(key, 0),
+                favorite = history.getBoolean("favorite:$key", false),
+                cover = cover(key),
+                downloaded = key.startsWith("file:"),
+                episode = history.episode(key),
+                info = history.info(key),
+                poster = poster(key),
+                bytes = history.getLong("length:$key", 0),
+            )
+        }.sortedByDescending { it.added }
+    }
+
+    /** 以稳定本地文件名保存封面，不使用片名构造路径。 */
+    private fun cover(key: String): File = File(covers, "${UUID.nameUUIDFromBytes(key.toByteArray())}.jpg")
+
+    /** 竖版海报和横向取帧分开保存，首页继续使用影片画面。 */
+    private fun poster(key: String): File = File(covers, "${UUID.nameUUIDFromBytes(key.toByteArray())}.poster.jpg")
+
+    /** 原片优先，海报写入失败时仍可使用本地取帧。 */
+    private fun storePoster(uri: Uri, image: Bitmap) {
+        val target = poster(uri.toString())
+        val temp = File(covers, "${target.name}.part")
+        try {
+            covers.mkdirs()
+            val saved = temp.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (saved) {
+                temp.renameTo(target)
+            }
+        } catch (_: IOException) {
+            return
+        } finally {
+            temp.delete()
+        }
+    }
+
+    /** 仅登记持久授权成功的本机文档，不复制或修改用户原片。 */
+    suspend fun register(uri: Uri, fallback: String) = withContext(Dispatchers.IO) {
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(0)
+            } else {
+                null
+            }
+        } ?: fallback
+        resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        remember(uri, name)
+    }
+
+    /** 原片完成校验并重命名后才入库，与系统选择器文档共用播放入口。 */
+    suspend fun downloaded(file: File, task: Download, poster: Bitmap? = null) {
+        val uri = Uri.fromFile(file)
+        capture(uri)
+        withContext(Dispatchers.IO) {
+            val bytes = file.length()
+            if (!file.isFile || bytes <= 0L) {
+                throw IOException()
+            }
+            if (poster != null) {
+                storePoster(uri, poster)
+            }
+            remember(uri, task.title, task, bytes)
+        }
+    }
+
+    /** 旧版单条记录并入新索引，重复登记同一文件不重置观看状态。 */
+    @Synchronized
+    private fun remember(uri: Uri, name: String, task: Download? = null, bytes: Long = 0) {
+        val key = uri.toString()
+        val keys = history.getStringSet("videos", null) ?: setOfNotNull(history.getString("uri", null))
+        val editor = history.edit().apply {
+            putStringSet("videos", keys + key)
+            putString("name:$key", name)
+            if (task != null) {
+                putLong("length:$key", bytes)
+                putInfo(key, task.info)
+            }
+            if (task?.episode != null) {
+                putEpisode(key, task.episode)
+            }
+            if (key !in keys) {
+                putLong("added:$key", System.currentTimeMillis())
+                if (task != null) {
+                    putString("item:$key", task.item)
+                    putString("version:$key", task.version.id)
+                    putString("baseline:$key", task.version.baseline)
+                    if (!history.contains(key) && task.version.resumeAt > 0) {
+                        putInt(key, task.version.resumeAt)
+                    }
+                }
+            }
+        }
+        if (task == null) {
+            editor.apply()
+            return
+        }
+        if (!editor.commit()) {
+            throw IOException()
+        }
+    }
+
+    /** 只有当前来源和账号都匹配，才允许用本地副本请求字幕或同步进度。 */
+    fun copyKey(video: Video, owner: String): CopyKey? {
+        if (!video.downloaded) {
+            return null
+        }
+        val uri = video.uri
+        val item = history.getString("item:$uri", null) ?: return null
+        val version = history.getString("version:$uri", null) ?: return null
+        val id = downloadId(owner, item, version)
+        if (uri != Uri.fromFile(File(downloads, id))) {
+            return null
+        }
+        return CopyKey(id, item, version)
+    }
+
+    /** 只从本机读取同账号、同版本的未同步记录；没有快照的条目不构造写回请求。 */
+    fun pending(videos: List<Video>, owner: String): List<PendingWatch> = videos.mapNotNull { video ->
+        val uri = video.uri
+        val revision = history.getLong("revision:$uri", 0)
+        if (!video.downloaded || revision <= history.getLong("synced:$uri", 0)) {
+            return@mapNotNull null
+        }
+        val key = copyKey(video, owner) ?: return@mapNotNull null
+        val watch = history.getString("baseline:$uri", null)?.let { before ->
+            val finished = history.getBoolean("finished:$uri", false)
+            val position = if (finished) { video.duration } else { video.position }
+            LocalWatch(key.item, key.version, before, position, video.duration, finished)
+        }
+        PendingWatch(uri, revision, watch)
+    }
+
+    /** 仅确认提交时的修订号，回读期间产生的新断点仍然待同步。 */
+    @Synchronized
+    fun acknowledge(pending: PendingWatch, baseline: String) {
+        val uri = pending.uri
+        if (history.getString("baseline:$uri", null) != pending.watch?.baseline) {
+            return
+        }
+        history.edit {
+            putString("baseline:$uri", baseline)
+            putLong("synced:$uri", pending.revision)
+        }
+    }
+
+    /** 只在显式导入或播放时采样；不支持系统取帧的格式仍交给 libmpv 尝试。 */
+    suspend fun capture(uri: Uri) = withContext(Dispatchers.IO) {
+        val key = uri.toString()
+        val file = cover(key)
+        if (file.exists()) {
+            return@withContext
+        }
+        try {
+            val reader = MediaMetadataRetriever()
+            try {
+                resolver.openFileDescriptor(uri, "r")?.use { reader.setDataSource(it.fileDescriptor) } ?: return@withContext
+                val millis = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                if (millis > 0) {
+                    history.edit { putInt("duration:$key", (millis / 1000).toInt()) }
+                }
+                val frame = reader.getScaledFrameAtTime(
+                    millis * 150,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    720,
+                    480,
+                ) ?: return@withContext
+                covers.mkdirs()
+                file.outputStream().use { output ->
+                    if (!frame.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
+                        throw IOException()
+                    }
+                }
+            } finally {
+                reader.release()
+            }
+        } catch (_: IOException) {
+            file.delete()
+        } catch (_: RuntimeException) {
+            file.delete()
+        }
+    }
+
+    /** 收藏仅保存在本机，与播放进度分开。 */
+    fun favorite(video: Video) {
+        history.edit { putBoolean("favorite:${video.uri}", !video.favorite) }
+    }
+
+    /** 只删除应用下载目录的副本；外部文件仅释放授权，下载的观看断点保留。 */
+    suspend fun forget(video: Video) = withContext(Dispatchers.IO) {
+        val key = video.uri.toString()
+        if (video.downloaded) {
+            val file = File(requireNotNull(video.uri.path))
+            if (file.canonicalFile.parentFile != downloads.canonicalFile || (file.exists() && !file.delete())) {
+                throw IOException()
+            }
+            captions.remove(file.name)
+        }
+        removeIndex(key, video.downloaded)
+        video.cover.delete()
+        video.poster.delete()
+        if (video.downloaded) {
+            return@withContext
+        }
+        try {
+            resolver.releasePersistableUriPermission(video.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            return@withContext
+        }
+    }
+
+    /** 和导入共用同一把锁，避免删除期间覆盖另一条刚完成的下载。 */
+    @Synchronized
+    private fun removeIndex(key: String, downloaded: Boolean) {
+        val keys = history.getStringSet("videos", emptySet()).orEmpty()
+        history.edit {
+            putStringSet("videos", keys - key)
+            putEpisode(key, null)
+            putInfo(key, null)
+            if (!downloaded) {
+                remove(key)
+            }
+            for (field in listOf("name", "added", "played", "duration", "favorite", "length", "aid", "sid")) {
+                remove("$field:$key")
+            }
+            for (field in listOf("item", "version", "baseline", "revision", "synced", "finished")) {
+                remove("$field:$key")
+            }
+            if (history.getString("uri", null) == key) {
+                remove("uri")
+                remove("title")
+            }
+        }
+    }
+}

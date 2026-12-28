@@ -1,0 +1,14 @@
+.gradle/
+.kotlin/
+.idea/
+.cxx/
+build/
+native/target/
+scripts/live/target/
+scripts/live/Cargo.lock
+local.properties
+*.iml
+*.jks
+*.keystore
+*.p12
+*.dpapi

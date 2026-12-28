@@ -1,0 +1,625 @@
+package dev.waveflow.android
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.security.NetworkSecurityPolicy
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import uniffi.waveflow_mobile.LibraryEntry
+import uniffi.waveflow_mobile.MediaException
+import uniffi.waveflow_mobile.MediaLibrary
+import uniffi.waveflow_mobile.Original
+import uniffi.waveflow_mobile.connectSource
+
+internal class Folder(val title: String, val entries: List<LibraryEntry>, val key: String = "") {
+    val episodes = if (key.startsWith("season:")) { entries.filterNot { it.folder } } else { emptyList() }
+    val last = episodes.mapNotNull { it.detail.removePrefix("#").toIntOrNull() }.maxOrNull()
+    val posters = episodes.isEmpty() && entries.any { !it.folder || it.key.startsWith("series:") }
+    val listState = LazyListState()
+    val gridState = LazyGridState()
+    var filter by mutableStateOf("")
+}
+internal data class Editions(val video: LibraryEntry, val versions: List<Original>, val remaining: Map<String, Long?>)
+internal data class CaptionStatus(val uri: Uri, val label: Int)
+internal data class Download(
+    val id: String,
+    val item: String,
+    val title: String,
+    val version: Original,
+    val received: Long = 0,
+    val total: Long? = version.bytes,
+    val error: Int? = null,
+    val episode: Episode? = null,
+    val captions: Boolean = true,
+    val info: MovieInfo = MovieInfo(),
+) {
+    val percent: Int get() = total?.takeIf { it > 0 }?.let { (received * 100.0 / it).toInt().coerceAtMost(99) } ?: 0
+}
+
+internal class MediaSource(
+    private val app: WaveFlowApp,
+    private val scope: CoroutineScope,
+    private val library: VideoLibrary,
+    private val refresh: () -> Unit,
+) {
+    private val downloader = OriginalDownload(app, library)
+    private val posters = PosterCache(downloader.transport)
+    private val posterJobs = mutableSetOf<Job>()
+    var provider by mutableStateOf<Provider?>(null)
+        private set
+    val mediaServer get() = provider?.mediaServer == true
+    val offline get() = app.offline
+    var slot: TransferSlot? = null
+        private set
+    private var session: MediaLibrary? = null
+    private var query: Job? = null
+    private var captionJob: Job? = null
+    var captionStatus by mutableStateOf<CaptionStatus?>(null)
+        private set
+    val fetchingCaptions get() = captionStatus?.label == R.string.fetching_subtitles
+    var removing by mutableStateOf(false)
+        private set
+    var removeFailed by mutableStateOf(false)
+        private set
+    private var transfer: Job? = null
+    private var path by mutableStateOf(emptyList<Folder>())
+    val folder get() = path.lastOrNull()
+    var editions by mutableStateOf<Editions?>(null)
+        private set
+    var batch by mutableStateOf<List<Editions>?>(null)
+        private set
+    var available by mutableLongStateOf(0L)
+        private set
+    var captions by mutableStateOf(true)
+    var loading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<Int?>(null)
+        private set
+    var syncRemaining by mutableStateOf<Int?>(null)
+        private set
+    var downloads by mutableStateOf(emptyList<Download>())
+        private set
+    var restoring by mutableStateOf(true)
+        private set
+    private var owner by mutableStateOf<String?>(null)
+    val running get() = downloads.any { it.error == null || it.error == R.string.queued }
+
+    init {
+        scope.launch {
+            try {
+                downloads = downloader.restore()
+                refresh()
+            } finally {
+                restoring = false
+            }
+        }
+    }
+
+    /** 离线时退出来源，任务留在本机等待用户重新登录。 */
+    fun setOffline(enabled: Boolean) {
+        app.setOffline(enabled)
+    }
+
+    /** 先选来源再输入账号；使用中的会话必须先断开，不能覆盖当前下载身份。 */
+    fun choose(type: Provider) {
+        if (offline || loading || session != null) {
+            return
+        }
+        error = null
+        provider = type
+    }
+
+    /** 以当前账号的本机索引标记片库中的下载，不发起远程查询。 */
+    fun downloadedKeys(): Set<String> {
+        val identity = owner ?: return emptySet()
+        return app.videos.mapNotNull { library.copyKey(it, identity)?.item }.toSet()
+    }
+
+    /** 原生 HTTP 客户端不受系统明文限制，登录前先检查规范化后的地址。 */
+    fun connect(address: String, username: String, password: String) {
+        if (offline) {
+            return
+        }
+        val type = provider ?: return
+        if (session != null) {
+            return
+        }
+        val url = address.trim().toHttpUrlOrNull()
+        if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.query != null || url.fragment != null ||
+            (!url.isHttps && !NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(url.host))
+        ) {
+            error = R.string.secure_address
+            return
+        }
+        request {
+            val connection = connectSource(type.key, url.toString(), username.trim(), password)
+            try {
+                val entries = connection.children("")
+                if (offline) {
+                    return@request
+                }
+                path = listOf(Folder("", entries))
+                owner = connection.downloadScope()
+                session = connection
+            } finally {
+                if (session !== connection) {
+                    connection.close()
+                }
+            }
+        }
+    }
+
+    /** 仅在线来源页面按需加载可见海报，离线首页只使用片库的本地文件。 */
+    suspend fun poster(entry: LibraryEntry): Bitmap? {
+        if (offline) {
+            return null
+        }
+        val connection = session ?: return null
+        val identity = owner ?: return null
+        return coroutineScope {
+            val job = coroutineContext.job
+            posterJobs.add(job)
+            try {
+                posters.get(connection, identity, entry.key, entry.coverTag)
+            } finally {
+                posterJobs.remove(job)
+            }
+        }
+    }
+
+    /** 目录逐层入栈，只有实际选中影片后才获取原片版本。 */
+    fun open(entry: LibraryEntry) {
+        val connection = session ?: return
+        request {
+            if (entry.folder) {
+                path = path + Folder(entry.name, connection.children(entry.key), entry.key)
+                return@request
+            }
+            editions = options(connection, entry)
+        }
+    }
+
+    /** 读取服务已公开的大小和本机断点，不用探测性下载计算容量。 */
+    private suspend fun options(connection: MediaLibrary, video: LibraryEntry): Editions {
+        val identity = owner ?: throw DownloadError(R.string.wrong_account)
+        val versions = connection.originals(video.key).map {
+            if (mediaServer) { it } else { it.copy(title = app.getString(R.string.originals)) }
+        }
+        if (versions.isEmpty()) {
+            throw DownloadError(R.string.wrong_version)
+        }
+        val (space, needs) = withContext(Dispatchers.IO) {
+            downloader.available() to versions.associate { it.id to downloader.remaining(identity, video.key, it) }
+        }
+        available = space
+        return Editions(video, versions, needs)
+    }
+
+    /** 用户明确查询时才请求缺少大小的原片；整季只查询已勾选的版本。 */
+    fun checkSizes(choices: Map<String, String>? = null) {
+        val connection = session ?: return
+        val identity = owner ?: return
+        val entries = batch ?: listOfNotNull(editions)
+        if (entries.isEmpty() || running) {
+            return
+        }
+        request {
+            val network = downloader.transport.wifi()
+            var incomplete = false
+            val measured = entries.map { entry ->
+                val key = entry.video.key
+                val remaining = entry.remaining.toMutableMap()
+                val versions = entry.versions.map versions@{ version ->
+                    if (remaining[version.id] != null || (choices != null && choices[key] != version.id)) {
+                        return@versions version
+                    }
+                    if (network != downloader.transport.wifi()) {
+                        throw DownloadError(R.string.need_wifi)
+                    }
+                    val source = connection.transfer(key, version.id)
+                    if ("${source.server}\u0000${source.account}" != identity) {
+                        throw DownloadError(R.string.wrong_account)
+                    }
+                    val bytes = downloader.measure(source, network)
+                    if (bytes == null) {
+                        incomplete = true
+                        return@versions version
+                    }
+                    val updated = version.copy(bytes = bytes)
+                    remaining[version.id] = withContext(Dispatchers.IO) { downloader.remaining(identity, key, updated) }
+                    updated
+                }
+                entry.copy(versions = versions, remaining = remaining)
+            }
+            available = freeSpace()
+            if (batch != null) {
+                batch = measured
+            } else {
+                editions = measured.single()
+            }
+            if (incomplete) {
+                error = R.string.no_measure
+            }
+        }
+    }
+
+    /** 入口只统计当前来源的本地改动，不因打开页面而访问服务器。 */
+    fun pendingCount(): Int {
+        if (!mediaServer) {
+            return 0
+        }
+        val identity = owner ?: return 0
+        return library.pending(app.videos, identity).size
+    }
+
+    /** 用户手动发起才尝试合并；每条独立回读，冲突和未知基线留在本机。 */
+    fun syncProgress() {
+        if (!mediaServer) {
+            return
+        }
+        val connection = session ?: return
+        val identity = owner ?: return
+        syncRemaining = null
+        request {
+            val network = downloader.transport.wifi()
+            for (pending in library.pending(app.videos, identity)) {
+                val watch = pending.watch ?: continue
+                if (downloader.transport.wifi() != network) {
+                    throw DownloadError(R.string.need_wifi)
+                }
+                val updated = connection.syncProgress(watch) ?: continue
+                library.acknowledge(pending, updated)
+            }
+            syncRemaining = pendingCount()
+        }
+    }
+
+    /** 批量选集时只读取已勾选的集，版本缺失时停在原目录，不猜测替代版本。 */
+    fun prepare(keys: Set<String>) {
+        val connection = session ?: return
+        val selected = folder?.episodes?.filter { it.key in keys }.orEmpty()
+        if (selected.isEmpty() || running) {
+            return
+        }
+        request {
+            val network = downloader.transport.wifi()
+            batch = selected.map { video ->
+                if (network != downloader.transport.wifi()) {
+                    throw DownloadError(R.string.need_wifi)
+                }
+                options(connection, video)
+            }
+        }
+    }
+
+    /** 同时只处理一个目录请求，失败保留上一层可操作内容。 */
+    private fun request(fetch: suspend () -> Unit) {
+        if (offline || loading) {
+            return
+        }
+        loading = true
+        error = null
+        query = scope.launch {
+            try {
+                fetch()
+            } catch (failure: MediaException) {
+                ensureActive()
+                error = failure.label()
+            } catch (failure: DownloadError) {
+                ensureActive()
+                error = failure.label
+            } catch (_: IOException) {
+                ensureActive()
+                error = R.string.network_failed
+            } catch (_: SecurityException) {
+                error = R.string.local_permission
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    /** 返回上层不重新请求；取消尚未完成的查询不影响已有下载。 */
+    fun back(exit: () -> Unit) {
+        error = null
+        when {
+            loading -> query?.cancel()
+            batch != null -> batch = null
+            editions != null -> editions = null
+            !folder?.filter.isNullOrEmpty() -> folder?.filter = ""
+            path.size > 1 -> path = path.dropLast(1)
+            else -> exit()
+        }
+    }
+
+    /** 选定原片即进入下载页，目录和登录会话继续留在内存中。 */
+    fun select(version: Original) {
+        if (loading) {
+            return
+        }
+        val video = editions?.video ?: return
+        editions = null
+        enqueue(listOf(video to version))
+    }
+
+    /** 多版本必须显式选中，整批确认前不创建任何文件。 */
+    fun selectBatch(choices: Map<String, String>) {
+        if (loading) {
+            return
+        }
+        val chosen = batch?.map { entry ->
+            val version = entry.versions.singleOrNull { it.id == choices[entry.video.key] } ?: return
+            if (entry.remaining[version.id] == 0L) { null } else { entry.video to version }
+        } ?: return
+        batch = null
+        enqueue(chosen.filterNotNull())
+    }
+
+    /** 单集和整季共用版本隔离规则，原片变化的旧任务必须单独确认重下。 */
+    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>) {
+        val identity = owner ?: return
+        val directory = folder ?: return
+        val label = path.takeLast(2).joinToString(" · ") { it.title }
+        val tasks = entries.mapNotNull { (video, version) ->
+            val id = downloadId(identity, video.key, version.id)
+            val existing = downloads.find { it.id == id }
+            if (existing?.error == R.string.changed) {
+                return@mapNotNull null
+            }
+            val number = video.detail.removePrefix("#").toIntOrNull()
+            val episode = if (directory.last != null && number != null) {
+                Episode(downloadId(identity, directory.key, "season"), number, directory.last, label)
+            } else {
+                null
+            }
+            existing?.copy(captions = mediaServer && captions, info = video.info())
+                ?: Download(id, video.key, video.name, version, episode = episode, captions = mediaServer && captions, info = video.info())
+        }
+        start(tasks, restart = false)
+    }
+
+    /** 在请求原片前核对登录身份，绝不向新来源发送旧任务的影片标识。 */
+    fun matches(task: Download): Boolean {
+        val identity = owner ?: return false
+        return downloadId(identity, task.item, task.version.id) == task.id
+    }
+
+    /** 仅版本无法校验时提供显式重下，普通重试保留文件。 */
+    fun retry(task: Download) {
+        start(listOf(task), restart = task.error == R.string.changed)
+    }
+
+    /** 一次仅恢复当前来源下已暂停的任务，版本冲突、其他账号和失败项不自动重试。 */
+    fun resumeAll() {
+        start(downloads.filter { it.error == R.string.download_paused && matches(it) }, restart = false)
+    }
+
+    /** 下载页只在任务状态变化后读取分区容量，不跟随每次写入刷新。 */
+    suspend fun freeSpace(): Long = withContext(Dispatchers.IO) { downloader.available() }
+
+    /** 只检查用户当前打开的详情或管理清单，关闭页面时终止余下的文件检查。 */
+    suspend fun inspectCopies(copies: List<Video>): Map<Uri, CopyCheck> = withContext(Dispatchers.IO) {
+        copies.associate { video ->
+            ensureActive()
+            video.uri to library.inspect(video)
+        }
+    }
+
+    /** 只接受片库中仍存在的下载副本，跨页和旋转不打断已经确认的清理。 */
+    fun removeCopies(selected: List<Video>) {
+        if (removing || restoring || running || fetchingCaptions) {
+            return
+        }
+        val keys = selected.map { it.uri }.toSet()
+        val copies = app.videos.filter { it.downloaded && it.uri in keys }
+        if (copies.isEmpty()) {
+            return
+        }
+        removing = true
+        removeFailed = false
+        scope.launch {
+            try {
+                for (video in copies) {
+                    try {
+                        library.forget(video)
+                        if (captionStatus?.uri == video.uri) {
+                            captionStatus = null
+                        }
+                    } catch (_: IOException) {
+                        removeFailed = true
+                    }
+                }
+            } finally {
+                refresh()
+                removing = false
+            }
+        }
+    }
+
+    /** 在设备上核对来源，不为检查字幕资格访问服务端。 */
+    fun canFetchCaptions(video: Video): Boolean {
+        val identity = owner ?: return false
+        return mediaServer && !offline && library.copyKey(video, identity) != null
+    }
+
+    /** 解析已下载的精确版本，只请求字幕候选，不打开视频流。 */
+    fun fetchCaptions(video: Video) {
+        val connection = session ?: return
+        val identity = owner ?: return
+        val key = library.copyKey(video, identity) ?: return
+        if (!mediaServer || offline || removing || restoring || captionJob?.isCompleted == false) {
+            return
+        }
+        captionStatus = CaptionStatus(video.uri, R.string.fetching_subtitles)
+        captionJob = scope.launch {
+            val label = try {
+                val network = downloader.transport.wifi()
+                val source = connection.transfer(key.item, key.version)
+                if ("${source.server}\u0000${source.account}" != identity) {
+                    throw DownloadError(R.string.wrong_account)
+                }
+                if (source.captions.isEmpty()) {
+                    R.string.subtitles_missing
+                } else {
+                    val count = withContext(Dispatchers.IO) {
+                        downloader.transport.withClient(network) { client ->
+                            library.captions.fetch(key.id, source, client)
+                        }
+                    }
+                    if (count > 0) { R.string.subtitles_saved } else { R.string.subtitles_failed }
+                }
+            } catch (failure: DownloadError) {
+                failure.label
+            } catch (failure: MediaException) {
+                failure.label()
+            } catch (_: IOException) {
+                R.string.subtitles_failed
+            } catch (_: SecurityException) {
+                R.string.local_permission
+            }
+            ensureActive()
+            captionStatus = CaptionStatus(video.uri, label)
+        }
+    }
+
+    /** 已暂停的任务只在用户确认后清除，失败保留记录。 */
+    fun discard(task: Download) {
+        if (running || restoring) {
+            return
+        }
+        restoring = true
+        scope.launch {
+            try {
+                downloader.discard(task.id)
+                downloads = downloads.filterNot { it.id == task.id }
+            } catch (_: IOException) {
+                update(task.copy(error = R.string.delete_failed))
+            } finally {
+                restoring = false
+            }
+        }
+    }
+
+    /** 活动任务排在最前，其他已暂停任务保持原顺序。 */
+    private fun update(task: Download) {
+        downloads = listOf(task) + downloads.filterNot { it.id == task.id }
+    }
+
+    /** 下载前重新解析所选版本；认证请求仅在本次传输调用栈内存活。 */
+    private fun start(tasks: List<Download>, restart: Boolean) {
+        val connection = session ?: return
+        val identity = owner ?: return
+        if (offline || removing || tasks.isEmpty() || running || restoring || !tasks.all(::matches)) {
+            return
+        }
+        val ids = tasks.map { it.id }.toSet()
+        downloads = tasks.map { it.copy(error = R.string.queued) } + downloads.filterNot { it.id in ids }
+        var current = tasks.first().copy(error = null)
+        update(current)
+        transfer = scope.launch {
+            try {
+                downloader.save(tasks, downloads)
+                val network = downloader.transport.wifi()
+                val system = TransferSlot(app, network)
+                slot = system
+                system.acquire()
+                for ((index, task) in tasks.withIndex()) {
+                    ensureActive()
+                    current = task.copy(received = if (restart) { 0 } else { task.received }, error = null)
+                    update(current)
+                    if (downloader.transport.wifi() != network) {
+                        throw DownloadError(R.string.need_wifi)
+                    }
+                    val poster = posters.get(connection, identity, task.item, task.info.tag, network)
+                    if (downloader.transport.wifi() != network) {
+                        throw DownloadError(R.string.need_wifi)
+                    }
+                    val source = connection.transfer(task.item, task.version.id)
+                    val file = downloader.receive(source, task, network, restart) { bytes, length ->
+                        current = current.copy(received = bytes, total = length)
+                        update(current)
+                        system.progress((index * 100 + current.percent) / tasks.size)
+                    }
+                    withContext(NonCancellable) {
+                        library.downloaded(file, task, poster)
+                        downloader.clear(task.id)
+                        refresh()
+                        downloads = downloads.filterNot { it.id == task.id }
+                    }
+                }
+            } catch (failure: MediaException) {
+                ensureActive()
+                update(current.copy(error = failure.label()))
+            } catch (failure: DownloadError) {
+                ensureActive()
+                update(current.copy(error = failure.label))
+            } catch (_: IOException) {
+                ensureActive()
+                update(current.copy(error = R.string.download_failed))
+            } catch (_: SecurityException) {
+                update(current.copy(error = R.string.local_permission))
+            } finally {
+                slot?.finish()
+                slot = null
+                withContext(NonCancellable) {
+                    if (downloads.any { it.id == current.id && it.error == null }) {
+                        val paused = withContext(Dispatchers.IO) { downloader.paused(current) }
+                        update(paused)
+                    }
+                    downloads = downloads.map {
+                        if (it.error == R.string.queued) { it.copy(error = R.string.download_paused) } else { it }
+                    }
+                    app.releaseIfIdle()
+                }
+            }
+        }
+    }
+
+    /** 暂停保留已落盘的部分，等旧任务关闭输出流后才能继续。 */
+    fun pause() {
+        transfer?.cancel()
+    }
+
+    /** 清空内存会话，不影响任何已完成的本地副本。 */
+    fun disconnect() {
+        query?.cancel()
+        captionJob?.cancel()
+        captionStatus = null
+        transfer?.cancel()
+        posterJobs.toList().forEach { it.cancel() }
+        session?.close()
+        session = null
+        provider = null
+        posters.clear()
+        path = emptyList()
+        error = null
+        editions = null
+        batch = null
+        owner = null
+        syncRemaining = null
+    }
+}
+
+/** 不把服务端响应、地址或令牌放入可见的错误信息。 */
+private fun MediaException.label(): Int = when (this) {
+    is MediaException.Auth -> R.string.auth_failed
+    is MediaException.Missing -> R.string.wrong_version
+    is MediaException.Invalid -> R.string.secure_address
+    else -> R.string.network_failed
+}

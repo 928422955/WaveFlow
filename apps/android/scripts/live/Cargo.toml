@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "waveflow-android-live"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "android_fn"
+path = "android_fn.rs"
+
+[target.'cfg(windows)'.dev-dependencies]
+waveflow-core = { path = "../../../../crates/waveflow-core" }
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

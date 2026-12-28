@@ -1,0 +1,96 @@
+package dev.waveflow.android
+
+import android.net.ConnectivityManager
+import android.os.ParcelFileDescriptor
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import uniffi.waveflow_mobile.Original
+
+@SdkSuppress(minSdkVersion = 37, maxSdkVersion = 37)
+class PlaybackTracksTest {
+    @get:Rule
+    val screen = createAndroidComposeRule<MainActivity>()
+
+    private val app get() = screen.activity.application as WaveFlowApp
+
+    /** 每次从详情重建播放器，不沿用上一次播放会话的内存轨道列表。 */
+    private fun openTracks() {
+        val start = hasText(app.getString(R.string.play)) or hasText(app.getString(R.string.resume)) or
+            hasText(app.getString(R.string.replay))
+        screen.onNode(start).performClick()
+        screen.waitUntil(10_000) {
+            screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        screen.onNodeWithContentDescription(app.getString(R.string.tracks)).performClick()
+    }
+
+    /** 关闭轨道面板再退出播放，回到同一份临时副本的详情页。 */
+    private fun leavePlayer() {
+        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performClick()
+        screen.onNodeWithContentDescription(app.getString(R.string.back)).performClick()
+    }
+
+    /** 离线切到第二条音轨和字幕，重开后再单独关闭字幕，确认音轨选择不受影响。 */
+    @Test
+    fun restoreExplicitChoices() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("tracks") == "true")
+        assertNull(app.getSystemService(ConnectivityManager::class.java).activeNetwork)
+        screen.waitUntil(8_000) { !app.source.restoring }
+        val id = UUID.randomUUID().toString()
+        val file = File(app.filesDir, "downloads/$id")
+        val title = "Tracks ${id.take(8)}"
+        val task = Download(id, "video:$id", title, Original("hd", "HD", null, 0, null))
+        try {
+            file.parentFile?.mkdirs()
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            val fixture = automation.executeShellCommand("cat /sdcard/Download/WaveFlow-Tracks.mkv")
+            ParcelFileDescriptor.AutoCloseInputStream(fixture).use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
+            }
+            assertTrue(file.length() > 0)
+            runBlocking { app.library.downloaded(file, task) }
+            screen.runOnIdle { app.refresh() }
+            screen.onNodeWithText(app.getString(R.string.library)).performClick()
+            screen.onNodeWithText(title).performClick()
+            openTracks()
+            screen.onNodeWithText("Chinese", substring = true).performClick().assertIsSelected()
+            screen.onNodeWithText(app.getString(R.string.audio)).performClick()
+            screen.onNodeWithText("jpn").performClick().assertIsSelected()
+            leavePlayer()
+            openTracks()
+            screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
+            screen.onNodeWithText(app.getString(R.string.sub_off)).performClick().assertIsSelected()
+            screen.onNodeWithText(app.getString(R.string.audio)).performClick()
+            screen.onNodeWithText("jpn").assertIsSelected()
+            leavePlayer()
+            openTracks()
+            screen.onNodeWithText(app.getString(R.string.sub_off)).assertIsSelected()
+            screen.onNodeWithText(app.getString(R.string.audio)).performClick()
+            screen.onNodeWithText("jpn").assertIsSelected()
+            leavePlayer()
+            assertNull(app.getSystemService(ConnectivityManager::class.java).activeNetwork)
+        } finally {
+            val copy = app.library.videos().find { it.uri.lastPathSegment == id }
+            if (copy != null) {
+                runBlocking { app.library.forget(copy) }
+            } else {
+                file.delete()
+            }
+        }
+    }
+}

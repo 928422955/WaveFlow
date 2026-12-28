@@ -1,0 +1,165 @@
+# WaveFlow Android 技术方案
+
+首期按一个出行场景验收：在家从飞牛选几集，锁屏下载；出门开飞行模式，重启应用，从首页续播、选集、切字幕。只下载了前三集时，第三集结束后停止，不连 NAS 找第四集。回家后再合并观看记录。
+
+Android 与 PC 端使用相同的来源分组：媒体服务器（飞牛影视、Emby、Jellyfin）和文件与网络（本机文件、WebDAV、HTTP 直链）。本机文件通过系统选择器导入。网络来源复用 Rust 核心，当前一次连接一个来源，支持浏览和下载到本机后播放；WebDAV 和直链没有服务器进度同步。
+
+首页可以横滑切换续播影片。点海报打开详情，长按海报或搜索结果可播放、收藏和查看详情。下载后返回资料库，点提示里的「查看」打开设置。设置里的下载队列可折叠，断开连接的历史任务默认收起。
+
+## 在手机下载原片
+
+1. 点右上角「＋」添加媒体，或从「设置 → 媒体源」进入。媒体服务器需要地址和账户，WebDAV 可匿名使用，直链只需填写文件地址。默认仅允许 HTTPS，不支持带查询串、片段或内嵌账号密码的地址。Android 17 首次联网时申请本地网络权限。凭据只留在当前会话。调试包额外允许模拟器 `127.0.0.1` 和 `10.0.2.2` 的 HTTP 测试接口。
+2. 在媒体服务器海报墙可按片名、年份、类型组合筛选，不向服务器发送搜索词。电影或单集可直接选版本。剧集进入季目录后点「选择剧集」，可多选或全选，多版本的集需要明确指定原片。服务器未提供大小时，点「通过 Wi-Fi 查询大小」，按单字节区间响应的总长估算容量。整季只查询已选的版本。空间不足时无法开始，传输前按实际响应长度再次核对。
+3. 在非计费 Wi-Fi 上逐项下载，支持锁屏和通知栏暂停。Android 14 及以上使用用户发起的数据传输任务，旧版交给 WorkManager 前台 Worker。断网、切换网络或系统中止时保留断点，不自动切换蜂窝网络或回网自启。只对强 ETag、偏移和总长均匹配的文件续传，否则由用户确认重下。
+4. 重启后设置里的下载队列按实际落盘字节恢复进度，不自动连接服务器。用原账号重新连接同一服务，回到「设置」手动继续。文件校验完整并同步写盘后才更名、登记到片库。下载时保留可用的海报和简介，图片缺失时回退到本地取帧。删除下载副本保留本机断点，不删除 NAS 原片；移除导入的本机视频只解除文件授权。
+5. 默认尝试保存同版本的外挂文字字幕，可在下载前关闭。目前处理前 8 条 SRT、ASS、VTT 文字轨，每条最多 4 MiB，合计最多 8 MiB。下载失败不阻断视频。离线详情只列同一来源、账号和季的已下载集，播放器只允许切到紧邻的下一集；缺集不跳集、不回源。
+6. 离线播放只在本机写进度。重新登录后，在来源根目录手动点「同步观看进度」。仅对当前账号同一原片核对下载时与最新服务器记录，确认远端未变化、时长相符且有播放会话才写回。回读确认后才清除待同步标记。冲突、基线未知或无法验证会保留本机记录。兼容接口不提供原子比较写入，核对与写入之间仍可能有其他设备同时提交。
+
+### 出门前检查下载
+
+- **补下载字幕**：连接原来的媒体服务器账号，在已下载影片的详情页点「补下载字幕」。仅在非计费 Wi-Fi 上解析同一版本并下载外挂文字字幕，不重新下载视频。没有字幕、响应异常或校验失败时保留原有字幕。播放器按影片记住手动选择的音轨、字幕和关闭字幕的设置；原轨道不匹配时沿用播放器默认值。
+- **离线模式**：点右上角设置按钮打开单行开关。应用会断开当前来源，暂停下载并保留断点。重启后保持离线，仍可导入、搜索和播放本机视频。关闭后不会自动登录、续传或同步。
+- **下载管理**：资料库海报的绿色勾标出已下载的副本，也可以按「已下载」筛选。设置页显示已下载原片大小、未完成任务占用和分区可用空间。点「下载管理」会在本机检查文件能否读取、长度是否与入库时一致，并列出已保存的外挂字幕数量。检查不解码整片，也不统计内嵌字幕。可勾选整季、单集或电影，确认后删除本机副本、配套字幕和封面，保留播放断点。不删除 NAS 原片或本机导入的视频。
+
+当前任务元数据和片库索引保存在应用私有目录，未完成文件以 `.part` 结尾。后台任务只持有随机标识，应用进程被杀后需重新登录，不保存请求和认证头。下文工程基线包含计划中的选型，不代表已全部集成。
+
+## 安装和更新测试版
+
+1. 从 [Android Preview](https://github.com/928422955/WaveFlow/releases/tag/android-preview) 下载最新编号的 APK，支持 ARM64 手机和 x86_64 模拟器。测试版包名为 `dev.waveflow.android.preview`，与正式版、调试版分开安装，片库也不互通。
+2. 在非计费 Wi-Fi 下打开「设置 → 检查更新」。发现新版后可查看版本号、大小和更新说明，再决定是否下载。可随时取消。离线模式隐藏更新入口，不会在后台检查版本。
+3. 下载完成后点「安装新版」。第一次安装需要在系统设置里允许 WaveFlow Preview 安装应用，返回后由系统确认覆盖安装。不要先卸载，卸载会清除本机下载。
+
+这是完整签名 APK 升级，能一起更新界面、Rust 协议和播放器，不会在后台替换运行中的代码。只读取固定 GitHub 预发布的 `update.json` 和对应编号安装包，不发送媒体源账号或片库数据。校验包长、SHA-256、应用签名、包名与版本号后才允许安装。正式版和调试版不申请安装权限。
+
+## 持续集成
+
+纯 Kotlin/JVM 模块 `:core:offline` 判断播放来源、下载网络限制和续传响应是否可信，不负责发起请求或播放。接入下载器时必须先确认文件可读、限制实际写入长度并核对落盘结果。
+
+在 `apps/android` 中，Windows 用 `.\gradlew.bat :core:offline:build`，Linux 用 `bash gradlew :core:offline:build`。首次执行需要下载固定版本的 Gradle 和 Maven 依赖。单测报告位于 `core/offline/build/reports/tests/test/index.html`。
+
+[Android 工作流](../../.github/workflows/android.yml) 在安卓目录、共用来源协议或工作流变化时执行，也可在 Actions 手动触发。构建只依赖安卓项目和 `crates/waveflow-core/src/sources.rs`，不编译桌面端。检查 Gradle Wrapper、Kotlin 和 Rust 单测、Lint、调试包、设备测试包、Preview 包、16 KB ZIP 对齐与双架构原生库。设备测试在本地 Android 17 模拟器执行。
+
+PR 只做验证并上传调试包。主仓库 main 验证通过后，独立作业签名并发布到 `android-preview` 预发布，保留最近三个安装包，不替换桌面端的 Latest。版本号为工作流运行编号 × 100 + 尝试次数。发布前编辑 `preview-notes.json`，每种语言提供 1 至 5 条短说明。
+
+本地运行 `.\gradlew.bat :app:assemblePreview -PpreviewCode=3` 后执行 `.\scripts\sign-preview.ps1`。签名文件与受 Windows DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`。仅首次建立独立测试通道时才使用 `-Initialize -ConfigureGitHub` 初始化并设置 Actions Secret `ANDROID_PREVIEW_SIGNING`。后续必须复用同一密钥，不能用调试签名替代。
+
+## 本机复跑
+
+在 `apps/android` 的 PowerShell 中执行。下列路径适用于当前 Windows 开发机，不修改其他项目的系统配置。
+
+```powershell
+$env:ANDROID_HOME = 'E:\Android\Sdk'
+$env:ANDROID_USER_HOME = 'E:\Android\User'
+$env:ANDROID_AVD_HOME = 'E:\Android\Avd'
+$env:GRADLE_USER_HOME = 'E:\Android\Gradle'
+$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
+$env:Path = "$env:ANDROID_HOME\platform-tools;$env:ANDROID_HOME\emulator;E:\Android\NativeBuild\bin;$env:Path"
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk --version 4.1.2 --locked
+cargo test --manifest-path native/Cargo.toml --locked --lib
+.\gradlew.bat :core:offline:build :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+adb -s emulator-5572 install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+如需启动已创建的模拟器，在执行安装命令前使用 `emulator -list-avds` 确认名称，再用 `emulator -avd WaveFlow_API37 -port 5572 -no-window -no-snapshot -gpu swiftshader -memory 4096 -cores 4` 启动，等设备开机。设备回归只对专用英文模拟器执行，不操作实体手机。
+
+1. 准备一分钟的 H.264 文件 `WaveFlow-fixture.mp4`，通过 `adb -s emulator-5572 push WaveFlow-fixture.mp4 /sdcard/Download/` 发送到模拟器。首次用系统选片器打开它，在中段暂停并返回首页。
+2. 在模拟器上开启飞行模式并关闭 Wi-Fi。执行 `.\scripts\check-offline.ps1 -Device emulator-5572`。脚本检查最近文件名、暂停跳转、主动回退、强停冷启动与续播后时钟前进。脚本不修改网络状态，结束后手动恢复网络。该检查不涉及 NAS。
+3. 调试 APK 包含 arm64-v8a 与 x86_64。联调使用 Maven Central 上的 `dev.jdtech.mpv:libmpv:1.1.0`（AAR SHA-256：`20fd972e70d8e73bf8900d911f3ae0eeae354606baeb0fe58caa1a6380e196aa`）。发布前单独核对原生构建来源、依赖许可和源码交付，不能把当前调试包当正式发行包。
+
+### 模拟器下载回归
+
+专用 API 37 模拟器连接非计费 Wi-Fi 后执行。测试通过 Compose 操作登录、目录、原片选择和暂停。进程内 MockWebServer 只监听模拟器回环地址，覆盖服务端返回整片而非续传、明确重下、页面重建、换账号拦截、同账号续传和逐字节核对。无需真实账号，测试结束关闭回环桩。
+
+```powershell
+adb -s emulator-5572 install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s emulator-5572 shell pm grant dev.waveflow.android.debug android.permission.ACCESS_LOCAL_NETWORK
+adb -s emulator-5572 shell pm grant dev.waveflow.android.debug android.permission.POST_NOTIFICATIONS
+adb -s emulator-5572 shell am instrument -w -e fixture true -e class dev.waveflow.android.FnDownloadTest dev.waveflow.android.debug.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+省略 `-e fixture true` 使用内存测试数据并删除测试副本。加上该参数会读取上述一分钟样片并保留下载副本。打开飞行模式、关闭 Wi-Fi 后运行 `.\scripts\check-offline.ps1 -Device emulator-5572 -Downloaded`，从资料库的「已下载」筛选打开 `Offline sample 数字`，再强停后从首页断点续播。结束后恢复网络，可从影片详情删除测试副本。
+
+### 出行场景回归
+
+当前设备测试只使用 Android 17（API 37）专用模拟器，不改变应用的最低兼容版本。安装应用和设备测试包，准备一分钟样片，模拟器使用英文界面、无锁屏密码、非计费 Wi-Fi 和模拟蜂窝网络。运行 `.\scripts\check-journey.ps1 -Device emulator-5572`。脚本会切换模拟器网络和屏幕状态，结束时恢复 Wi-Fi、关闭飞行模式并唤醒屏幕。
+
+- 中断阶段在下载写入部分数据后直接强停，第二个进程重新连接相同来源，校验 Range、If-Range、实际偏移与完整内容。额外验证更名前强停只能恢复有写盘完成标记的临时文件。加 `-RecoveryOnly` 可单独执行。
+- 在线阶段先验证 Emby、Jellyfin、WebDAV、HTTP 直链的目录和文件下载，再检查飞牛海报和目录筛选、锁屏持续写入、通知、切到蜂窝后手动重试也不传输、版本变更、超大原片、下载中开启离线模式、重新登录及文件一致性。再选取同季第 1、2、4 集，指定第 2 集的另一版本，验证单独补字幕不增加视频请求、字幕失败保留旧文件、缺集停止、远端冲突拦截和完播写回。
+- 打开离线模式后强停，再开启飞行模式。新进程不启动接口桩，检查离线开关仍然生效。首页按第 1 集断点续播，切换到第 2 集并核对已自动选中补下的字幕，播完后确认没有跳到第 4 集。最后用管理页按季删除本次测试副本，核对播放断点和其他片库条目没有被删除。
+- 如果模拟器有 `/sdcard/Download/WaveFlow-Tracks.mkv`，还会在飞行模式下重建播放器，检查音轨和字幕的独立记忆。该一分钟样片包含英语、日语两条音轨和标题为 English、Chinese 的两条内嵌文字字幕。测试使用应用内临时副本，不修改原样片。
+
+### 真实飞牛原片测试
+
+只在用户明确授权后手动运行。Windows 上需有且只有一个已授权的 WaveFlow 飞牛来源，Android 17 专用模拟器已安装当前调试包和测试包，具备本地网络权限、非计费 Wi-Fi 和至少 2 GiB 可用空间。测试期间不要同时运行设备回归。以下命令从仓库根目录执行：
+
+```powershell
+$env:WAVEFLOW_ANDROID_LIVE = '1'
+try {
+    cargo test --manifest-path apps/android/scripts/live/Cargo.toml --test android_fn android_original -- --ignored --exact --nocapture
+} finally {
+    Remove-Item Env:WAVEFLOW_ANDROID_LIVE -ErrorAction SilentlyContinue
+}
+```
+
+测试从首个目录的有限候选中选择一份不超过 2 GiB 的原片。Windows 使用现有来源读取片库并通过仅绑定本机的单片转发器传输，不向模拟器提供账号或 NAS 令牌。Android 通过直链来源解析文件，查询大小、完整下载、核对长度并入库，在模拟器飞行模式且 Wi-Fi 已关闭时重建页面，打开本地副本并验证播放进度。最后清理本次临时副本并恢复网络。该测试不验证 Android 直接登录，不上报观看进度，也不随源码监听自动执行。
+
+实测注意：飞牛兼容接口的影片详情可能没有文件大小，HEAD 请求也可能返回网页的大小。容量查询只接受明确匹配 `bytes 0-0/总长` 的单字节媒体响应，其他情况保持未知。支持 Range 不等于能安全续传；缺少强 ETag 时，暂停后的残片不能直接追加。
+
+### 持续检查
+
+准备好 API 37 模拟器、样片和上述权限后，在配置好开发环境的 PowerShell 中运行 `.\scripts\watch-android.ps1`。启动时先检查一次，此后只在 Android 源码、构建定义、回归脚本或共享来源代码变化后运行。连续保存会合并，构建失败不安装应用。仅操作 `emulator-5572` 上的 `WaveFlow_API37`，不启动其他设备。
+
+在另一个终端执行 `.\scripts\watch-android.ps1 -Status` 查看阶段。失败摘要位于 `.gradle/local-check/failure.txt`，下一次通过即清除。用 `.\scripts\watch-android.ps1 -Stop` 停止监听；已开始的设备回归会先恢复网络。本脚本不注册系统服务或开机任务。
+
+## 工程基线
+
+| 范围 | 选型 | 使用边界 |
+| --- | --- | --- |
+| 工程 | 同仓库独立 Gradle 工程，Kotlin DSL、Version Catalog、Wrapper | 包名拟用 `dev.waveflow.android`，调试包加 `.debug`。不让桌面构建依赖 Android SDK |
+| 系统 | 建议最低 Android 10（API 29），compile / target 37 | 先核对首测手机系统和 ABI；最低版本是维护范围选择，不是内核限制 |
+| 工具链 | AGP 9.4.0、Gradle 9.6.0、JVM 字节码 17、NDK 28.2.13676358 | 采用 AGP 内置 Kotlin，Compose 编译器与实际 Kotlin 版本一致；Compose BOM 2026.09.00。首次构建再核验插件组合，禁用动态版本 |
+| 界面 | 单 Activity、Jetpack Compose、Navigation 3、Material 3 基础控件、Coil 3 | 自定义色彩、字级、动效；海报按显示尺寸加载；不同页签独立保留位置。简中、繁中、英语使用 Android 字符串资源 |
+| 状态 | MVVM、单向数据流、ViewModel、StateFlow、协程、Hilt + KSP | 页面只订阅状态和发出意图；下载任务和播放会话不由 Composable 持有 |
+| 共享业务 | Rust + Tokio + reqwest、SQLite / rusqlite、UniFFI Kotlin 绑定 | 复用媒体源、版本解析、字幕检索、元数据和进度规则。FFI 只传结构化数据、文件标识、状态和取消信号，不传视频流 |
+| Android 存储 | Room、DataStore、Android Keystore | Room 只管下载队列与离线清单，单独文件，不与 Rust 共写表。DataStore 存非敏感偏好；密钥留在 Keystore，用于加密保存凭据 |
+| 播放 | 单一 libmpv + FFmpeg + libass，JNI、SurfaceView、MediaCodec | Compose 覆盖控制层；硬解不可用时同一内核软解。音频焦点、耳机和系统媒体控制交给 Android；不引入第二套播放器 |
+| 下载 | JobScheduler UIDT（API 34+） / WorkManager 前台 Worker（API 29–33） | Kotlin 调度和通知，OkHttp 绑定获准的 Network 流式写文件。Rust 按任务实时解析来源、精确版本及授权，不重复实现飞牛协议 |
+| 验证 | Kotlin/JVM 单测、Rust 单测、Compose UI Test、ADB、Logcat、Perfetto | CI 先覆盖不依赖设备的离线规则，设备验证在本地按需执行。自动化以语义节点、播放时钟、文件和请求记录为准。仅记录异常，不落令牌、完整媒体地址和敏感文件名 |
+
+## 如何接入现有代码
+
+1. 首先隔离 [Catalog 的 Windows 凭据操作](../../crates/waveflow-core/src/catalog.rs)，一起处理 metadata 和 subtitles 对 keyring 的直接引用。桌面仍用系统凭据库。Android 由原生层提供凭据；读不到时要求重登，不退回明文。
+2. 从 [来源协议](../../crates/waveflow-core/src/sources.rs) 提取可移植接口。现有播放器可以回退到首个可用版本，下载不能这么做：所选版本消失必须暂停确认。现有网络目标是 reqwest 请求构建器，不能直接经 UniFFI 返回；向传输层提供仅在内存中使用的同源请求参数。不让页面、通知或任务表持有认证材料。
+3. 将 [桌面进度队列](../desktop/src-tauri/src/progress.rs) 中与 Tauri 无关的冲突判定抽到共享层。进度和待同步事件由 Rust 管理。以来源、账号、条目、文件版本定位；本地没有稳定解码时钟时不写回。回网先比对离线前的服务器快照，远端未变才补写；有冲突或基线未知就保留本机断点，不自动覆盖远端。不能取最大秒数代替判断。
+4. Android 另建播放适配层，不搬 Windows 窗口句柄。旋转时重绑 Surface，不重建整场播放；后台按策略暂停并保存断点。用 Android 文件选择器打开本机视频，处理 URI 授权与文件描述符生命周期，不索要全部文件访问权。
+5. 在 Linux 独立构建固定版本的 libmpv 及依赖，记录源码版本、编译选项、许可证和校验值；Windows 侧 Gradle 打包。Rust 另用 cargo-ndk 构建。两条链路均提供 x86_64 和 arm64-v8a，逐个检查原生库及 APK 的 16 KB 对齐。调试包可用 x86_64，首发 APK 只带 arm64-v8a。
+
+## 离线和流量规则
+
+- **下载前**：电影选现有原片版本，剧集支持单集、多选、整季。展示已知大小、可用空间和所选字幕；未知大小明确提示，传输中再次检查空间。不把文件版本包装成任意码率的转码档位。
+- **传输中**：默认仅允许非计费 Wi-Fi；区分“没连 Wi-Fi”“连了 Wi-Fi 但 NAS 不通”“权限被拒”。按系统任务指定的网络绑定连接，网络变化立即暂停并禁止请求重试转到蜂窝。下载与在线播放分别授权，后台不得替用户同意。Android 17 上访问局域网时按需申请权限，拒绝也能打开本地片库。
+- **中断后**：任务按文件落盘，保存已确认的字节数和可靠版本校验标记。参考 [relay 的保护逻辑](../../crates/waveflow-core/src/relay.rs)，使用 Range、If-Range，校验 206、区间起点、总长和强 ETag。没有可靠校验、版本变化或返回整文件时不拼接，提示重新下载。进程被杀后核对临时文件，用户主动停止则不自动重启。
+- **完成时**：写入应用持久目录中的临时文件，完整性检查通过后同卷更名，最后登记可用状态。视频、海报、简介、季集关系与选定外挂字幕独立记状态；字幕失败可单独补下。清图片缓存不删下载；下载排除系统备份，卸载会删除。只删除下载时保留观看记录。
+- **离线时**：已完成且可读的同版本本地文件优先，先出本地页面，不等登录、DNS 或 NAS 探测。离线模式不拉远端图片、字幕或进度。文件丢失、损坏、下载未完成、下一集未下载都不自动改播网络版本。删除来源前明确告知本地副本如何处理，不能混入其他账号。
+
+## 首批画板
+
+按“首页 → 剧集详情 → 多选下载 → 下载管理 → 断网重启 → 横屏续播”串联。深色优先，续播用宽剧照，片库用海报。底栏只保留首页、资料库和搜索。首页使用可滑动的续播封面与片架，下载状态和播放进度分开显示。媒体源、离线开关、下载管理与队列在右上角设置中。
+
+补充电影详情、添加媒体、资料库筛选、字幕与音轨面板。重点补画空间不足、等待 Wi-Fi、网络权限拒绝、字幕缺失、下一集未下载。仅用 Pencil MCP 生成画板，参考图不作为客户端资源。
+
+## 调试顺序
+
+| 阶段 | 具体通过标准 |
+| --- | --- |
+| 工程预检 | Android SDK、NDK、Rust 双目标和模拟器加速均可用。先用最小播放器打开本机短片，确认首帧、声音、字幕和旋转后恢复，再接完整片库 |
+| 主模拟器 | API 37 x86_64。验证局域网授权/拒绝、导航回退、下载通知、暂停续传、进程重启、磁盘不足与离线冷启动。用可控来源核对离线请求为零 |
+| ARM64 真机 | 检查 HEVC Main 10、4K 丢帧、HDR 显示、ASS 同步、蓝牙、发热与功耗。锁屏下载中断开 Wi-Fi，确认无蜂窝续传；飞行模式重启再播，验证切集与字幕 |
+| 飞牛联调 | 先只读确认版本、大小、Range、ETag 和字幕；经允许后用专用条目验证回网同步、双端冲突、重看和完播。模拟器不能替代真实设备硬解、厂商后台限制或实际流量核对 |
+
+## 依据
+
+- [Android 构建工具兼容表](https://developer.android.com/build/releases/agp-9-4-0-release-notes)、[Compose BOM](https://developer.android.com/develop/ui/compose/bom)、[Navigation 3](https://developer.android.com/guide/navigation/navigation-3)
+- [后台大文件传输](https://developer.android.com/develop/background-work/background-tasks/uidt)、[网络状态](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)、[局域网权限](https://developer.android.com/privacy-and-security/local-network-permission)
+- [UniFFI](https://mozilla.github.io/uniffi-rs/latest/)、[mpv-android 原生构建说明](https://github.com/mpv-android/mpv-android/blob/master/buildscripts/README.md)、[16 KB 兼容](https://developer.android.com/guide/practices/page-sizes)、[模拟器加速](https://developer.android.com/studio/run/emulator-acceleration)

@@ -1,0 +1,463 @@
+package dev.waveflow.android
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.waveflow.offline.StorageEstimate
+import dev.waveflow.offline.estimateStorage
+
+/** 只在用户选择下载时申请通知权限，拒绝后仍允许在应用内查看进度。 */
+@Composable
+private fun rememberDownloadAction(): (() -> Unit) -> Unit {
+    val context = LocalContext.current
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        val action = pending
+        pending = null
+        action?.invoke()
+    }
+    return { action ->
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pending = action
+            launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            action()
+        }
+    }
+}
+
+/** 服务端内容只在用户进入来源后请求，不进入离线首页的加载流程。 */
+@Composable
+internal fun MediaSourceScreen(source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit) {
+    val type = source.provider ?: return
+    val folder = source.folder
+    val begin = rememberDownloadAction()
+    val editions = source.editions
+    val batch = source.batch
+    var choosing by remember(folder) { mutableStateOf(false) }
+    var selection by remember(folder) { mutableStateOf(emptySet<String>()) }
+    val back = {
+        if (choosing && batch == null && !source.loading) {
+            choosing = false
+        } else {
+            source.back(exit)
+        }
+    }
+    val title = editions?.video?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
+    BackHandler(onBack = back)
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundIcon(R.drawable.ic_back, R.string.back, click = back)
+            Text(
+                title, Modifier.weight(1f).padding(horizontal = 8.dp), Color.White, fontSize = 22.sp,
+                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (folder != null && !source.running) {
+                TextButton(onClick = { source.disconnect(); exit() }, enabled = !source.loading) {
+                    Text(stringResource(R.string.disconnect))
+                }
+            }
+            if (source.downloads.isNotEmpty()) {
+                RoundIcon(R.drawable.ic_download, R.string.downloads, click = downloads)
+            }
+        }
+        if (source.loading) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        source.error?.let {
+            Text(stringResource(it), Modifier.padding(horizontal = 20.dp), MaterialTheme.colorScheme.error)
+        }
+        if (folder?.key == "") {
+            val remaining = source.syncRemaining
+            val count = source.pendingCount()
+            if (count > 0) {
+                TextButton(onClick = source::syncProgress, enabled = !source.loading && !source.running) {
+                    Text(stringResource(R.string.sync_progress, count))
+                }
+            }
+            if (remaining != null && remaining == count) {
+                val label = if (remaining > 0) {
+                    stringResource(R.string.sync_local, remaining)
+                } else {
+                    stringResource(R.string.sync_done)
+                }
+                Text(label, Modifier.padding(horizontal = 20.dp), Muted)
+            }
+        }
+        when {
+            folder == null -> SourceLogin(source, type)
+            batch != null -> BatchVersions(source, batch) { choices ->
+                begin {
+                    source.selectBatch(choices)
+                    queued()
+                }
+            }
+            editions != null -> {
+                LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item { SourcePreview(source, editions.video) }
+                    item {
+                        if (source.mediaServer) {
+                            Text(stringResource(R.string.originals), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        }
+                        if (source.running) {
+                            Text(stringResource(R.string.download_busy), color = Muted)
+                        }
+                        StorageOptions(source)
+                        if (editions.remaining.values.any { it == null }) {
+                            TextButton(onClick = { source.checkSizes() }, enabled = !source.loading && !source.running) {
+                                Text(stringResource(R.string.check_size))
+                            }
+                        }
+                    }
+                    items(editions.versions) { version ->
+                        val estimate = estimateStorage(listOf(editions.remaining[version.id]))
+                        val allowed = !source.loading && !source.running && !source.restoring && estimate.fits(source.available) &&
+                            (estimate.incomplete || estimate.knownBytes > 0)
+                        SourceRow(version.title, estimate.label(source.available), R.drawable.ic_download, allowed) {
+                            begin {
+                                source.select(version)
+                                queued()
+                            }
+                        }
+                    }
+                }
+            }
+            folder.entries.isEmpty() -> Text(stringResource(R.string.empty_server), Modifier.padding(20.dp), Muted)
+            folder.posters -> {
+                key(folder) { SourcePosters(source, folder) }
+            }
+            else -> key(folder) {
+                if (folder.episodes.isNotEmpty() && !source.running) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (choosing) {
+                            val all = selection.size == folder.episodes.size
+                            TextButton(onClick = {
+                                selection = if (all) { emptySet() } else { folder.episodes.map { it.key }.toSet() }
+                            }) { Text(stringResource(if (all) { R.string.clear } else { R.string.season_all })) }
+                            Button(
+                                onClick = { source.prepare(selection) },
+                                enabled = selection.isNotEmpty() && !source.loading && !source.restoring,
+                            ) { Text(stringResource(R.string.choose_versions, selection.size)) }
+                        } else {
+                            TextButton(onClick = { choosing = true }) { Text(stringResource(R.string.pick_episodes)) }
+                        }
+                    }
+                }
+                LazyColumn(
+                    state = folder.listState, contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(folder.entries, key = { it.key }) { entry ->
+                        val icon = if (entry.folder) { R.drawable.ic_library } else { R.drawable.ic_clapperboard }
+                        if (choosing && !entry.folder) {
+                            val checked = entry.key in selection
+                            ChoiceRow(entry.detail + "  " + entry.name, checked, !source.loading) {
+                                selection = if (checked) { selection - entry.key } else { selection + entry.key }
+                            }
+                        } else {
+                            SourceRow(entry.name, entry.detail, icon, !source.loading) { source.open(entry) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 单部和整季使用一致的容量提示，未知数据不按零字节显示。 */
+@Composable
+private fun StorageEstimate.label(available: Long): String {
+    val size = Formatter.formatFileSize(LocalContext.current, knownBytes)
+    return when {
+        !fits(available) -> stringResource(R.string.space_low)
+        incomplete && knownBytes == 0L -> stringResource(R.string.space_unknown)
+        incomplete -> stringResource(R.string.space_partial, size)
+        knownBytes == 0L -> stringResource(R.string.on_phone)
+        else -> stringResource(R.string.space_needed, size)
+    }
+}
+
+/** 字幕选项随本次任务保存，暂停恢复不受后续选片设置影响。 */
+@Composable
+private fun StorageOptions(source: MediaSource) {
+    val free = Formatter.formatFileSize(LocalContext.current, source.available)
+    Text(stringResource(R.string.space_free, free), Modifier.padding(vertical = 8.dp), Muted)
+    if (source.mediaServer) {
+        ChoiceRow(stringResource(R.string.include_captions), source.captions, true) { source.captions = !source.captions }
+    }
+}
+
+/** 单版本预选，多版本保留空选，用户确认前不自动替换文件。 */
+@Composable
+private fun BatchVersions(source: MediaSource, batch: List<Editions>, confirm: (Map<String, String>) -> Unit) {
+    var choices by remember(batch.map { it.video.key }) {
+        mutableStateOf(batch.mapNotNull { entry -> entry.versions.singleOrNull()?.let { entry.video.key to it.id } }.toMap())
+    }
+    val estimate = remember(choices, batch) {
+        estimateStorage(batch.filter { it.video.key in choices }.map { it.remaining[choices[it.video.key]] })
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Text(stringResource(R.string.select_version), color = Muted)
+                StorageOptions(source)
+            }
+            items(batch, key = { it.video.key }) { entry ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(entry.video.detail + "  " + entry.video.name, color = Color.White)
+                    for (version in entry.versions) {
+                        ChoiceRow(version.title, choices[entry.video.key] == version.id, !source.loading) {
+                            choices = choices + (entry.video.key to version.id)
+                        }
+                    }
+                }
+            }
+        }
+        if (choices.isNotEmpty()) {
+            Text(estimate.label(source.available), color = Muted, fontSize = 14.sp)
+            if (estimate.incomplete) {
+                TextButton(onClick = { source.checkSizes(choices) }, enabled = !source.loading) {
+                    Text(stringResource(R.string.check_size))
+                }
+            }
+        }
+        Button(
+            onClick = { confirm(choices) },
+            enabled = !source.loading && choices.size == batch.size && estimate.fits(source.available) &&
+                (estimate.incomplete || estimate.knownBytes > 0),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+        ) { Text(stringResource(R.string.batch_start, choices.size)) }
+    }
+}
+
+/** 整行响应选择，避免只能点到小复选框。 */
+@Composable
+private fun ChoiceRow(title: String, checked: Boolean, enabled: Boolean, click: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = click).padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Checkbox(checked, onCheckedChange = null, enabled = enabled)
+        Text(title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** 账号和密码只存在于当前表单，不进入可保存的 Compose 状态。 */
+@Composable
+private fun SourceLogin(source: MediaSource, type: Provider) {
+    var address by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var denied by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val connect = {
+        denied = false
+        source.connect(address, username, password)
+        password = ""
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) {
+            connect()
+        } else {
+            denied = true
+        }
+    }
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Icon(painterResource(type.icon), null, Modifier.size(48.dp), type.tint)
+        val direct = type == Provider.HTTP
+        val addressLabel = if (direct) { R.string.http_address } else { R.string.server_address }
+        OutlinedTextField(
+            address, { address = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
+            label = { Text(stringResource(addressLabel)) },
+            placeholder = { Text("https://nas.example.com") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        )
+        if (!direct) {
+            OutlinedTextField(
+                username, { username = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
+                label = { Text(stringResource(R.string.username)) },
+            )
+            OutlinedTextField(
+                password, { password = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
+                label = { Text(stringResource(R.string.password)) },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            )
+        }
+        if (denied) {
+            Text(stringResource(R.string.local_permission), color = MaterialTheme.colorScheme.error)
+        }
+        Button(
+            onClick = {
+                focus.clearFocus()
+                if (Build.VERSION.SDK_INT >= 37 &&
+                    context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                } else {
+                    connect()
+                }
+            },
+            enabled = !source.loading && address.isNotBlank() &&
+                (!type.mediaServer || (username.isNotBlank() && password.isNotEmpty())),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.connect), Modifier.padding(vertical = 6.dp))
+        }
+    }
+}
+
+/** 目录、影片和版本行共享点击区域，长片名最多两行。 */
+@Composable
+private fun SourceRow(title: String, detail: String, icon: Int, enabled: Boolean, select: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = select).padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(painterResource(icon), null, Modifier.size(24.dp), Orange)
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (detail.isNotBlank()) {
+                Text(detail, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(16.dp), Muted)
+    }
+}
+
+/** 重试和丢弃旧断点重下使用不同按钮文案，避免自动重复消耗流量。 */
+@Composable
+internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    val begin = rememberDownloadAction()
+    val matches = source.matches(task)
+    val idle = !source.running && !source.restoring && !source.removing
+    Column(
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(task.title, Modifier.weight(1f), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${task.percent}%", color = Orange)
+        }
+        if (task.error == null || task.percent > 0) {
+            LinearProgressIndicator(progress = { task.percent / 100f }, modifier = Modifier.fillMaxWidth())
+        }
+        if (task.error == R.string.queued) {
+            Text(stringResource(R.string.queued), color = Muted)
+            return@Column
+        }
+        val action = when (task.error) {
+            null -> R.string.pause_download
+            R.string.changed -> R.string.restart
+            R.string.download_paused -> R.string.download_continue
+            else -> R.string.retry
+        }
+        if (matches && task.error != null && task.error != R.string.download_paused) {
+            Text(stringResource(task.error), color = Muted, fontSize = 14.sp)
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val context = LocalContext.current
+            val received = Formatter.formatShortFileSize(context, task.received)
+            val size = task.total?.let { "$received / ${Formatter.formatShortFileSize(context, it)}" } ?: received
+            Text(size, Modifier.weight(1f), Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!source.offline) {
+                TextButton(
+                    enabled = task.error == null || idle,
+                    onClick = {
+                        when {
+                            task.error == null -> source.pause()
+                            matches -> begin { source.retry(task) }
+                            else -> connect()
+                        }
+                    },
+                ) {
+                    Text(stringResource(if (matches) { action } else { R.string.connect }))
+                }
+            }
+            if (task.error != null) {
+                RoundIcon(R.drawable.ic_trash, R.string.discard, idle) { confirm = true }
+            }
+        }
+        if (idle && matches && task.error == R.string.download_paused) {
+            val paused = source.downloads.filter { it.error == R.string.download_paused && source.matches(it) }
+            if (paused.size > 1 && paused.first().id == task.id) {
+                TextButton(onClick = { begin(source::resumeAll) }) { Text(stringResource(R.string.resume_all)) }
+            }
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(stringResource(R.string.discard_partial)) },
+            text = { Text(task.title) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = false
+                    source.discard(task)
+                }) { Text(stringResource(R.string.discard)) }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}
