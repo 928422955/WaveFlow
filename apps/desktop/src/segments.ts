@@ -7,6 +7,30 @@ export interface Segment {
 
 export interface Chapter {time:number;title:string}
 
+/** 文件替换、时长变化或本地数据损坏时忽略旧标记，保留其他片段来源。 */
+export function customIntro(value:string|null,duration:number):Segment|undefined {
+  if (!value || !Number.isFinite(duration) || duration<=0) {
+    return
+  }
+  try {
+    const saved=JSON.parse(value)
+    if (!Number.isFinite(saved?.duration) || Math.abs(saved.duration-duration)>1 ||
+      !Number.isFinite(saved.start) || !Number.isFinite(saved.end) ||
+      saved.start<0 || saved.end-saved.start<1 || saved.end>=duration) {
+      return
+    }
+    return {kind:'intro',start:saved.start,end:saved.end,community:false}
+  } catch {
+    return
+  }
+}
+
+/** 本地修正覆盖同类服务端标记，命名章节只补充缺失的片段类型。 */
+export function mergeSegments(custom:Segment|undefined,remote:Segment[],chapters:Chapter[]) {
+  const primary=custom?[custom,...remote.filter(entry=>entry.kind!==custom.kind)]:remote
+  return [...primary,...chapterSegments(chapters).filter(segment=>!primary.some(entry=>entry.kind===segment.kind))]
+}
+
 /** 仅采用明确命名且能从下一章确定结束点的片段，不靠固定秒数猜测。 */
 export function chapterSegments(chapters:Chapter[]):Segment[] {
   const segments:Segment[]=[]
@@ -32,4 +56,11 @@ export function chapterSegments(chapters:Chapter[]):Segment[] {
 export function activeSegment(segments:Segment[],position:number,duration:number) {
   return segments.find(segment=>segment.start>=0 && position>=segment.start && position+0.6<segment.end &&
     segment.end<=duration+0.25 && segment.end-segment.start<duration)
+}
+
+/** 只在明确片头的前两秒触发；忽略迟到、过长、接近片尾及用户主动定位的片段。 */
+export function canSkipIntro(segment:Segment,position:number,duration:number,lastSeek:number) {
+  const length=segment.end-segment.start
+  return segment.kind==='intro' && segment.start>=0 && position>=segment.start && position-segment.start<=2 &&
+    lastSeek<segment.start && length>=3 && length<=180 && segment.end<=duration/2
 }

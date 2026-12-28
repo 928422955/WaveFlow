@@ -1,5 +1,7 @@
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(feature = "desktop")]
+use futures_util::{StreamExt, stream};
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -56,7 +58,82 @@ pub struct Item {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct MovieIds {
+    pub imdb: Option<String>,
+    pub tmdb: Option<u32>,
+}
+
+impl MovieIds {
+    /// 只接受影片库的公开编号。重复且相互矛盾的声明不能作为跨来源合并依据。
+    pub(crate) fn parse<'id, Text: AsRef<str>>(
+        pairs: impl IntoIterator<Item = (&'id str, Text)>,
+    ) -> Option<Self> {
+        let mut ids = Self::default();
+        for (provider, raw) in pairs {
+            let value = raw.as_ref().trim();
+            match provider.to_ascii_lowercase().as_str() {
+                "imdb" => {
+                    let Some(digits) = value.strip_prefix("tt") else {
+                        continue;
+                    };
+                    if !(7..=8).contains(&digits.len())
+                        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+                        || digits.bytes().all(|byte| byte == b'0')
+                    {
+                        continue;
+                    }
+                    if ids.imdb.as_deref().is_some_and(|prior| prior != value) {
+                        return None;
+                    }
+                    ids.imdb = Some(value.into());
+                }
+                "tmdb" => {
+                    let Ok(number) = value.parse::<u32>() else {
+                        continue;
+                    };
+                    if number == 0 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        continue;
+                    }
+                    if ids.tmdb.is_some_and(|prior| prior != number) {
+                        return None;
+                    }
+                    ids.tmdb = Some(number);
+                }
+                _ => {}
+            }
+        }
+        (ids.imdb.is_some() || ids.tmdb.is_some()).then_some(ids)
+    }
+
+    /// 电影与整剧使用独立编号空间，季和单集不能提供整剧编号。
+    fn from_item(item: &Value, kind: &str) -> Option<Self> {
+        if item["Type"] != kind {
+            return None;
+        }
+        let fields = item["ProviderIds"].as_object()?;
+        let pairs = fields.iter().filter_map(|(name, value)| {
+            if !name.eq_ignore_ascii_case("imdb") && !name.eq_ignore_ascii_case("tmdb") {
+                return None;
+            }
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            Some((name.as_str(), text))
+        });
+        Self::parse(pairs)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Feature {
+    #[serde(default, rename = "movieIds", skip_serializing_if = "Option::is_none")]
+    pub movie_ids: Option<MovieIds>,
+    #[serde(default, rename = "showIds", skip_serializing_if = "Option::is_none")]
+    pub show_ids: Option<MovieIds>,
+    #[serde(default, rename = "filmSet", skip_serializing_if = "Option::is_none")]
+    pub film_set: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credits: Vec<Credit>,
     #[serde(
@@ -71,6 +148,8 @@ pub struct Feature {
         skip_serializing_if = "Option::is_none"
     )]
     pub season_number: Option<u64>,
+    #[serde(default, rename = "seasonKey", skip_serializing_if = "Option::is_none")]
+    pub season_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +260,14 @@ impl Feature {
                 names
             });
         Self {
+            movie_ids: MovieIds::from_item(item, "Movie"),
+            show_ids: MovieIds::from_item(item, "Series"),
+            film_set: ["CollectionName", "BoxSetName"]
+                .iter()
+                .filter(|_| item["Type"] == "Movie")
+                .filter_map(|key| item[*key].as_str().map(str::trim))
+                .find(|name| !name.is_empty() && name.len() <= 512)
+                .map(str::to_owned),
             credits: Vec::new(),
             series_name: item["SeriesName"]
                 .as_str()
@@ -188,6 +275,16 @@ impl Feature {
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned),
             season_number: item["ParentIndexNumber"].as_u64(),
+            season_key: match (item["SeriesId"].as_str(), item["SeasonId"].as_str()) {
+                (Some(show), Some(season))
+                    if item["Type"] == "Episode"
+                        && identifier(show).is_ok()
+                        && identifier(season).is_ok() =>
+                {
+                    Some(format!("season:{show}:{season}"))
+                }
+                _ => None,
+            },
             parts: match item["Type"].as_str() {
                 Some("Series") => item["ChildCount"]
                     .as_u64()
@@ -243,6 +340,8 @@ pub enum Target {
 pub struct Version {
     #[serde(skip)]
     pub session: Option<String>,
+    #[serde(skip)]
+    pub size: Option<u64>,
     pub id: String,
     pub title: String,
     pub active: bool,
@@ -294,6 +393,7 @@ fn choose_version<'a>(
                 .map(|value| format!(" · {value}p"))
                 .unwrap_or_default();
             Version {
+                size: source["Size"].as_u64().filter(|size| *size > 0),
                 width,
                 height,
                 bitrate,
@@ -320,6 +420,13 @@ pub struct Sidecar {
     format: String,
     #[serde(skip)]
     urls: Vec<Url>,
+}
+
+impl Sidecar {
+    /// 原生下载器沿用来源生成的候选地址，不使用服务端提供的任意字幕路径。
+    pub fn candidates(&self) -> &[Url] {
+        &self.urls
+    }
 }
 
 /// 文本字幕按服务格式读取，位图字幕和未知格式不尝试强制转换。
@@ -617,19 +724,45 @@ impl Source {
         }
     }
 
-    /// 飞牛按媒体库、剧、季逐层取数，不使用会返回空列表的全局递归过滤。
+    /// 人物查询单独限定当前账号、服务端人物编号和职务，不能将虚拟结果写入目录索引。
+    pub async fn person_titles(
+        &self,
+        secret: &str,
+        person: &str,
+        director: bool,
+    ) -> Result<Vec<Item>> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let role = if director { "Director" } else { "Actor" };
+        self.media_items(secret, &format!("person:{role}:{}", identifier(person)?))
+            .await
+    }
+
+    /// 仅大目录在首批满页后扩容。服务器拒绝大页时从相同偏移恢复小页，季和人物查询保持原策略。
     async fn media_items(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
         let user = &self.account;
         let parts: Vec<_> = key.split(':').collect();
         let route = match parts.as_slice() {
             [""] if self.kind == Kind::Jellyfin => format!("UserViews?userId={user}"),
             [""] => format!("Users/{user}/Views"),
+            ["person", role @ ("Actor" | "Director"), id] => {
+                let base = if self.kind == Kind::Jellyfin {
+                    format!("Items?UserId={user}&EnableUserData=true")
+                } else {
+                    format!("Users/{user}/Items?EnableUserData=true")
+                };
+                format!(
+                    "{base}&PersonIds={}&PersonTypes={role}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=100&Fields=People,Genres,ProviderIds,ChildCount&SortBy=ProductionYear&SortOrder=Descending",
+                    identifier(id)?
+                )
+            }
             ["folder", id] if self.kind == Kind::Jellyfin => format!(
-                "Items?UserId={user}&ParentId={}&Limit=200&Fields=MediaSources,Overview,Genres,ChildCount&EnableUserData=true",
+                "Items?UserId={user}&ParentId={}&Fields=MediaSources,Overview,Genres,ChildCount,ProviderIds&EnableUserData=true",
                 identifier(id)?
             ),
             ["folder", id] => format!(
-                "Users/{user}/Items?ParentId={}&Limit=200&Fields=MediaSources,Overview,Genres,UserData,ChildCount,RecursiveItemCount",
+                "Users/{user}/Items?ParentId={}&Fields=MediaSources,Overview,Genres,UserData,ChildCount,RecursiveItemCount,ProviderIds",
                 identifier(id)?
             ),
             ["series", id] => format!("Shows/{}/Seasons?UserId={user}", identifier(id)?),
@@ -647,19 +780,70 @@ impl Source {
         };
         let http = client()?;
         let mut offset = 0;
+        let mut season_total = None;
+        let mut limit = 200;
         let mut seen = std::collections::HashSet::new();
         let mut items = Vec::new();
         loop {
             let mut request = http.get(format!("{}{route}", self.endpoint));
+            if parts[0] == "folder" {
+                request = request.query(&[("Limit", limit)]);
+            }
             if offset > 0 {
                 request = request.query(&[("StartIndex", offset)]);
             }
-            let body = json_body(self.media_request(request, secret)).await?;
+            let body = match json_body(self.media_request(request, secret)).await {
+                Err(error)
+                    if limit > 200
+                        && matches!(error.as_str(), "server" | "tooLarge" | "protocol") =>
+                {
+                    limit = 200;
+                    continue;
+                }
+                result => result?,
+            };
+            if limit > 200
+                && (body["Items"].as_array().is_none_or(Vec::is_empty)
+                    || body["TotalRecordCount"].as_u64().is_none())
+            {
+                limit = 200;
+                continue;
+            }
             let list = body["Items"].as_array().ok_or("protocol")?;
+            if parts[0] == "folder"
+                && offset == 0
+                && list.len() == 200
+                && body["TotalRecordCount"]
+                    .as_u64()
+                    .is_some_and(|total| total >= 1000)
+            {
+                limit = 800;
+            }
+            if parts[0] == "person"
+                && !list.is_empty()
+                && !list.iter().any(|item| item["People"].is_array())
+            {
+                return Err("protocol".into());
+            }
             let before = seen.len();
             for item in list {
+                if parts[0] == "person"
+                    && !matches!(item["Type"].as_str(), Some("Movie" | "Series"))
+                {
+                    continue;
+                }
                 let id = identifier(required(&item["Id"])?)?;
                 if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                if let ["person", role, person] = parts.as_slice()
+                    && !item["People"].as_array().is_some_and(|credits| {
+                        credits.iter().any(|entry| {
+                            entry["Id"].as_str() == Some(*person)
+                                && entry["Type"].as_str() == Some(*role)
+                        })
+                    })
+                {
                     continue;
                 }
                 let name = required(&item["Name"])?.to_string();
@@ -681,10 +865,26 @@ impl Source {
                 });
             }
             offset += list.len() as u64;
-            if parts[0] != "folder"
+            if parts[0] == "season" {
+                let total = body["TotalRecordCount"].as_u64();
+                if season_total.is_some() && total != season_total {
+                    return Err("protocol".into());
+                }
+                season_total = total;
+                if items.len() as u64 != offset
+                    || total
+                        .is_some_and(|count| offset > count || list.is_empty() && offset < count)
+                {
+                    return Err("protocol".into());
+                }
+            }
+            if !matches!(parts[0], "folder" | "person" | "season")
                 || list.is_empty()
                 || offset >= body["TotalRecordCount"].as_u64().unwrap_or(offset)
             {
+                break;
+            }
+            if parts[0] == "person" && offset >= 1000 {
                 break;
             }
             if seen.len() == before || offset >= 50_000 {
@@ -719,6 +919,103 @@ impl Source {
         let body = json_body(request("Episodes").query(&[("SeasonId", season)])).await?;
         let entries = body["Items"].as_array().ok_or("protocol")?;
         Ok(entries.len().min(3) as u8)
+    }
+
+    /// 续播列表可能包含整剧或无进度的占位项；单片详情允许复用本机标题。
+    #[cfg(feature = "desktop")]
+    fn progress_item(item: &Value, expected: Option<&str>) -> Option<Item> {
+        let id = identifier(item["Id"].as_str()?).ok()?;
+        let kind = item["Type"].as_str()?;
+        if expected.is_some_and(|known| known != id)
+            || !matches!(kind, "Movie" | "Episode" | "Video")
+            || item["IsFolder"] == true
+        {
+            return None;
+        }
+        let feature = Feature::from_item(item);
+        let progress = feature.remote.as_ref()?;
+        let name = item["Name"].as_str().unwrap_or_default().trim();
+        if (!progress.finished && progress.position < 5)
+            || (expected.is_none() && (name.is_empty() || progress.duration <= 0.0))
+        {
+            return None;
+        }
+        Some(Item {
+            key: format!("video:{id}"),
+            name: name.to_owned(),
+            folder: false,
+            detail: item_detail(item, kind),
+            feature: Some(feature),
+        })
+    }
+
+    /// 只读当前账户的续播列表，服务不支持时按近期记录补查，完播不能从列表缺失推断。
+    #[cfg(feature = "desktop")]
+    pub async fn shelf_progress(&self, secret: &str, keys: &[String]) -> Result<Vec<Item>> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let user = identifier(&self.account)?;
+        let route = match self.kind {
+            Kind::Jellyfin => format!("UserItems/Resume?UserId={user}"),
+            _ => format!("Users/{user}/Items/Resume"),
+        };
+        let request = client()?.get(format!("{}{route}", self.endpoint)).query(&[
+            ("Limit", "100"),
+            ("MediaTypes", "Video"),
+            ("Fields", "MediaSources"),
+            ("EnableUserData", "true"),
+            ("EnableTotalRecordCount", "false"),
+        ]);
+        let read = json_body(self.media_request(request, secret));
+        let mut items: Vec<Item> =
+            match tokio::time::timeout(Duration::from_millis(1500), read).await {
+                Ok(Ok(body)) => body["Items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(100)
+                    .filter_map(|item| Self::progress_item(item, None))
+                    .collect(),
+                Ok(Err(error)) if error == "auth" => return Err(error),
+                _ => Vec::new(),
+            };
+        let mut seen = std::collections::HashSet::new();
+        for item in &items {
+            if let Some(remote) = item
+                .feature
+                .as_ref()
+                .and_then(|feature| feature.remote.as_ref())
+                && remote.version.is_some()
+                && remote.updated.is_some()
+            {
+                seen.insert(item.key.clone());
+            }
+        }
+        let missing = keys
+            .iter()
+            .filter(|key| seen.insert((*key).clone()))
+            .filter_map(|key| key.strip_prefix("video:"))
+            .take(200)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut requests = stream::iter(missing)
+            .map(|id| async move {
+                let body = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    self.media_metadata(secret, &id),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                Self::progress_item(&body, Some(&id))
+            })
+            .buffer_unordered(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, requests.next()).await {
+            items.extend(result);
+        }
+        Ok(items)
     }
 
     /// 按服务器路由获取元数据，不把原始响应传给界面。
@@ -839,8 +1136,14 @@ impl Source {
         Ok(())
     }
 
-    /// 限于当前服务器的标准图片接口，拒绝 HTML、SVG 和无法识别的响应。
-    pub async fn artwork(&self, secret: &str, key: &str, wide: bool, tag: &str) -> Result<Vec<u8>> {
+    /// 仅生成标准同源图片请求，移动端可将实际传输绑定到获准的网络。
+    pub fn artwork_request(
+        &self,
+        secret: &str,
+        key: &str,
+        wide: bool,
+        tag: &str,
+    ) -> Result<RequestBuilder> {
         if !self.kind.is_media_server() {
             return Err("invalid".into());
         }
@@ -853,7 +1156,12 @@ impl Source {
                 ("maxWidth", if wide { "1600" } else { "420" }),
                 ("quality", "90"),
             ]);
-        let data = document(self.media_request(request, secret)).await?;
+        Ok(self.media_request(request, secret))
+    }
+
+    /// 限于当前服务器的标准图片接口，拒绝 HTML、SVG 和无法识别的响应。
+    pub async fn artwork(&self, secret: &str, key: &str, wide: bool, tag: &str) -> Result<Vec<u8>> {
+        let data = document(self.artwork_request(secret, key, wide, tag)?).await?;
         checked_artwork(data)
     }
 
@@ -1113,6 +1421,65 @@ fn dav_items(base: &Url, xml: &[u8]) -> Result<Vec<Item>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只传播已校验的电影编号，不将剧集、损坏数据或其他服务字段送入归组逻辑。
+    #[test]
+    fn movie_identifiers() {
+        let mut item = serde_json::json!({"Type":"Movie","ProviderIds":{
+            "IMDb":"tt1234567","Tmdb":32,"Other":"ignored"
+        }});
+        let ids = Feature::from_item(&item).movie_ids.unwrap();
+        assert_eq!(ids.imdb.as_deref(), Some("tt1234567"));
+        assert_eq!(ids.tmdb, Some(32));
+        item["CollectionName"] = serde_json::json!("Harbour");
+        assert_eq!(
+            Feature::from_item(&item).film_set.as_deref(),
+            Some("Harbour")
+        );
+        item["Type"] = serde_json::json!("Series");
+        let series = Feature::from_item(&item);
+        assert_eq!(series.show_ids, Some(ids));
+        assert!(series.movie_ids.is_none() && series.film_set.is_none());
+        item["Type"] = serde_json::json!("Episode");
+        assert!(Feature::from_item(&item).show_ids.is_none());
+        assert!(Feature::from_item(&item).movie_ids.is_none());
+        assert!(MovieIds::parse([("imdb", "tt0000000"), ("tmdb", "0")]).is_none());
+        assert!(MovieIds::parse([("imdb", "tt1234567/path"), ("tmdb", "-7")]).is_none());
+        assert!(MovieIds::parse([("tmdb", "32"), ("Tmdb", "78")]).is_none());
+    }
+
+    /// 续播列表支持独立单集；错片、整剧、无明确版本的多版本记录一律跳过。
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn progress_shelf_items() {
+        let mut episode = json!({
+            "Id":"ep2","Type":"Episode","SeriesId":"show","SeasonId":"season1",
+            "Name":"Alpha","IndexNumber":2,"RunTimeTicks":300000000,
+            "UserData":{"PlaybackPositionTicks":70000000}
+        });
+        let entry = Source::progress_item(&episode, None).unwrap();
+        assert_eq!(entry.detail, "#02");
+        assert_eq!(
+            entry.feature.unwrap().season_key.as_deref(),
+            Some("season:show:season1")
+        );
+        assert!(Source::progress_item(&episode, Some("ep3")).is_none());
+        episode["Type"] = json!("Series");
+        assert!(Source::progress_item(&episode, None).is_none());
+        episode["Type"] = json!("Movie");
+        episode["MediaSources"] = json!([{"Id":"first"},{"Id":"second"}]);
+        assert!(Source::progress_item(&episode, None).is_none());
+        episode["UserData"] = json!({"Played":true,"MediaSourceId":"first"});
+        assert!(
+            Source::progress_item(&episode, Some("ep2"))
+                .unwrap()
+                .feature
+                .unwrap()
+                .remote
+                .unwrap()
+                .finished
+        );
+    }
 
     /// 剧名和季号与显示标题分开取，单个文件或普通目录不展示堆叠。
     #[test]

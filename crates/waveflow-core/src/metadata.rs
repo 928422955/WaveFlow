@@ -2,7 +2,7 @@ use crate::{
     Result,
     catalog::Catalog,
     library::{Indexed, database},
-    sources::{Feature, Kind},
+    sources::{Feature, Kind, MovieIds},
 };
 use reqwest::{Client, redirect::Policy};
 use rusqlite::params;
@@ -134,6 +134,14 @@ fn pick(body: &Value, title: &str, year: Option<u16>, series: bool) -> Option<Ma
             title: localized.to_owned(),
             year: release,
             feature: Feature {
+                show_ids: entry["id"]
+                    .as_u64()
+                    .filter(|_| series)
+                    .and_then(|id| MovieIds::parse([("tmdb", id.to_string())])),
+                movie_ids: entry["id"]
+                    .as_u64()
+                    .filter(|_| !series)
+                    .and_then(|id| MovieIds::parse([("tmdb", id.to_string())])),
                 overview: entry["overview"].as_str().unwrap_or_default().to_owned(),
                 rating: entry["vote_average"]
                     .as_f64()
@@ -165,6 +173,12 @@ fn merge(entry: &mut Indexed, matched: &Match) {
             .unwrap_or_default();
     }
     let feature = entry.item.feature.get_or_insert_default();
+    if feature.show_ids.is_none() && (entry.season.is_some() || entry.episode.is_some()) {
+        feature.show_ids.clone_from(&matched.feature.show_ids);
+    }
+    if feature.movie_ids.is_none() && entry.season.is_none() && entry.episode.is_none() {
+        feature.movie_ids.clone_from(&matched.feature.movie_ids);
+    }
     if feature.overview.is_empty() {
         feature.overview.clone_from(&matched.feature.overview);
     }
@@ -374,12 +388,13 @@ mod tests {
     fn ambiguous_movies() {
         let body = json!({"results":[
             {"title":"潮线","original_title":"Tide Line","release_date":"2021-01-01","poster_path":"/one.jpg"},
-            {"title":"潮线","original_title":"Tide Line","release_date":"2025-01-01","poster_path":"/two.jpg"}
+            {"id":193,"title":"潮线","original_title":"Tide Line","release_date":"2025-01-01","poster_path":"/two.jpg"}
         ]});
         assert!(pick(&body, "潮线", None, false).is_none());
         let result = pick(&body, "Tide.Line", Some(2025), false).unwrap();
         assert_eq!(result.title, "潮线");
         assert_eq!(result.feature.tags[0], "tmdb:two.jpg");
+        assert_eq!(result.feature.movie_ids.unwrap().tmdb, Some(193));
         assert!(image_name("/../secret.jpg").is_none());
     }
 
@@ -404,7 +419,7 @@ mod tests {
                 }),
             },
         };
-        let body = json!({"results":[{"name":"潮线","original_name":"Tide","first_air_date":"2024-01-01","overview":"online","poster_path":"/two.jpg","backdrop_path":"/wide.jpg"}]});
+        let body = json!({"results":[{"id":42,"name":"潮线","original_name":"Tide","first_air_date":"2024-01-01","overview":"online","poster_path":"/two.jpg","backdrop_path":"/wide.jpg"}]});
         let result = pick(&body, "Tide", None, true).unwrap();
         let mut third = first.clone();
         third.season = Some(3);
@@ -437,6 +452,8 @@ mod tests {
         assert_eq!(pending(vec![third], cached(), "en-US", 176401).len(), 1);
         merge(&mut first, &result);
         let feature = first.item.feature.unwrap();
+        assert_eq!(feature.show_ids.unwrap().tmdb, Some(42));
+        assert!(feature.movie_ids.is_none());
         assert_eq!(feature.overview, "local");
         assert_eq!(feature.tags[0], "");
         assert_eq!(feature.tags[1], "tmdb:wide.jpg");

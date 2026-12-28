@@ -54,7 +54,7 @@ export function testPair(folder,port,slug,debugPort) {
     app:{windows:config.app.windows.map(window=>({...window,additionalBrowserArgs}))},
     plugins:{updater:{pubkey,endpoints:[origin+'/latest.json'],dangerousInsecureTransportProtocol:true}}
   },secret)
-  return [build('0.1.0'),build('0.1.1')]
+  return [build('0.1.0'),build(config.version)]
 }
 
 /** 正式构建只信任仓库配置和精确版本标签，清单与校验值来自同一份安装包。 */

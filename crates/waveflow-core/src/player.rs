@@ -6,6 +6,9 @@ use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
 
+const NIGHT_FILTER: &str =
+    "acompressor=threshold=0.1:ratio=5:attack=4:release=300:link=maximum:detection=peak";
+
 type Handle = *mut c_void;
 type Setter = unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int;
 type Getter = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char;
@@ -78,6 +81,10 @@ impl Api {
 #[derive(Serialize, Clone, Debug)]
 pub struct Track {
     pub id: i32,
+    #[serde(skip)]
+    pub stream_index: Option<u32>,
+    #[serde(skip)]
+    pub external: bool,
     pub kind: String,
     pub lang: String,
     pub title: String,
@@ -96,6 +103,8 @@ pub struct Chapter {
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Signal {
+    #[cfg(debug_assertions)]
+    pub subtitle_style: [String; 4],
     pub container: String,
     pub file_size: Option<u64>,
     pub video_bitrate: Option<f64>,
@@ -117,6 +126,7 @@ pub struct Signal {
     pub contrast: i32,
     pub saturation: i32,
     pub channel_mode: String,
+    pub night_mode: bool,
     pub aspect: Option<f64>,
     pub panscan: Option<f64>,
     pub pixel_format: String,
@@ -131,6 +141,8 @@ pub struct Signal {
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    pub network: bool,
+    pub stale_opening: bool,
     pub sync_failed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<Signal>,
@@ -178,10 +190,22 @@ pub enum Aspect {
     Cinema,
 }
 
+const SUBTITLE_PROPERTIES: [&str; 4] = ["sub-color", "sub-outline-size", "sub-font", "sub-bold"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitlePreset {
+    Standard,
+    Warm,
+    Serif,
+    Contrast,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
 pub enum Control {
     Pause(bool),
+    LoopRange(Option<[f64; 2]>),
     FrameForward,
     FrameBack,
     Seek(f64),
@@ -195,6 +219,7 @@ pub enum Control {
     Delay(f64),
     AudioDelay(f64),
     Stereo(bool),
+    NightMode(bool),
     Aspect(Aspect),
     Sdr(bool),
     Brightness(i32),
@@ -204,6 +229,7 @@ pub enum Control {
     NextSubtitle,
     Diagnostics { height: u32, rows: Vec<[String; 2]> },
     Scale(f64),
+    SubPreset(SubtitlePreset),
     SubPosition(f64),
     SubInset(u32),
     SubEnabled(bool),
@@ -211,6 +237,7 @@ pub enum Control {
 }
 
 pub struct Player {
+    subtitle_defaults: Option<[String; 4]>,
     diagnostics: bool,
     tracks: Option<Vec<Track>>,
     track_change: Option<Instant>,
@@ -315,6 +342,7 @@ impl Player {
             return Err("engineInit".into());
         }
         let player = Self {
+            subtitle_defaults: None,
             diagnostics: false,
             tracks: None,
             track_change: None,
@@ -425,6 +453,7 @@ impl Player {
         self.track_change = None;
         self.fullscreen_request = false;
         self.control(Control::Aspect(Aspect::Fit))?;
+        self.control(Control::LoopRange(None))?;
         self.control(Control::AudioDelay(0.0))?;
         self.write(self.api.set, "sub-margin-y-offset", "0")?;
         self.write(self.api.set, "sub-delay", "0")?;
@@ -454,12 +483,69 @@ impl Player {
         self.run(&["loadfile", location, "replace"])
     }
 
+    /// 导出当前解码帧，不包含字幕、诊断文字或播放器界面。
+    pub fn export_frame(&self, target: &Path) -> Result<()> {
+        if !self.loaded || self.failed {
+            return Err("playback".into());
+        }
+        self.run(&[
+            "screenshot-to-file",
+            target.to_str().ok_or("storage")?,
+            "video",
+        ])
+    }
+
     /// 加载原始来源的外挂字幕，用可读名称代替临时路径。
     pub fn attach_named(&mut self, file: &str, title: &str, lang: &str) -> Result<i32> {
         self.run(&["sub-add", file, "select", title, lang])?;
         self.control(Control::SubEnabled(true))?;
         self.tracks = None;
         self.read("sid").parse().map_err(|_| "playback".into())
+    }
+
+    /// 仅操作本机夜间压缩器，不覆盖其他滤镜，不接受界面传入滤镜表达式。
+    fn night_mode(&self, enabled: bool) -> Result<()> {
+        if self.read("af").contains("@waveflow-night:") == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            return self.run(&["af", "remove", "@waveflow-night"]);
+        }
+        let graph = format!("@waveflow-night:lavfi=[{NIGHT_FILTER}]");
+        self.run(&["af", "add", &graph])
+    }
+
+    /// 以本机初始样式为基准，切换失败还原之前的属性；不强制覆盖 ASS 排版。
+    fn subtitle_preset(&mut self, preset: SubtitlePreset) -> Result<()> {
+        let current = SUBTITLE_PROPERTIES.map(|key| self.read(key));
+        if current.iter().any(String::is_empty) {
+            return Err("playback".into());
+        }
+        let mut values = self
+            .subtitle_defaults
+            .get_or_insert_with(|| current.clone())
+            .clone();
+        match preset {
+            SubtitlePreset::Standard => {}
+            SubtitlePreset::Warm => values[0] = "#FFE2A6".into(),
+            SubtitlePreset::Serif => values[2] = "serif".into(),
+            SubtitlePreset::Contrast => {
+                values[1] = "3".into();
+                values[3] = "yes".into();
+            }
+        }
+        for (index, key) in SUBTITLE_PROPERTIES.iter().enumerate() {
+            if current[index] == values[index] {
+                continue;
+            }
+            if let Err(error) = self.write(self.api.set, key, &values[index]) {
+                for (previous, value) in SUBTITLE_PROPERTIES[..index].iter().zip(&current) {
+                    let _ = self.write(self.api.set, previous, value);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// 只接受白名单动作，数值限制在交互允许范围内。
@@ -475,6 +561,23 @@ impl Player {
         let set = |key: &str, value: &str| self.write(self.api.set, key, value);
         match action {
             Control::Pause(value) => set("pause", if value { "yes" } else { "no" }),
+            Control::LoopRange(range) => {
+                if let Some([start, end]) = range
+                    && (!start.is_finite() || !end.is_finite() || start < 0.0 || end <= start)
+                {
+                    return Err("playback".into());
+                }
+                set("ab-loop-b", "no")?;
+                set("ab-loop-a", "no")?;
+                if let Some([start, end]) = range {
+                    set("ab-loop-a", &start.to_string())?;
+                    if let Err(error) = set("ab-loop-b", &end.to_string()) {
+                        let _ = set("ab-loop-a", "no");
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            }
             Control::FrameForward => self.run(&["frame-step"]),
             Control::FrameBack => self.run(&["frame-back-step"]),
             Control::Seek(value) => {
@@ -494,6 +597,7 @@ impl Player {
             Control::Mute(value) => set("mute", if value { "yes" } else { "no" }),
             Control::Speed(value) => set("speed", &value.clamp(0.25, 4.0).to_string()),
             Control::AudioDelay(value) => set("audio-delay", &value.clamp(-10.0, 10.0).to_string()),
+            Control::NightMode(enabled) => self.night_mode(enabled),
             Control::Stereo(enabled) => set(
                 "audio-channels",
                 if enabled { "stereo" } else { "auto-safe" },
@@ -543,6 +647,7 @@ impl Player {
             }
             Control::Delay(value) => set("sub-delay", &value.clamp(-60.0, 60.0).to_string()),
             Control::Scale(value) => set("sub-scale", &value.clamp(0.5, 2.5).to_string()),
+            Control::SubPreset(value) => self.subtitle_preset(value),
             Control::SubPosition(value) => set("sub-pos", &value.clamp(0.0, 100.0).to_string()),
             Control::SubInset(value) => set("sub-margin-y-offset", &value.min(320).to_string()),
             Control::SubEnabled(enabled) => {
@@ -666,6 +771,8 @@ impl Player {
             if kind == "audio" || kind == "sub" {
                 tracks.push(Track {
                     id: field("id").parse().unwrap_or_default(),
+                    stream_index: field("ff-index").parse().ok(),
+                    external: field("external") == "yes",
                     kind,
                     lang: field("lang"),
                     title: field("title"),
@@ -736,6 +843,8 @@ impl Player {
                 .filter(|value| value.is_finite())
         };
         Signal {
+            #[cfg(debug_assertions)]
+            subtitle_style: SUBTITLE_PROPERTIES.map(|key| self.read(key)),
             container: self.read("file-format"),
             file_size: self.read("file-size").parse().ok(),
             video_bitrate: number("video-bitrate"),
@@ -757,6 +866,7 @@ impl Player {
             contrast: number("contrast").unwrap_or_default() as i32,
             saturation: number("saturation").unwrap_or_default() as i32,
             channel_mode: self.read("audio-channels"),
+            night_mode: self.read("af").contains("@waveflow-night:"),
             aspect: number("video-params/aspect"),
             panscan: number("panscan"),
             pixel_format: if hardware.is_empty() {
@@ -788,6 +898,8 @@ impl Player {
         };
         let sub_enabled = flag("sub-visibility");
         Snapshot {
+            network: false,
+            stale_opening: false,
             sync_failed: false,
             signal: None,
             loaded: self.loaded,
@@ -890,6 +1002,33 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    /// 测量稳定区间的峰值，不经扬声器输出，也不将合成测试信号落盘。
+    fn filtered_peak(amplitude: f32) -> f32 {
+        let signal = format!("aevalsrc={amplitude}*sin(2*PI*1000*t):s=48000:d=1");
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", &signal])
+            .args(["-af", NIGHT_FILTER, "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 48000 * 4);
+        output.stdout[24000 * 4..]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// 夜间模式保留低电平信号，衰减高电平信号，不能以整体降低音量代替。
+    #[test]
+    #[ignore = "需要本机 FFmpeg 的 acompressor 滤镜"]
+    fn night_mode_dynamics() {
+        let quiet = filtered_peak(0.02);
+        let loud = filtered_peak(0.8);
+        assert!((quiet - 0.02).abs() < 0.001, "quiet={quiet}");
+        assert!((0.1..0.24).contains(&loud), "loud={loud}");
+    }
 
     /// 轨道元数据不能改变原生浮层的排版或注入 ASS 事件。
     #[test]
@@ -906,6 +1045,8 @@ mod tests {
     fn subtitle_fallback_is_narrow() {
         let mut track = Track {
             id: 7,
+            stream_index: None,
+            external: false,
             kind: "sub".into(),
             lang: "und".into(),
             title: String::new(),

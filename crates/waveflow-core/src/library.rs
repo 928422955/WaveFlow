@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::Catalog,
-    sources::{Feature, Item, Kind, media},
+    sources::{Feature, Item, Kind, MovieIds, media},
 };
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::{Duration, UNIX_EPOCH},
@@ -29,6 +30,11 @@ static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
     r"(?i)[. _\-\[(]+((?:19|20)\d{2}|480p|720p|1080[pi]|2160p|4320p|4k|8k|web[-. ]?dl|bluray|remux|uhd|hdr|x26[45]|hevc)(?:[^a-z0-9]|$)").unwrap()
 });
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,3})(?:$|[. _\-])").unwrap());
+static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[. _\-\[])(?:SP|Specials?|特别篇|特別篇|番外篇?)[. _\-]*(\d{1,3})(?:$|[. _\-\]])").unwrap()
+});
+static SPECIAL_FOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:specials?|特别篇|特別篇|番外篇?)$").unwrap());
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Indexed {
@@ -86,6 +92,27 @@ struct Info {
     genre: Vec<String>,
     runtime: Option<u64>,
     rating: Option<f64>,
+    imdbid: String,
+    tmdbid: String,
+    uniqueid: Vec<UniqueId>,
+    set: FilmSet,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FilmSet {
+    name: String,
+    #[serde(rename = "$text")]
+    text: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UniqueId {
+    #[serde(rename = "@type")]
+    provider: String,
+    #[serde(rename = "$text")]
+    value: String,
 }
 
 /// 读取同名 NFO 的受限文本字段，忽略超大、损坏或指向外部的文件。
@@ -99,6 +126,19 @@ fn nfo(path: &Path) -> Option<Info> {
         return None;
     }
     Some(info)
+}
+
+/// 只解析当前 NFO 声明的唯一编号；调用方区分整剧与电影，不将单集编号上推。
+fn provider_ids(info: &Info) -> Option<MovieIds> {
+    let named = [
+        ("imdb", info.imdbid.as_str()),
+        ("tmdb", info.tmdbid.as_str()),
+    ];
+    let unique = info
+        .uniqueid
+        .iter()
+        .map(|entry| (entry.provider.as_str(), entry.value.as_str()));
+    MovieIds::parse(named.into_iter().chain(unique))
 }
 
 /// 根据文件、季目录及父目录推断片名，不依靠一个文件夹只放一部电影的假设。
@@ -118,6 +158,14 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
         .and_then(|caps| caps.get(0))
         .map_or(stem.len(), |part| part.start());
     let mut year = None;
+    if season.is_none()
+        && episode.is_none()
+        && let Some(extra) = SPECIAL.captures(&stem)
+    {
+        season = Some(0);
+        episode = extra[1].parse().ok();
+        cut = extra.get(0).unwrap().start();
+    }
     if let Some(release) = RELEASE.captures(&stem) {
         cut = cut.min(release.get(0).unwrap().start());
         year = release[1]
@@ -139,6 +187,11 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
             break;
         };
         let folder = part.to_string_lossy();
+        if SPECIAL_FOLDER.is_match(&folder) && season.is_none_or(|number| number == 0) {
+            season = Some(0);
+            name.clear();
+            continue;
+        }
         if let Some(info) = SEASON.captures(&folder) {
             season = season.or_else(|| {
                 info.get(1)
@@ -181,6 +234,11 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
         (None, Some(episode)) => format!("E{episode:02}"),
         _ => year.map(|date| date.to_string()).unwrap_or_default(),
     };
+    let movie_ids = if season.is_none() && episode.is_none() {
+        provider_ids(&info)
+    } else {
+        None
+    };
     Indexed {
         corrected: false,
         title: name,
@@ -189,6 +247,16 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
         episode,
         item: Item {
             feature: (!info.title.is_empty()).then_some(Feature {
+                movie_ids,
+                film_set: [info.set.name, info.set.text]
+                    .into_iter()
+                    .map(|name| name.trim().to_owned())
+                    .find(|name| {
+                        season.is_none()
+                            && episode.is_none()
+                            && !name.is_empty()
+                            && name.len() <= 512
+                    }),
                 overview: info.plot,
                 genres: info.genre,
                 rating: info.rating,
@@ -273,7 +341,12 @@ pub fn read_art(root: &str, key: &str, tag: &str) -> Result<Vec<u8>> {
         return Err("invalid".into());
     }
     let parent = video.parent().ok_or("invalid")?;
-    let file = parent.join(name);
+    read_picture(&parent.join(name))
+}
+
+/// 文件头和大小都需通过检查，读取期间增长也不能突破上限。
+fn read_picture(file: &Path) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
     let ext = file
         .extension()
         .unwrap_or_default()
@@ -281,12 +354,34 @@ pub fn read_art(root: &str, key: &str, tag: &str) -> Result<Vec<u8>> {
         .to_ascii_lowercase();
     let meta = file.symlink_metadata().map_err(|_| "missing")?;
     if !meta.is_file()
-        || meta.len() > 16 * 1024 * 1024
+        || meta.len() > LIMIT
         || !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
     {
         return Err("invalid".into());
     }
-    crate::sources::checked_artwork(fs::read(file).map_err(|_| "missing")?)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(file)
+        .map_err(|_| "missing")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "missing")?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("invalid".into());
+    }
+    crate::sources::checked_artwork(bytes)
+}
+
+/// 选图和再次读取都限制解码尺寸，防止替换为超大图片。
+fn selected_picture(path: &Path) -> Result<Vec<u8>> {
+    let bytes = read_picture(path)?;
+    let size = imagesize::blob_size(&bytes).map_err(|_| "invalid")?;
+    if !(1..=8192).contains(&size.width)
+        || !(1..=8192).contains(&size.height)
+        || size.width * size.height > 24_000_000
+    {
+        return Err("invalid".into());
+    }
+    Ok(bytes)
 }
 
 /// 打开独立索引连接，失败时保留直接浏览和播放能力。
@@ -321,13 +416,25 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
             source TEXT NOT NULL, media TEXT NOT NULL, wide INTEGER NOT NULL, tag TEXT NOT NULL,
             image BLOB NOT NULL, PRIMARY KEY (source,media,wide)
         );
+        CREATE TABLE IF NOT EXISTS custom_artwork (
+            source TEXT NOT NULL, media TEXT NOT NULL, wide INTEGER NOT NULL, path TEXT NOT NULL,
+            PRIMARY KEY (source,media,wide)
+        );
         CREATE TABLE IF NOT EXISTS directory_snapshots (
             source TEXT NOT NULL, parent TEXT NOT NULL, items BLOB NOT NULL, PRIMARY KEY (source,parent)
         );
         CREATE TABLE IF NOT EXISTS discovered (
             source TEXT NOT NULL, parent TEXT NOT NULL, media TEXT NOT NULL,
             name TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (source,parent,media)
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS discovered_imdb ON discovered(json_extract(item,'$.feature.movieIds.imdb'))
+            WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS discovered_tmdb ON discovered(json_extract(item,'$.feature.movieIds.tmdb'))
+            WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS video_imdb ON videos(json_extract(metadata,'$.item.feature.movieIds.imdb'))
+            WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS video_tmdb ON videos(json_extract(metadata,'$.item.feature.movieIds.tmdb'))
+            WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL;",
         )
         .map_err(|_| "storage")?;
     Ok(connection)
@@ -341,6 +448,11 @@ pub(crate) fn indexed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Indexed> 
     })?;
     if let Some(title) = row.get::<_, Option<String>>(1)? {
         entry.corrected = true;
+        if let Some(feature) = entry.item.feature.as_mut() {
+            feature.movie_ids = None;
+            feature.film_set = None;
+            feature.show_ids = None;
+        }
         entry.title = title;
         if entry.season.is_none() && entry.episode.is_none() {
             entry.year = row.get(2)?;
@@ -354,6 +466,66 @@ pub(crate) fn indexed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Indexed> 
 }
 
 impl Catalog {
+    /// 只保存系统选择器返回的文件，路径不随片库刷新而重写。
+    pub fn set_custom_art(
+        &self,
+        id: &str,
+        key: &str,
+        wide: bool,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        let path = path
+            .map(|file| {
+                selected_picture(file)?;
+                file.to_str().ok_or_else(|| "invalid".to_owned())
+            })
+            .transpose()?;
+        let sources = self.entries.read().map_err(|_| "storage")?;
+        if !sources.iter().any(|source| source.id == id) || key.is_empty() {
+            return Err("missing".into());
+        }
+        let db = database(self.database_path())?;
+        match path {
+            Some(file) => db.execute(
+                "INSERT OR REPLACE INTO custom_artwork (source,media,wide,path)
+                 VALUES (?1,?2,?3,?4)",
+                params![id, key, wide, file],
+            ),
+            None => db.execute(
+                "DELETE FROM custom_artwork WHERE source=?1 AND media=?2 AND wide=?3",
+                params![id, key, wide],
+            ),
+        }
+        .map_err(|_| "storage")?;
+        Ok(())
+    }
+
+    /// 启动只取作品键，不遍历文件系统，也不向视图层返回图片路径。
+    pub fn custom_art_keys(&self) -> Result<Vec<(String, String, bool)>> {
+        let db = database(self.database_path())?;
+        let mut query = db
+            .prepare("SELECT source,media,wide FROM custom_artwork")
+            .map_err(|_| "storage")?;
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|_| "storage")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "storage".into())
+    }
+
+    /// 仅读取曾为指定作品选择的图片；文件移动后由界面回退原图。
+    pub fn custom_art(&self, id: &str, key: &str, wide: bool) -> Result<Vec<u8>> {
+        let db = database(self.database_path())?;
+        let path: String = db
+            .query_row(
+                "SELECT path FROM custom_artwork WHERE source=?1 AND media=?2 AND wide=?3",
+                params![id, key, wide],
+                |row| row.get(0),
+            )
+            .map_err(|_| "missing")?;
+        selected_picture(Path::new(&path))
+    }
+
     /// 只允许已索引的文件在应用内修改识别词；传空选项撤销修正，不改名或重写 NFO。
     pub fn correct_title(
         &self,
@@ -423,6 +595,7 @@ impl Catalog {
             "DELETE FROM discovered WHERE source=?1",
             "DELETE FROM directory_snapshots WHERE source=?1",
             "DELETE FROM artwork_cache WHERE source=?1",
+            "DELETE FROM custom_artwork WHERE source=?1",
         ] {
             tx.execute(sql, [id]).map_err(|_| "storage")?;
         }
@@ -502,7 +675,7 @@ impl Catalog {
                 if videos.len() > MAX_VIDEOS {
                     return Err("tooLarge".into());
                 }
-                if previous.remove(&item.key).as_deref() == Some("dav:1") {
+                if previous.remove(&item.key).as_deref() == Some("dav:2") {
                     continue;
                 }
                 let path = percent_decode_str(&item.key).decode_utf8_lossy();
@@ -510,7 +683,7 @@ impl Catalog {
                 entry.item.key.clone_from(&item.key);
                 changed.push((
                     item.key,
-                    "dav:1".into(),
+                    "dav:2".into(),
                     serde_json::to_string(&entry).map_err(|_| "storage")?,
                 ));
             }
@@ -522,11 +695,19 @@ impl Catalog {
         if !active() {
             return Err("cancelled".into());
         }
-        self.finish_scan(id, changed, previous, skipped)
+        self.finish_scan(id, changed, previous, skipped, active)
     }
 
     /// 只读遍历已添加的文件源；遇到不可访问的子目录时保留旧索引，避免误删。
     pub fn scan(&self, id: &str) -> Result<Listing> {
+        self.scan_while(id, || true)
+    }
+
+    /// 本地和已挂载共享目录可在遍历、解析或提交前取消，不发布部分索引。
+    pub fn scan_while(&self, id: &str, active: impl Fn() -> bool) -> Result<Listing> {
+        if !active() {
+            return Err("cancelled".into());
+        }
         let (source, _) = self.get(id)?;
         if source.kind != Kind::Local {
             return Err("invalid".into());
@@ -541,6 +722,9 @@ impl Catalog {
         let mut videos = Vec::new();
         let mut per_folder = HashMap::new();
         for entry in WalkDir::new(&root).follow_links(false).max_open(8) {
+            if !active() {
+                return Err("cancelled".into());
+            }
             let Ok(entry) = entry else {
                 skipped += 1;
                 continue;
@@ -573,7 +757,11 @@ impl Catalog {
             }
         }
         let mut previous = self.signatures(id)?;
+        let mut shows = HashMap::new();
         for (path, signature_video) in videos {
+            if !active() {
+                return Err("cancelled".into());
+            }
             let relative = path.strip_prefix(&root).map_err(|_| "invalid")?;
             let key = relative.to_string_lossy().into_owned();
             let parent = path.parent().unwrap_or(&root);
@@ -591,16 +779,38 @@ impl Catalog {
             } else {
                 [None, None]
             };
-            let stamp = format!(
-                "2:{}:{}:{:?}",
+            let show = lookup(parent.join("tvshow.nfo")).or_else(|| {
+                let folder = parent.file_name()?.to_string_lossy();
+                if parent == root || !(SEASON.is_match(&folder) || SPECIAL_FOLDER.is_match(&folder))
+                {
+                    return None;
+                }
+                lookup(parent.parent()?.join("tvshow.nfo"))
+            });
+            let mut stamp = format!(
+                "3:{}:{}:{:?}",
                 signature_video,
-                sidecar.map_or(String::new(), |file| signature(file)),
+                sidecar.map_or(String::new(), |file| format!("nfo4:{}", signature(file))),
                 art
             );
+            if let Some(show) = show {
+                let (signature, _) = shows.entry(show).or_insert_with(|| {
+                    (
+                        signature(show),
+                        nfo(show).and_then(|info| provider_ids(&info)),
+                    )
+                });
+                stamp.push_str(&format!(":show:{signature}"));
+            }
             let old = previous.remove(&key);
             if old.as_deref() != Some(&stamp) {
                 let mut record =
                     identify(relative, sidecar.map_or(Path::new(""), PathBuf::as_path));
+                if (record.season.is_some() || record.episode.is_some())
+                    && let Some((_, Some(ids))) = show.and_then(|path| shows.get(path))
+                {
+                    record.item.feature.get_or_insert_default().show_ids = Some(ids.clone());
+                }
                 if art.iter().any(Option::is_some) {
                     let feature = record.item.feature.get_or_insert_default();
                     feature.cover = art[0].is_some();
@@ -614,7 +824,7 @@ impl Catalog {
                 ));
             }
         }
-        self.finish_scan(id, changed, previous, skipped)
+        self.finish_scan(id, changed, previous, skipped, active)
     }
 
     /// 本地目录和 WebDAV 共用原子更新规则；只有完整扫描才能删除缺失的条目。
@@ -624,7 +834,11 @@ impl Catalog {
         changed: Vec<(String, String, String)>,
         previous: HashMap<String, String>,
         skipped: usize,
+        active: impl Fn() -> bool,
     ) -> Result<Listing> {
+        if !active() {
+            return Err("cancelled".into());
+        }
         let mut db = database(self.database_path())?;
         let entries = self.entries.read().map_err(|_| "storage")?;
         if !entries.iter().any(|source| source.id == id) {
@@ -636,6 +850,9 @@ impl Catalog {
                 .prepare("INSERT OR REPLACE INTO videos VALUES (?1,?2,?3,?4)")
                 .map_err(|_| "storage")?;
             for (key, stamp, record) in &changed {
+                if !active() {
+                    return Err("cancelled".into());
+                }
                 insert
                     .execute(params![id, key, stamp, record])
                     .map_err(|_| "storage")?;
@@ -646,11 +863,17 @@ impl Catalog {
                 .prepare("DELETE FROM videos WHERE source=?1 AND path=?2")
                 .map_err(|_| "storage")?;
             for key in previous.keys() {
+                if !active() {
+                    return Err("cancelled".into());
+                }
                 delete.execute(params![id, key]).map_err(|_| "storage")?;
             }
             tx.execute("DELETE FROM corrections WHERE source=?1 AND path NOT IN (SELECT path FROM videos WHERE source=?1)",[id])
                 .map_err(|_|"storage")?;
             tx.execute("DELETE FROM discovered WHERE source=?1 AND media NOT IN (SELECT path FROM videos WHERE source=?1)",[id]).map_err(|_|"storage")?;
+        }
+        if !active() {
+            return Err("cancelled".into());
         }
         tx.commit().map_err(|_| "storage")?;
         drop(entries);
@@ -666,6 +889,140 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::sources::Source;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::cell::Cell;
+
+    /// 取消发生在文件遍历或数据库写入期间时，旧索引仍可完整浏览。
+    #[test]
+    fn cancel_scan_preserves_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path().into(), "test".into()).unwrap();
+        catalog
+            .add(
+                Source {
+                    id: "disk".into(),
+                    name: "disk".into(),
+                    kind: Kind::Local,
+                    secured: false,
+                    account: String::new(),
+                    endpoint: files.path().to_string_lossy().into_owned(),
+                },
+                String::new(),
+            )
+            .unwrap();
+        fs::write(files.path().join("before.mkv"), []).unwrap();
+        catalog.scan("disk").unwrap();
+        fs::rename(
+            files.path().join("before.mkv"),
+            files.path().join("after.mkv"),
+        )
+        .unwrap();
+        let checks = Cell::new(0);
+        let result = catalog.scan_while("disk", || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        });
+        assert_eq!(result.err().as_deref(), Some("cancelled"));
+        let previous = catalog.signatures("disk").unwrap();
+        checks.set(0);
+        let result = catalog.finish_scan("disk", Vec::new(), previous, 0, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        });
+        assert_eq!(result.err().as_deref(), Some("cancelled"));
+        let saved = catalog.cached("disk").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].item.key, "before.mkv");
+        assert_eq!(
+            catalog.scan("disk").unwrap().entries[0].item.key,
+            "after.mkv"
+        );
+    }
+
+    /// 本机选图独立于媒体索引；失效、撤销和移除来源都不删除文件。
+    #[test]
+    fn custom_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Catalog::open(dir.path().into(), "test".into()).unwrap();
+        store
+            .add(
+                Source {
+                    id: "disk".into(),
+                    name: "Disk".into(),
+                    endpoint: dir.path().to_string_lossy().into_owned(),
+                    kind: Kind::Local,
+                    secured: false,
+                    account: String::new(),
+                },
+                String::new(),
+            )
+            .unwrap();
+        let path = dir.path().join("poster.png");
+        let bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        fs::write(&path, &bytes).unwrap();
+        store
+            .set_custom_art("disk", "movie", false, Some(&path))
+            .unwrap();
+        store.scan("disk").unwrap();
+        let reopened = Catalog::open(dir.path().into(), "test".into()).unwrap();
+        assert_eq!(reopened.custom_art("disk", "movie", false).unwrap(), bytes);
+        assert!(store.custom_art("other", "movie", false).is_err());
+        assert!(store.custom_art("disk", "movie", true).is_err());
+        let bad = dir.path().join("bad.jpg");
+        fs::write(&bad, b"<html>").unwrap();
+        assert!(
+            store
+                .set_custom_art("disk", "movie", false, Some(&bad))
+                .is_err()
+        );
+        let mut large = bytes.clone();
+        large[16..20].copy_from_slice(&99999_u32.to_be_bytes());
+        fs::write(&bad, large).unwrap();
+        assert!(
+            store
+                .set_custom_art("disk", "movie", false, Some(&bad))
+                .is_err()
+        );
+        assert_eq!(store.custom_art("disk", "movie", false).unwrap(), bytes);
+        fs::rename(&path, &bad).unwrap();
+        assert!(store.custom_art("disk", "movie", false).is_err());
+        store.set_custom_art("disk", "movie", false, None).unwrap();
+        assert!(store.custom_art_keys().unwrap().is_empty());
+        store
+            .set_custom_art("disk", "movie", true, Some(&bad))
+            .unwrap();
+        store.remove("disk").unwrap();
+        assert!(store.custom_art_keys().unwrap().is_empty());
+        assert_eq!(fs::read(bad).unwrap(), bytes);
+    }
+
+    /// 常见 NFO 独立编号字段与带类型的 uniqueid 都可识别，剧集不借用电影编号。
+    #[test]
+    fn movie_sidecar_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let sidecar = temp.path().join("Harbour.nfo");
+        for set in ["Port", "<name>Port</name><overview>Story</overview>"] {
+            fs::write(
+                &sidecar,
+                format!("<movie><title>Harbour</title><set>{set}</set></movie>"),
+            )
+            .unwrap();
+            let film = identify(Path::new("Harbour.mkv"), &sidecar);
+            assert_eq!(film.item.feature.unwrap().film_set.as_deref(), Some("Port"));
+        }
+        fs::write(
+            &sidecar,
+            r#"<movie><title>Harbour</title><imdbid>tt1234567</imdbid><uniqueid type="tmdb" default="true">321</uniqueid></movie>"#,
+        )
+        .unwrap();
+        let movie = identify(Path::new("Harbour.mkv"), &sidecar);
+        let ids = movie.item.feature.unwrap().movie_ids.unwrap();
+        assert_eq!(ids.imdb.as_deref(), Some("tt1234567"));
+        assert_eq!(ids.tmdb, Some(321));
+        let episode = identify(Path::new("Harbour.S01E02.mkv"), &sidecar);
+        assert!(episode.item.feature.unwrap().movie_ids.is_none());
+    }
 
     /// 覆盖分散季、非连续季号、中文季目录和电影年份。
     #[test]
@@ -675,6 +1032,11 @@ mod tests {
             ("Dark/Season 03/S03E09.1080p.mkv", "Dark", 3, 9),
             ("风骚律师.第六季/第03集.mp4", "风骚律师", 6, 3),
             ("Series.Name.S05E01.2160p.mkv", "Series Name", 5, 1),
+            ("Coast/Specials/02.mkv", "Coast", 0, 2),
+            ("Coast/番外/第03集.mkv", "Coast", 0, 3),
+            ("Coast.SP01.mkv", "Coast", 0, 1),
+            ("海岸.特别篇02.mkv", "海岸", 0, 2),
+            ("Coast/Season 01/Coast.SP03.mkv", "Coast", 0, 3),
         ] {
             let media = identify(Path::new(path), Path::new("missing-fixture.nfo"));
             assert_eq!(media.title, name);
@@ -686,6 +1048,65 @@ mod tests {
         );
         assert_eq!(movie.title, "Movie Title");
         assert_eq!(movie.year, Some(2023));
+    }
+
+    /// 只有整剧 NFO 可以给单集提供整剧编号，移除后增量扫描必须撤销归组。
+    #[test]
+    fn show_sidecars() {
+        let home = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        catalog
+            .add(
+                Source {
+                    id: "disk".into(),
+                    name: "Shows".into(),
+                    kind: Kind::Local,
+                    endpoint: files.path().to_string_lossy().into_owned(),
+                    secured: false,
+                    account: String::new(),
+                },
+                String::new(),
+            )
+            .unwrap();
+        let season = files.path().join("Harbour").join("Season 01");
+        fs::create_dir_all(&season).unwrap();
+        let show = season.parent().unwrap().join("tvshow.nfo");
+        fs::write(
+            &show,
+            "<tvshow><title>Harbour</title><tmdbid>123</tmdbid></tvshow>",
+        )
+        .unwrap();
+        for number in [1, 2] {
+            let episode = season.join(format!("Harbour.S01E{number:02}.mkv"));
+            fs::write(&episode, []).unwrap();
+            fs::write(
+                episode.with_extension("nfo"),
+                "<episodedetails><title>Episode</title><tmdbid>999</tmdbid></episodedetails>",
+            )
+            .unwrap();
+        }
+        let indexed = catalog.scan("disk").unwrap();
+        assert_eq!(indexed.entries.len(), 2);
+        for record in indexed.entries {
+            let feature = record.item.feature.unwrap();
+            assert_eq!(feature.show_ids.unwrap().tmdb, Some(123));
+            assert!(feature.movie_ids.is_none());
+        }
+        assert_eq!(catalog.movie_library().unwrap().len(), 1);
+        assert_eq!(catalog.scan("disk").unwrap().updated, 0);
+        fs::remove_file(show).unwrap();
+        let refreshed = catalog.scan("disk").unwrap();
+        assert_eq!(refreshed.updated, 2);
+        assert!(
+            refreshed.entries.iter().all(|entry| entry
+                .item
+                .feature
+                .as_ref()
+                .unwrap()
+                .show_ids
+                .is_none())
+        );
     }
 
     /// 元数据文件变化会单独触发更新，移除来源不会删除原文件。

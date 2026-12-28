@@ -1,29 +1,66 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { useI18n } from 'vue-i18n'
 import { motion } from 'motion-v'
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, Clapperboard, Folder, Heart, Info, Layers, ListVideo, MonitorPlay, Pencil, Play, RotateCcw, Star, Trash2, TvMinimalPlay } from 'lucide-vue-next'
 import { collection, genreRepresentatives, isSeries } from './collections'
 import { remoteWins } from './progress'
-import type { Card } from './domain'
+import type { Card, Credit, SearchHit } from './domain'
+import type { MovieWork } from './movieLibrary'
+import type { useEpisodeUpdates } from './episodeUpdates'
+import { arrangeHome, filmSets, relatedFilms, type HomeLayout } from './discovery'
+import { fileKey, isSeparated, separateMovie } from './movieGroups'
 import ChoiceMenu from './ChoiceMenu.vue'
 import Artwork from './Artwork.vue'
-import { isMediaServer, checkpoint, clock, qualityLabel, savedCover, selectionFor, type Item, type SavedTitle, type Source } from './domain'
+import ArtworkEditor from './ArtworkEditor.vue'
+import { artChoice } from './customArt'
+import { isMediaServer, isSpecialSeason, checkpoint, clock, episodeGaps, qualityLabel, savedCover, selectionFor, type Item, type SavedTitle, type Source } from './domain'
 
-const props=defineProps<{source:Source,sources:Source[],saved:SavedTitle[],items:Item[],trail:Item[],seasons:Item[],smart:boolean,search:string,playing:boolean,singleLibrary:boolean,expanded:string,selection?:Card,detailLoading:boolean}>()
-const emit=defineEmits<{choose:[item:Item],navigate:[path:Item[]],startSeries:[item:Item],openSaved:[title:SavedTitle],updateShelf:[title:SavedTitle,remove:boolean],correct:[item:Item],expand:[label:string],details:[item:Card],back:[],playDetail:[item:Card,mode?:'resume'|'restart'],version:[value:string]}>()
+const props=defineProps<{source:Source,sources:Source[],saved:SavedTitle[],items:Card[],trail:Item[],seasons:Item[],smart:boolean,search:string,playing:boolean,singleLibrary:boolean,expanded:string,posterSize:string,selection?:Card,detailLoading:boolean,
+  filmCards:Card[],updates:ReturnType<typeof useEpisodeUpdates>,layout:HomeLayout,works:Map<string,MovieWork>,progressMap:Map<string,SavedTitle>,unavailable:Set<string>}>()
+const emit=defineEmits<{choose:[item:Item],navigate:[path:Item[]],startSeries:[item:Item],openSaved:[title:SavedTitle],updateShelf:[title:SavedTitle,remove:boolean],correct:[item:Item],expand:[label:string],details:[item:Card],copy:[item:Card],show:[hit:SearchHit,season?:number,special?:Item],back:[],playDetail:[item:Card,mode?:'resume'|'restart'],version:[value:string]}>()
 const {t,locale}=useI18n()
 const watchedDate=computed(()=>new Intl.DateTimeFormat(locale.value,{dateStyle:'medium'}))
 const scroll=ref<HTMLElement>()
 const lastFocus=ref<HTMLElement>()
 const expanded=computed(()=>props.expanded)
+const unifiedHome=computed(()=>expanded.value==='unified' && !props.search)
+const sourceNames=computed(()=>new Map(props.sources.map(entry=>[entry.id,entry.name])))
+const selectionSource=computed(()=>props.selection?sourceId(props.selection):props.source.id)
+const work=computed(()=>props.selection?workFor(props.selection):undefined)
+const copyIndex=computed(()=>work.value?.copies.findIndex(hit=>hit.id===selectionSource.value && hit.item.key===props.selection?.key))
+const copyOptions=computed(()=>work.value?.copies.map((hit,index)=>{
+  const entry=props.progressMap.get(fileKey(hit.id,hit.item.key))
+  const status=props.unavailable.has(hit.id)?t('offline'):hit===work.value?.recommended?t('recommendedCopy'):''
+  const label=hit.item.key.startsWith('video:')?hit.item.name:hit.item.key.split(/[\\/]/).at(-1)
+  return {value:String(index),label:[sourceNames.value.get(hit.id),label,entry?.position?clock(entry.position):'',status].filter(Boolean).join(' · ')}
+})??[])
+
+/** 所有图片、详情和播放操作都使用封面对应的真实来源。 */
+function sourceId(item:Card) {
+  return item.sourceId??item.saved?.id??props.source.id
+}
+
+/** 按来源和文件定位作品，不用片名或者服务器内部编号跨源匹配。 */
+function workFor(item:Card) {
+  return props.works.get(fileKey(sourceId(item),item.key))
+}
+
+/** 手动切换只替换详情，不在浏览历史插入一层或沿用上一份文件的版本。 */
+function selectCopy(value:string) {
+  const hit=work.value?.copies[Number(value)]
+  if (hit) {
+    emit('copy',{...hit.item,sourceId:hit.id})
+  }
+}
 const focusKey=ref('')
 const story=ref<HTMLElement>()
 const expandedStory=ref(false)
 const clippedStory=ref(false)
-const directors=computed(()=>props.selection?.feature?.credits?.filter(person=>person.director).map(person=>person.name).join(' / '))
+const directors=computed(()=>props.selection?.feature?.credits?.filter(person=>person.director)??[])
 const cast=computed(()=>props.selection?.feature?.credits?.filter(person=>!person.director).slice(0,12).map(person=>({
-  name:person.name,detail:person.role,folder:false,key:'person:'+person.id,
+  person,name:person.name,detail:person.role,folder:false,key:'person:'+person.id,
   feature:{cover:!!person.tag,backdrop:false,tags:[person.id && person.tag || '',''] as [string,string],overview:'',genres:[],rating:null,minutes:null}
 })))
 const detailProgress=computed(()=>{
@@ -32,7 +69,7 @@ const detailProgress=computed(()=>{
     return
   }
   const version=item.selectedVersion
-  const local=props.saved.find(entry=>!entry.pinned && entry.id===(item.saved?.id??props.source.id) && entry.key===item.key && (!version || entry.version===version))
+  const local=props.saved.find(entry=>!entry.pinned && entry.id===sourceId(item) && entry.key===item.key && (!version || entry.version===version))
   const remote=item.feature?.remote
   if (remote && remoteWins(remote,local,version,(item.versions?.length??0)>1)) {
     return remote
@@ -64,6 +101,53 @@ const personal=computed(()=>{
   return {recent,favorites,finished}
 })
 const season=computed(()=>props.trail.at(-1)?.key.startsWith('season:')?props.trail.at(-1):undefined)
+const showKey=computed(()=>props.trail.at(-2)?.key??'')
+const seasonNumber=computed(()=>Number(season.value?.detail.replace(/^#/,'')) || props.items[0]?.feature?.seasonNumber || 0)
+const unread=computed(()=>new Set(season.value?props.updates.pending(props.source.id,showKey.value,seasonNumber.value):[]))
+
+/** 下拉列表保留原始季名，只给有新增集的季加提示。 */
+function seasonLabel(item:Item) {
+  const count=props.updates.pending(props.source.id,showKey.value,Number(item.detail.replace(/^#/,''))).length
+  return count && item.key!==season.value?.key?seasonName(item)+' · '+t('newEpisodes',{count},count):seasonName(item)
+}
+
+/** 按明确集号显示更新标识，不将未看过的旧集误标为新增。 */
+function newEpisode(item:Card) {
+  return unread.value.has(Number(/^(?:S\d+E|#)(\d+)$/.exec(item.detail)?.[1]))
+}
+const show=computed(()=>{
+  const parent=season.value && props.trail.at(-2)
+  return parent?workFor(parent):undefined
+})
+const showIndex=computed(()=>show.value?.copies.findIndex(hit=>hit.id===props.source.id && hit.item.key===props.trail.at(-2)?.key))
+const showOptions=computed(()=>show.value?.copies.map((hit,index)=>{
+  const count=props.updates.count(hit.id,hit.item.key)
+  const status=props.unavailable.has(hit.id)?t('offline'):count?t('newEpisodes',{count},count):''
+  return {value:String(index),label:[sourceNames.value.get(hit.id),hit.item.name,status].filter(Boolean).join(' · ')}
+})??[])
+
+const specialMismatch=ref(false)
+
+/** 正季传季号；特别篇需要核对真实标题，不能按序号直接跳转。 */
+function switchShow(index:string) {
+  const hit=show.value?.copies[Number(index)]
+  if (hit) {
+    specialMismatch.value=false
+    if (season.value && isSpecialSeason(season.value)) {
+      emit('show',hit,0,episode.value)
+      return
+    }
+    const number=season.value?.detail.replace(/^#/,'')??''
+    emit('show',hit,/^\d+$/.test(number)?Number(number):undefined)
+  }
+}
+const missingEpisodes=computed(()=>{
+  if (!season.value || props.search) {
+    return ''
+  }
+  const gaps=episodeGaps(props.items,season.value)
+  return gaps.length?t('episodeGaps',{numbers:gaps.join(locale.value.startsWith('zh')?'、':', ')}):''
+})
 const episodeKey=ref('')
 let previewTimer:number|undefined
 const episode=computed(()=>{
@@ -81,9 +165,11 @@ const episodeLabel=computed(()=>{
 const overflow=ref<Record<string,{prev:boolean,next:boolean}>>({})
 let observer:ResizeObserver|undefined
 const catalog=computed(()=>props.smart && !props.trail.length || isMediaServer(props.source.kind) && props.trail.length===1)
-const library=computed(()=>!props.search && !expanded.value && (catalog.value || !!season.value))
+const library=computed(()=>unifiedHome.value || !props.search && !expanded.value && (catalog.value || !!season.value))
 const feature=computed(()=>season.value?props.trail.at(-2):props.smart && !props.trail.length && props.items.length===1?props.items[0]:undefined)
 const hero=computed(()=>props.selection??(library.value?feature.value:undefined))
+const scenic=computed(()=>hero.value && (hero.value.feature?.backdrop || artChoice(selectionSource.value,hero.value,true)?.missing===false))
+const cover=computed(()=>hero.value && (hero.value.feature?.cover || artChoice(selectionSource.value,hero.value,false)?.missing===false))
 const current=computed(()=>props.selection??episode.value??hero.value)
 const position=computed(()=>props.selection?resumePosition.value:current.value && !watched(current.value)?progress(current.value):0)
 const duration=computed(()=>props.selection?detailProgress.value?.duration:current.value && progressByKey.value.get(current.value.key)?.duration)
@@ -102,6 +188,65 @@ const shortcuts=[
 ]
 const genres=computed(()=>expanded.value==='genres'?genreRepresentatives(props.items):[])
 const finishedKeys=computed(()=>new Set([...progressByKey.value].filter(([,entry])=>entry.finished).map(([key])=>key)))
+const sets=computed(()=>({label:'filmSets',entries:filmSets(props.items,props.source.id,props.works),shape:'poster'}))
+const filmography=shallowRef<{person:Credit,status:'loading'|'ready'|'failed',items:Card[]}>()
+const recommendations=computed(()=>props.selection && !season.value && (catalog.value || expanded.value.startsWith('unified'))
+  ?relatedFilms(props.selection,props.items,props.source.id,props.works):[])
+const related=computed(()=>filmography.value?.items??recommendations.value)
+const relatedHeading=computed(()=>filmography.value?t('personFilms',{name:filmography.value.person.name}):t('relatedFilms'))
+const relatedRow=ref<HTMLElement>()
+
+/** 同一人可能同时担任导演和演员，切换时按职务区分。 */
+function isFeatured(person:Credit) {
+  const active=filmography.value?.person
+  return !!person.id && active?.id===person.id && active.director===person.director
+}
+
+/** 只向当前影片所属服务器查询。切片、返回或改选人物后忽略迟到的响应。 */
+async function featurePerson(person:Credit) {
+  if (!person.id || !props.selection) {
+    return
+  }
+  if (isFeatured(person) && filmography.value?.status!=='failed') {
+    filmography.value=undefined
+    return
+  }
+  const id=selectionSource.value
+  const key=props.selection.key
+  const pending={person,status:'loading' as const,items:[]}
+  filmography.value=pending
+  delete limits.value.related
+  try {
+    const entries=await invoke<Item[]>('person_titles',{id,person:person.id,director:person.director})
+    if (filmography.value!==pending) {
+      return
+    }
+    const items=entries.filter(item=>item.key!==key).map(item=>({...item,sourceId:id}))
+    filmography.value={person,status:'ready',items}
+  } catch {
+    if (filmography.value!==pending) {
+      return
+    }
+    filmography.value={person,status:'failed',items:[]}
+  }
+  await nextTick()
+  if (!props.playing && isFeatured(person)) {
+    relatedRow.value?.scrollIntoView({block:'nearest'})
+  }
+}
+
+/** 人物查询中的剧集可能不在已浏览目录中，使用其真实剧集键直接选季。 */
+function openRelated(item:Card) {
+  if (item.folder && item.sourceId) {
+    emit('show',{id:item.sourceId,item,parent:'',series:null})
+    return
+  }
+  details(item)
+}
+
+watch([()=>props.selection,selectionSource],()=>{
+  filmography.value=undefined
+})
 const shelves=computed<{label:string,entries:Card[],shape:string}[]>(()=>{
   const section=expanded.value
   const home=!props.trail.length || catalog.value
@@ -112,6 +257,34 @@ const shelves=computed<{label:string,entries:Card[],shape:string}[]>(()=>{
   ]
   if (section==='genres') {
     return []
+  }
+  if (section==='filmSets' || section==='unifiedSets') {
+    return sets.value.entries.length?[sets.value]:[]
+  }
+  if (section.startsWith('filmSet:') || section.startsWith('unifiedSet:')) {
+    const entries=props.filmCards
+    return entries.length?[{label:'filmSets',entries,shape:'poster'}]:[]
+  }
+  if (['unified','unifiedMovies','unifiedShows'].includes(section)) {
+    const movies={label:'movies',entries:props.items.filter(item=>!item.folder),shape:'poster'}
+    const shows={label:'shows',entries:props.items.filter(isSeries),shape:'poster'}
+    if (!unifiedHome.value) {
+      const results=section==='unified'?[shows,movies]:[section==='unifiedMovies'?movies:shows]
+      return results.filter(row=>row.entries.length)
+    }
+    const seen=new Set<MovieWork>()
+    const recent=personal.value.recent.filter(item=>{
+      const group=workFor(item)
+      if (!group || isSeparated(group)) {
+        return true
+      }
+      if (seen.has(group)) {
+        return false
+      }
+      seen.add(group)
+      return true
+    })
+    return arrangeHome([{...personalRows[0],entries:recent},movies,shows,sets.value,...personalRows.slice(1)].filter(row=>row.entries.length),props.layout)
   }
   const saved=personalRows.find(row=>row.label===section)
   if (saved) {
@@ -126,13 +299,14 @@ const shelves=computed<{label:string,entries:Card[],shape:string}[]>(()=>{
   if (catalog.value && !props.search && props.items.length) {
     const unseen=collection(props.items,'unwatched',finishedKeys.value)
     const rated=collection(props.items,'topRated',finishedKeys.value)
-    return [
+    return arrangeHome([
       personalRows[0],
       {label:'shortcuts',entries:[],shape:'shortcuts'},
       {label:'unwatched',entries:unseen,shape:'poster'},
+      sets.value,
       {label:'topRated',entries:rated.length>1?rated:[],shape:'poster'},
       ...personalRows.slice(1)
-    ].filter(row=>row.label==='shortcuts' || row.entries.length)
+    ].filter(row=>row.label==='shortcuts' || row.entries.length),props.layout)
   }
   return [
     ...home && !props.search?personalRows.slice(0,1):[],
@@ -181,7 +355,7 @@ onBeforeUnmount(()=>{
   cancelPreview()
   observer?.disconnect()
 })
-watch([shelves,library,()=>props.selection],measureRails,{flush:'post'})
+watch([shelves,library,related,()=>props.selection,()=>props.posterSize],measureRails,{flush:'post'})
 watch(summary,()=>{
   expandedStory.value=false
   clippedStory.value=false
@@ -192,7 +366,7 @@ watch([summary,expandedStory],measureRails,{flush:'post'})
 function railScroll(event:Event,label:string,total:number) {
   const target=event.currentTarget as HTMLElement
   measureRail(target)
-  if (library.value && visibleCount(label)<total && target.scrollLeft+target.clientWidth*1.5>=target.scrollWidth) {
+  if ((library.value || label==='related') && visibleCount(label)<total && target.scrollLeft+target.clientWidth*1.5>=target.scrollWidth) {
     reveal(label,total)
   }
 }
@@ -200,6 +374,7 @@ function railScroll(event:Event,label:string,total:number) {
 /** 进入某季时定位到最近的续播集；用户选集后不再跟随进度变化跳转。 */
 watch([season,()=>props.items],async ([current],[previous])=>{
   cancelPreview()
+  specialMismatch.value=false
   if (current===previous && props.items.some(item=>item.key===episodeKey.value)) {
     return
   }
@@ -207,8 +382,15 @@ watch([season,()=>props.items],async ([current],[previous])=>{
   if (!current) {
     return
   }
-  const saved=props.saved.find(entry=>entry.id===props.source.id && entry.position && entry.season===current.key)
-  const index=props.items.findIndex(item=>item.key===saved?.key)
+  const seasonKey=current.key.startsWith('season:.local:')?showKey.value+':'+current.detail:current.key
+  const saved=props.saved.find(entry=>entry.id===props.source.id && entry.position && entry.season===seasonKey)
+  const resume=props.items.findIndex(item=>item.key===saved?.key)
+  const index=resume>=0?resume:props.items.findIndex(newEpisode)
+  await highlightEpisode(index)
+},{immediate:true,flush:'post'})
+
+/** 选中实际存在的分集并恢复可见范围，不触发播放。 */
+async function highlightEpisode(index:number) {
   if (index<0) {
     return
   }
@@ -220,7 +402,15 @@ watch([season,()=>props.items],async ([current],[previous])=>{
   if (card && rail) {
     rail.scrollLeft=card.getBoundingClientRect().left-rail.getBoundingClientRect().left-(rail.clientWidth-card.clientWidth)/2
   }
-},{immediate:true,flush:'post'})
+}
+
+/** 切源只接受核对过的目标键；没有匹配时原页保持可用。 */
+function selectSpecial(key?:string) {
+  specialMismatch.value=!key
+  if (key) {
+    void highlightEpisode(props.items.findIndex(item=>item.key===key))
+  }
+}
 
 /** 鼠标短暂划过不跳集，也不为预览额外请求资料。 */
 function previewEpisode(item:Card) {
@@ -240,8 +430,23 @@ function cancelPreview() {
 
 /** 海报只展示已有资料，剧集不把某一集时长误作全剧时长。 */
 function posterFacts(item:Card) {
+  if (isSeries(item)) {
+    const group=item.sourceId && workFor(item)
+    const count=group && !isSeparated(group)?props.updates.total(group.copies):props.updates.count(sourceId(item),item.key)
+    if (count) {
+      return t('newEpisodes',{count},count)
+    }
+  }
+  if (item.setName) {
+    return t('filmCount',{count:item.parts})
+  }
   const duration=!item.folder && item.feature?.minutes?t('minutes',{n:item.feature.minutes}):''
   const genre=item.feature?.genres[0]
+  if (item.sourceId) {
+    const group=workFor(item)
+    const label=group && group.copies.length>1 && !isSeparated(group)?t('copyCount',{count:group.copies.length}):sourceNames.value.get(item.sourceId)
+    return [label,item.detail,duration].filter(Boolean).join(' · ')
+  }
   return [item.detail,duration,genre].filter(Boolean).join(' · ')
 }
 
@@ -276,7 +481,8 @@ function toTop() {
 function capture() {
   const rails=Array.from(scroll.value?.querySelectorAll<HTMLElement>('[data-rail]')??[])
   return {top:scroll.value?.scrollTop??0,left:Object.fromEntries(rails.map(rail=>[rail.dataset.rail!,rail.scrollLeft])),
-    limits:{...limits.value},focus:focusKey.value,episode:episodeKey.value,story:expandedStory.value}
+    limits:{...limits.value},focus:focusKey.value,episode:episodeKey.value,story:expandedStory.value,
+    films:filmography.value?.status==='ready'?filmography.value:undefined}
 }
 
 /** 等待增量渲染的卡片挂载后再定位，不触发浏览器的自动滚动。 */
@@ -284,6 +490,7 @@ async function restoreView(view:ReturnType<typeof capture>) {
   limits.value=view.limits
   episodeKey.value=view.episode
   expandedStory.value=view.story
+  filmography.value=view.films
   await nextTick()
   if (!scroll.value) {
     return
@@ -296,7 +503,7 @@ async function restoreView(view:ReturnType<typeof capture>) {
   cards.find(card=>card.dataset.card===view.focus)?.focus({preventScroll:true})
 }
 
-defineExpose({capture,restoreView,toTop})
+defineExpose({capture,restoreView,toTop,selectSpecial})
 
 watch(()=>props.playing,async playing=>{
   if (playing) {
@@ -307,27 +514,35 @@ watch(()=>props.playing,async playing=>{
   lastFocus.value?.focus({preventScroll:true})
 })
 
+/** 续播卡绑定具体版本，跨源海报和收藏卡按文件读取状态。 */
+function cardRecord(item:Card) {
+  if (item.saved && !item.saved.pinned) {
+    return item.saved
+  }
+  if (item.sourceId || item.saved) {
+    return props.progressMap.get(fileKey(sourceId(item),item.key))
+  }
+  return progressByKey.value.get(item.key)
+}
+
 /** 按来源区分同名文件，收藏卡沿用对应来源的最新状态。 */
 function watched(item:Card) {
-  if (item.saved && !item.saved.pinned) {
-    return item.saved.finished
-  }
-  return (!item.saved || item.saved.id===props.source.id) && progressByKey.value.get(item.key)?.finished
+  return cardRecord(item)?.finished
 }
 
 /** 多个来源可能有相同文件键，跨来源卡片必须使用自己的记录。 */
 function progress(item:Card) {
-  return item.saved?.position??progressByKey.value.get(item.key)?.position??0
+  return cardRecord(item)?.position??0
 }
 
-/** 收藏按文件而非版本区分，允许从详情和跨来源封面取消。 */
+/** 可靠匹配的作品共享收藏；没有匹配时保持旧的文件级收藏。 */
 function isPinned(item:Card) {
-  return props.saved.some(entry=>entry.pinned && entry.key===item.key && entry.id===(item.saved?.id??props.source.id))
+  return workFor(item)?.pinned??props.saved.some(entry=>entry.pinned && entry.key===item.key && entry.id===sourceId(item))
 }
 
 /** 仅保留播放定位和封面字段，不持久化目录列表。 */
 function pin(item:Card) {
-  const entry=item.saved??selectionFor(item,props.source.id,props.trail)
+  const entry=item.saved??selectionFor(item,sourceId(item),item.sourceId?[]:props.trail)
   emit('updateShelf',{...entry,id:entry.id!,pinned:true,position:0,duration:0},isPinned(item))
 }
 
@@ -341,7 +556,7 @@ function slide(event:MouseEvent,direction:number) {
 
 /** 已有进度用底部橙线表达，不在封面中央重复时间。 */
 function watchedPercent(item:Card) {
-  const record=item.saved??progressByKey.value.get(item.key)
+  const record=cardRecord(item)
   return record?.duration && !record.finished?Math.min(100,100*record.position/record.duration):0
 }
 
@@ -356,6 +571,21 @@ function details(item:Card) {
 
 /** 播放不离开当前目录。 */
 function choose(item:Card) {
+  if (item.setName) {
+    emit('expand',(expanded.value.startsWith('unified')?'unifiedSet:':'filmSet:')+item.setName)
+    return
+  }
+  if (item.sourceId && item.folder) {
+    const hit=workFor(item)?.copies.find(entry=>entry.id===item.sourceId && entry.item.key===item.key)
+    if (hit) {
+      emit('show',hit)
+    }
+    return
+  }
+  if (item.sourceId) {
+    emit('playDetail',item,progress(item)?'resume':undefined)
+    return
+  }
   if (item.saved?.position && !item.saved.finished) {
     emit('playDetail',item,'resume')
     return
@@ -365,6 +595,19 @@ function choose(item:Card) {
     return
   }
   emit('choose',item)
+}
+
+/** 统一首页的“查看全部”保留全库范围，不跳回当前单源分类。 */
+function expandShelf(label:string) {
+  if (unifiedHome.value && label==='filmSets') {
+    emit('expand','unifiedSets')
+    return
+  }
+  if (unifiedHome.value && ['movies','shows'].includes(label)) {
+    emit('expand',label==='movies'?'unifiedMovies':'unifiedShows')
+    return
+  }
+  emit('expand',label==='shortcuts'?'catalog':label)
 }
 
 /** 切换同一部剧的季，不在路径中叠加多个季。 */
@@ -377,6 +620,9 @@ function selectSeason(key:string) {
 
 /** 本地季号随界面语言实时翻译，服务端季名称保留原文。 */
 function seasonName(item:Item) {
+  if (isSpecialSeason(item)) {
+    return t('specials')
+  }
   if (!item.key.startsWith('season:.local:')) {
     return item.name
   }
@@ -443,12 +689,12 @@ function move(event:KeyboardEvent) {
 </script>
 
 <template>
-  <section ref="scroll" class="cinema" @keydown="move">
-    <motion.article v-if="hero && current" :key="hero.key" :initial="{opacity:0,y:10}" :animate="{opacity:1,y:0}" class="details" :class="{scenic:hero.feature?.backdrop,episodic:season && !selection}" :data-testid="selection?'movie-detail':'feature'">
-      <Artwork v-if="hero.feature?.backdrop" :item="hero" :id="selection?.saved?.id??source.id" wide/>
+  <section ref="scroll" class="cinema" :data-poster-size="posterSize" @keydown="move">
+    <motion.article v-if="hero && current" :key="hero.key" :initial="{opacity:0,y:10}" :animate="{opacity:1,y:0}" class="details" :class="{scenic,episodic:season && !selection}" :data-testid="selection?'movie-detail':'feature'">
+      <Artwork v-if="scenic" :item="hero" :id="selectionSource" wide/>
       <div class="details-copy">
         <div class="title-stack">
-          <Artwork v-if="!hero.feature?.backdrop && hero.feature?.cover" :item="hero" :id="selection?.saved?.id??source.id"/>
+          <Artwork v-if="!scenic && cover" :item="hero" :id="selectionSource"/>
           <h1 :title="hero.name">{{hero.name}}</h1>
           <button class="play-pill" :data-testid="selection?'detail-play':'hero-play'" :disabled="!selection && !items.length"
             :style="{'--progress':position && duration?100*position/duration+'%':'100%'}"
@@ -461,7 +707,8 @@ function move(event:KeyboardEvent) {
             <button v-if="!selection && !season && isSeries(hero)" data-testid="episodes" :aria-label="t('episodes')" @click="choose(hero)"><Layers/></button>
             <button v-if="!selection && !current.folder" data-testid="details" :aria-label="t('details')" @click="details(current)"><Info/></button>
             <button v-if="!current.folder" :data-testid="selection?'detail-pin':'pin'" :aria-pressed="isPinned(current)" :aria-label="t(isPinned(current)?'unpin':'pin')" @click="pin(current)"><Bookmark :fill="isPinned(current)?'currentColor':'none'"/></button>
-            <button v-if="selection && smart && !selection.saved" data-testid="correct-title" :aria-label="t('correctTitle')" @click="emit('back');emit('correct',selection)"><Pencil/></button>
+            <ArtworkEditor v-if="selection || isSeries(hero)" :key="selectionSource+hero.key" :id="selectionSource" :item="hero"/>
+            <button v-if="selection && smart && !selection.saved && !selection.sourceId" data-testid="correct-title" :aria-label="t('correctTitle')" @click="emit('back');emit('correct',selection)"><Pencil/></button>
             <button v-if="selection?.saved && !selection.saved.pinned && !selection.saved.remoteOnly" data-testid="forget-progress" :aria-label="t(selection.saved.finished?'forgetFinished':'clearProgress')" @click="emit('updateShelf',selection.saved,true);emit('back')"><Trash2/></button>
           </div>
         </div>
@@ -474,26 +721,62 @@ function move(event:KeyboardEvent) {
           </div>
           <p v-if="selection || summary" ref="story" :data-testid="selection?'synopsis':'episode-story'" :class="{full:expandedStory}">{{summary || t(detailLoading?'loading':'noOverview')}}</p>
           <button v-if="clippedStory || expandedStory" class="read-more" :aria-expanded="expandedStory" @click="expandedStory=!expandedStory">{{t(expandedStory?'collapseStory':'expandStory')}}</button>
-          <div v-if="score || directors" class="row credits">
+          <div v-if="score || directors.length" class="row credits">
             <span v-if="score" class="row" :aria-label="t('rating')"><Star fill="currentColor"/>{{score.toFixed(1)}}</span>
-            <span v-if="directors"><small>{{t('director')}}</small> {{directors}}</span>
+            <span v-if="directors.length" class="directors"><small>{{t('director')}}</small>
+              <template v-for="person in directors" :key="person.id??person.name">
+                <button v-if="person.id" data-testid="director-films" :aria-pressed="isFeatured(person)" :data-tip="t('personFilms',{name:person.name})" @click="featurePerson(person)">{{person.name}}</button>
+                <span v-else>{{person.name}}</span>
+              </template>
+            </span>
           </div>
+          <div v-if="!selection && season && show && showOptions.length>1" class="row edition">
+            <ChoiceMenu test-id="show-copy" :label="t('chooseCopy')" :model-value="String(showIndex)" :options="showOptions" @update:model-value="switchShow"/>
+            <button class="copy-layout" data-testid="show-layout" @click="separateMovie(show,!isSeparated(show))">{{t(isSeparated(show)?'mergeFilm':'splitFilm')}}</button>
+          </div>
+          <small v-if="specialMismatch && !selection" data-testid="special-mismatch" role="status">{{t('specialMismatch')}}</small>
           <div v-if="selection" class="row edition">
             <ChoiceMenu v-if="selection.versions && selection.versions.length>1" test-id="detail-version" :label="t('version')" :model-value="selection.selectedVersion" :options="selection.versions.map(entry=>({value:entry.id,label:entry.title}))" @update:model-value="emit('version',$event)"/>
             <span v-else-if="selection.versions?.length" class="cut">{{selection.versions[0].title}}</span>
             <span v-if="editionFacts" data-testid="edition-facts">{{editionFacts}}</span>
-            <span>{{sources.find(entry=>entry.id===(selection?.saved?.id??source.id))?.name}}</span>
+            <template v-if="work && work.copies.length>1">
+              <ChoiceMenu test-id="detail-copy" :label="t('chooseCopy')" :model-value="String(copyIndex)" :options="copyOptions" @update:model-value="selectCopy"/>
+              <button class="copy-layout" data-testid="copy-layout" @click="separateMovie(work,!isSeparated(work))">{{t(isSeparated(work)?'mergeFilm':'splitFilm')}}</button>
+            </template>
+            <span v-else>{{sourceNames.get(selectionSource)}}</span>
           </div>
         </div>
       </div>
       <section v-if="selection && cast?.length" class="cast">
         <h2>{{t('cast')}}</h2>
         <div class="row" data-rail="cast">
-          <div v-for="actor in cast" :key="actor.key+actor.name" class="row credit">
-            <span v-if="actor.feature.cover" class="portrait"><Artwork :id="selection.saved?.id??source.id" :item="actor"/></span>
-            <div>{{actor.name}}<small v-if="actor.detail">{{actor.detail}}</small></div>
+          <component :is="actor.person.id?'button':'div'" v-for="actor in cast" :key="actor.key+actor.name+actor.detail" class="row credit"
+            :data-testid="actor.person.id?'actor-films':undefined" :aria-pressed="actor.person.id?isFeatured(actor.person):undefined"
+            :data-tip="actor.person.id?t('personFilms',{name:actor.name}):undefined" @click="featurePerson(actor.person)">
+            <span v-if="actor.feature.cover" class="portrait"><Artwork :id="selectionSource" :item="actor"/></span>
+            <span>{{actor.name}}<small v-if="actor.detail">{{actor.detail}}</small></span>
+          </component>
+        </div>
+      </section>
+      <section v-if="selection && (filmography || related.length)" ref="relatedRow" class="shelf related">
+        <div class="row shelf-heading">
+          <h2 class="cut">{{relatedHeading}}</h2>
+          <button v-if="filmography" class="see-all" data-testid="close-person" @click="filmography=undefined">{{t('close')}}</button>
+        </div>
+        <div v-if="filmography && !related.length" class="row" role="status" data-testid="person-status">
+          <small>{{t(filmography.status==='loading'?'loading':filmography.status==='failed'?'personFailed':'noPersonFilms')}}</small>
+          <button v-if="filmography.status==='failed'" class="see-all" data-testid="retry-person" @click="featurePerson(filmography.person)">{{t('retry')}}</button>
+        </div>
+        <div v-else :key="relatedHeading" class="covers rail poster" data-rail="related" :aria-label="relatedHeading" @scroll.passive="railScroll($event,'related',related.length)">
+          <div v-for="item in related.slice(0,visibleCount('related'))" :key="fileKey(sourceId(item),item.key)" class="tile">
+            <button class="cover-card" :data-testid="filmography?'person-film':'related-film'" :data-card="'related:'+fileKey(sourceId(item),item.key)" @focus="focusCard($event,item)" @click="openRelated(item)">
+              <span class="cover"><Artwork :item="item" :id="sourceId(item)" poster/></span>
+              <span class="caption">{{item.name}}</span>
+            </button>
           </div>
         </div>
+        <button v-if="related.length && overflow.related?.prev" class="slide prev" :aria-label="t('prevPage')" @click="slide($event,-1)"><ChevronLeft/></button>
+        <button v-if="related.length && overflow.related?.next" class="slide next" :aria-label="t('nextPage')" @click="slide($event,1)"><ChevronRight/></button>
       </section>
     </motion.article>
     <motion.div v-show="!selection" :key="expanded" :initial="{opacity:0,y:7}" :animate="{opacity:1,y:0}" class="sections">
@@ -511,11 +794,15 @@ function move(event:KeyboardEvent) {
       </button>
     </div>
     <section v-for="shelf in shelves" :key="shelf.label" class="shelf">
-      <div v-if="season || !expanded && !(library && shelf.label==='continueWatching')" class="row shelf-heading">
-        <ChoiceMenu v-if="season && shelf.label==='videos'" class="season" test-id="season" :label="t('episodes')" :model-value="season.key" :options="seasons.map(entry=>({value:entry.key,label:seasonName(entry)}))" @update:model-value="selectSeason"/>
-        <small v-if="season && shelf.label==='videos'" class="season-count" data-testid="season-count">{{t('episodeCount',{count:shelf.entries.length},shelf.entries.length)}}</small>
+      <div v-if="season || unifiedHome || !expanded && !(library && shelf.label==='continueWatching')" class="row shelf-heading">
+        <ChoiceMenu v-if="season && shelf.label==='videos'" class="season" test-id="season" :label="t('episodes')" :model-value="season.key" :options="seasons.map(entry=>({value:entry.key,label:seasonLabel(entry)}))" @update:model-value="selectSeason"/>
+        <div v-if="season && shelf.label==='videos'" class="row season-count">
+          <button v-if="unread.size && !search" class="see-all" data-testid="read-episodes" :title="t('readEpisodes')" :aria-label="t('readEpisodes')" @click="updates.read(source.id,showKey,seasonNumber)">{{t('newEpisodes',{count:unread.size},unread.size)}} · {{t('dismissUpdates')}}</button>
+          <small v-if="missingEpisodes" class="cut" data-testid="episode-gaps" :title="missingEpisodes">{{missingEpisodes}}</small>
+          <small data-testid="season-count">{{t('episodeCount',{count:shelf.entries.length},shelf.entries.length)}}</small>
+        </div>
         <h2 v-if="!season || shelf.label!=='videos'">{{t(shelf.label)}}<small class="sr-only">{{shelf.entries.length}}</small></h2>
-        <button v-if="library && !season" class="see-all" @click="emit('expand',shelf.label==='shortcuts'?'catalog':shelf.label)">{{t('seeAll')}}</button>
+        <button v-if="library && !season" class="see-all" :data-testid="'expand-'+shelf.label" @click="expandShelf(shelf.label)">{{t('seeAll')}}</button>
       </div>
       <div v-if="shelf.shape==='shortcuts'" class="covers rail shortcuts" data-rail="shortcuts" @scroll.passive="measureRail($event.currentTarget as HTMLElement)">
         <button v-for="link in shortcuts" :key="link.label" class="cover-card" :data-testid="'shortcut-'+link.label" :data-card="'shortcut:'+link.label" @focus="focusKey='shortcut:'+link.label" @click="emit('expand',link.label)">
@@ -523,26 +810,27 @@ function move(event:KeyboardEvent) {
         </button>
       </div>
       <div v-else class="covers" :data-rail="shelf.label" :aria-label="t(shelf.label.startsWith('genre:')?'genres':shelf.label)" :class="[shelf.shape,{rail:library}]" @scroll.passive="railScroll($event,shelf.label,shelf.entries.length)">
-        <div v-for="item in shelf.entries.slice(0,visibleCount(shelf.label))" :key="item.saved?JSON.stringify([item.saved.id,item.key,item.saved.version]):item.key" class="tile">
-          <button class="cover-card" :data-testid="item.saved?(item.saved.pinned?'favorite':item.saved.finished?'finished':'continue'):item.folder?'folder':'video'" :title="shelf.shape==='poster' && item.feature?.overview?undefined:item.name"
+        <div v-for="item in shelf.entries.slice(0,visibleCount(shelf.label))" :key="JSON.stringify([sourceId(item),item.key,item.saved?.version])" class="tile">
+          <button class="cover-card" :data-testid="item.setName?'film-set':item.saved?(item.saved.pinned?'favorite':item.saved.finished?'finished':'continue'):item.folder?'folder':'video'" :title="!item.setName && shelf.shape==='poster' && item.feature?.overview?undefined:item.name"
             :class="{'current-episode':episode?.key===item.key}" :aria-current="season && episode?.key===item.key?'true':undefined"
-            @pointerenter="season && $event.pointerType==='mouse' && previewEpisode(item)" @pointerleave="cancelPreview" :data-card="JSON.stringify([shelf.label,item.saved?.id,item.key,item.saved?.version])" @focus="focusCard($event,item)"
+            @pointerenter="season && $event.pointerType==='mouse' && previewEpisode(item)" @pointerleave="cancelPreview" :data-card="JSON.stringify([shelf.label,sourceId(item),item.key,item.saved?.version])" @focus="focusCard($event,item)"
             @click="shelf.shape==='poster' || item.saved?.pinned?details(item):choose(item)">
             <span class="cover">
-              <Artwork :item="item" :id="item.saved?.id??source.id" :poster="shelf.shape==='poster'" :wide="shelf.shape!=='poster' && !!item.feature?.backdrop"/>
-              <span v-if="shelf.shape==='poster' && item.feature?.overview" class="poster-preview" data-testid="poster-preview">
+              <Artwork :item="item" :id="sourceId(item)" :poster="shelf.shape==='poster'" :wide="shelf.shape!=='poster' && !!item.feature?.backdrop"/>
+              <span v-if="!item.setName && shelf.shape==='poster' && item.feature?.overview" class="poster-preview" data-testid="poster-preview">
                 <span v-if="item.feature.genres.length" class="cut">{{item.feature.genres.join(' / ')}}</span>
                 <span>{{item.feature.overview}}</span>
               </span>
               <span v-if="watchedPercent(item)" class="watched" :style="{'--watched':watchedPercent(item)+'%'}"></span>
               <span v-if="item.folder && !item.feature" class="folder-symbol"><Folder/></span>
-              <span v-if="!watched(item) && !progress(item) && (shelf.shape==='poster' || season)" class="new-corner" :aria-label="t('unwatched')"></span>
+              <span v-if="season && newEpisode(item)" class="episode-badge" data-testid="new-episode">{{t('newEpisode')}}</span>
+              <span v-else-if="!item.setName && !watched(item) && !progress(item) && (shelf.shape==='poster' || season)" class="new-corner" :aria-label="t('unwatched')"></span>
               <span v-if="shelf.shape!=='poster' || item.folder && !item.feature?.overview" class="cover-action"><component :is="item.folder?ChevronRight:Play" fill="currentColor"/></span>
             </span>
             <template v-if="shelf.shape==='poster'">
               <span class="poster-title">
                 <span class="caption">{{item.name}}</span>
-                <span v-if="item.feature?.rating" class="poster-score" :aria-label="t('rating')+' '+item.feature.rating.toFixed(1)"><Star fill="currentColor"/>{{item.feature.rating.toFixed(1)}}</span>
+                <span v-if="!item.setName && item.feature?.rating" class="poster-score" :aria-label="t('rating')+' '+item.feature.rating.toFixed(1)"><Star fill="currentColor"/>{{item.feature.rating.toFixed(1)}}</span>
               </span>
               <small class="poster-facts" data-testid="poster-facts">{{posterFacts(item)}}</small>
             </template>
@@ -565,7 +853,8 @@ function move(event:KeyboardEvent) {
     <section v-if="expanded==='favorites' && !search && !shelves.length" class="personal-empty" data-testid="favorites-empty">
       <Bookmark/><h2>{{t('noFavorites')}}</h2><p>{{t('favoriteHint')}}</p>
     </section>
-    <p v-else-if="expanded && !shelves.length && !genres.length" class="empty">{{t('noItems')}}</p>
+    <p v-else-if="library && !season && items.length && !shelves.length" class="empty">{{t('hiddenShelves')}}</p>
+    <p v-else-if="expanded && !shelves.length && !genres.length" class="empty">{{t(unifiedHome?'unifiedEmpty':'noItems')}}</p>
     </motion.div>
   </section>
 </template>

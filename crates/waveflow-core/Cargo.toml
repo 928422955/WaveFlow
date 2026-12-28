@@ -1,16 +1,25 @@
 [package]
 name = "waveflow-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:axum", "dep:encoding_rs", "dep:futures-util", "dep:keyring",
+    "dep:imagesize", "dep:libloading", "dep:regex", "dep:rusqlite", "dep:walkdir", "serde_json/raw_value",
+]
+
 [dependencies]
-encoding_rs = "0.8"
-libloading = "0.8"
-axum = "0.8"
+imagesize = { version = "0.14", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
+encoding_rs = { version = "0.8", optional = true }
+futures-util = { version = "0.3", optional = true }
+libloading = { version = "0.8", optional = true }
+axum = { version = "0.8", optional = true }
 tempfile = "3"
-regex = "1"
-walkdir = "2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+regex = { version = "1", optional = true }
+walkdir = { version = "2", optional = true }
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls","stream"] }
@@ -22,7 +31,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
+keyring = { version = "3", features = ["windows-native"], optional = true }
 
 [dev-dependencies]
 rpassword = "7"

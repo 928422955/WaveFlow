@@ -7,11 +7,11 @@ import { ArrowLeft, FolderOpen, Globe, LoaderCircle, Search, X } from 'lucide-vu
 import ChoiceMenu from './ChoiceMenu.vue'
 import { languageName, type CachedSubtitle, type Details, type Selection } from './domain'
 
-import { aggregateSubtitles, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, type SubtitleHit as Candidate } from './subtitleSearch'
+import { aggregateSubtitles, episodeTags, matchesEpisode, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, subtitleTerm, type SubtitleProfile, type SubtitleHit as Candidate } from './subtitleSearch'
 
 interface SubtitleFile { index:number; name:string }
-const props=defineProps<{generation:number,item:Selection,preferred:string,duration:number}>()
-const emit=defineEmits<{back:[],close:[],applied:[choice:CachedSubtitle]}>()
+const props=defineProps<{generation:number,item:Selection,preferred:string,duration:number,profile:SubtitleProfile}>()
+const emit=defineEmits<{back:[],close:[],applied:[choice:CachedSubtitle,track:number]}>()
 const {t,locale}=useI18n()
 const identity=subtitleIdentity(props.item)
 let initialQuery=identity.query
@@ -32,7 +32,8 @@ const applyError=ref('')
 const language=ref(searchLanguage(props.preferred,locale.value))
 const remote=ref<Candidate[]>([])
 const fetchingRemote=ref(false)
-const aggregate=computed(()=>aggregateSubtitles([...remote.value,...results.value],props.duration))
+const requestedEpisode=computed(()=>episodeTags(lastQuery.value)[0]??episode.value)
+const aggregate=computed(()=>aggregateSubtitles([...remote.value,...results.value],props.duration,requestedEpisode.value,props.profile))
 const names=computed(()=>new Intl.DisplayNames([locale.value],{type:'language'}))
 const languages=computed(()=>{
   const codes=new Set(['zh','zh-Hant','en','ja','ko',...aggregate.value.flatMap(item=>item.codes)])
@@ -42,7 +43,7 @@ const visibleResults=computed(()=>aggregate.value.filter(item=>language.value===
 const displayedResults=computed(()=>visibleResults.value.slice(0,limit.value).map(item=>({...item,...subtitleDisplay(item)})))
 const visibleFiles=computed(()=>files.value.filter(file=>{
   const codes=subtitleLanguages('',file.name)
-  return !codes.length || language.value==='all' || codes.includes(language.value)
+  return matchesEpisode(file.name,requestedEpisode.value) && (!codes.length || language.value==='all' || codes.includes(language.value))
 }))
 const busy=computed(()=>searching.value || fetchingRemote.value)
 let remoteRevision=0
@@ -117,7 +118,7 @@ function attribution(item:Candidate & {codes:string[]}) {
 
 /** 每家服务独立回填，改词或切换目录后丢弃旧响应。 */
 async function searchPublic(provider:'open'|'xunlei',term:string,current:number) {
-  const [title,entries]=await invoke<[string,Candidate[]]>('public_subtitles',{provider,generation:props.generation,query:term,episode:episode.value})
+  const [title,entries]=await invoke<[string,Candidate[]]>('public_subtitles',{provider,generation:props.generation,query:term,episode:requestedEpisode.value})
   if (current!==revision) {
     return
   }
@@ -144,15 +145,16 @@ async function search() {
   results.value=[]
   remote.value=[]
   void searchRemote(current)
+  const title=subtitleTerm(term)
   if (directory.value) {
     try {
-      const entries=await invoke<{name:string,path:string}[]>('local_subtitles',{directory:directory.value,query:term,episode:episode.value})
+      const entries=await invoke<{name:string,path:string}[]>('local_subtitles',{directory:directory.value,query:title,episode:requestedEpisode.value})
       if (current!==revision) {
         return
       }
       results.value=entries.map((entry,id)=>({...entry,id,release:'',language:''}))
       matched.value=directory.value.split(/[\\/]/).at(-1)??''
-      notice.value=entries.length?'':'noSub'
+      notice.value=aggregate.value.length?'':'noSub'
     } catch {
       if (current===revision) {
         notice.value='subtitleUnavailable'
@@ -164,14 +166,14 @@ async function search() {
     }
     return
   }
-  const domestic=searchPublic('xunlei',term,current)
-  const primary=searchPublic('open',term,current)
+  const domestic=searchPublic('xunlei',title,current)
+  const primary=searchPublic('open',title,current)
   const extra=invoke<boolean>('subtitle_available').then(async configured=>{
     if (!configured || current!==revision) {
       return
     }
-    const tag=episode.value?.map(value=>String(value).padStart(2,'0'))
-    const keyword=tag && !/S\d+E\d+/i.test(term)?term+' S'+tag[0]+'E'+tag[1]:term
+    const tag=requestedEpisode.value?.map(value=>String(value).padStart(2,'0'))
+    const keyword=tag && !episodeTags(title).length?title+' S'+tag[0]+'E'+tag[1]:title
     const entries=await invoke<Candidate[]>('subtitle_search',{query:keyword})
     if (current===revision) {
       results.value.push(...entries)
@@ -182,7 +184,7 @@ async function search() {
   if (current!==revision) {
     return
   }
-  if (!results.value.length) {
+  if (!aggregate.value.length) {
     const responded=domesticStatus.status==='fulfilled' || openStatus.status==='fulfilled' || (extraStatus.status==='fulfilled' && extraStatus.value)
     notice.value=responded?'noSub':'error.network'
   }
@@ -198,8 +200,8 @@ async function choose(entry:Candidate,file?:SubtitleFile) {
   applyError.value=''
   try {
     if (entry.path) {
-      await invoke('attach',{path:entry.path,generation:props.generation})
-      emit('applied',{id:entry.id,index:0,name:entry.name,path:entry.path})
+      const track=await invoke<number>('attach',{path:entry.path,generation:props.generation})
+      emit('applied',{id:entry.id,index:0,name:entry.name,path:entry.path},track)
       emit('close')
       return
     }
@@ -213,8 +215,8 @@ async function choose(entry:Candidate,file?:SubtitleFile) {
       return
     }
     const choice={id:entry.id,index:file?.index??0,name:file?.name??entry.name,provider:entry.provider}
-    const id=await invoke<number>('subtitle_apply',{...choice,generation:props.generation})
-    emit('applied',{...choice,id})
+    const [id,track]=await invoke<[number,number]>('subtitle_apply',{...choice,generation:props.generation})
+    emit('applied',{...choice,id},track)
     emit('close')
   } catch (error) {
     switch (error) {
@@ -295,14 +297,14 @@ watch(language,(current,previous)=>{
       <div class="row panel-head">
         <button :aria-label="t('goBack')" data-testid="back-subs" @click="selected?selected=undefined:emit('back')"><ArrowLeft/></button>
         <strong class="spacer">{{t('findSubs')}}</strong>
-        <small v-if="episode">S{{episode[0]}} · E{{episode[1]}}</small>
+        <small v-if="requestedEpisode">S{{requestedEpisode[0]}} · E{{requestedEpisode[1]}}</small>
         <button v-if="directory" :disabled="applying" :aria-label="t('webSub')" @click="switchDirectory(false)"><Globe/></button>
         <button :disabled="applying" :aria-pressed="!!directory" :aria-label="t('switchFolder')" @click="switchDirectory(true)"><FolderOpen/></button>
         <button :aria-label="t('close')" data-testid="close-online" @click="emit('close')"><X/></button>
       </div>
       <form class="row sub-search" role="search" @submit.prevent="search">
         <Search/><input v-model="query" data-testid="subtitle-query" :aria-label="t('subHint')" :placeholder="t('subHint')" :disabled="applying" type="search" required maxlength="180"/>
-        <button :disabled="applying || searching || !query.trim()" data-testid="search-subs">{{t('search')}}</button>
+        <button :disabled="applying || searching && query.trim()===lastQuery || !query.trim()" data-testid="search-subs">{{t('search')}}</button>
       </form>
       <div v-if="applyError" class="sub-status" role="alert">{{t(applyError)}}</div>
       <div v-else-if="applying || !aggregate.length && (notice || busy)" class="sub-status" role="status">

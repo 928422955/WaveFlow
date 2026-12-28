@@ -1,5 +1,47 @@
 import { describe, expect, it } from 'vitest'
-import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeOrder, followingEpisode, groupMedia, localSeasons, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, selectionFor, visibleItems, type Track } from './domain'
+import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from './domain'
+
+it('历史记录明确为特别篇时，不因目标集的错误季号恢复自动连播',()=>{
+  const title={id:'nas',key:'video:1',name:'归途',season:'season:show:extras',seasonNumber:0,episode:1}
+  const entries:Item[]=[1,2].map(number=>({
+    key:'video:'+number,folder:false,detail:'#'+number,name:'花絮'+number,
+    feature:{seasonNumber:1,tags:['',''],overview:'',genres:[],rating:null,minutes:null,cover:false,backdrop:false}
+  }))
+  const queue=restoredEpisodes(title,entries)
+  expect(queue).toHaveLength(2)
+  expect(followingEpisode(queue,0)).toBeUndefined()
+})
+
+it('特别篇只按唯一非占位标题切源，拒绝混入正季条目',()=>{
+  const original:Item={key:'local',name:'星海.SP03.归途.mkv',folder:false,detail:'S00E03'}
+  const target:Item={key:'remote',name:'特別篇 ０１：归途',folder:false,detail:'#1'}
+  const regular={...target,feature:{seasonNumber:1,overview:'',tags:['',''] as [string,string],genres:[],minutes:null,rating:null,cover:false,backdrop:false}}
+  expect(matchSpecial(original,[target,regular])).toBe(target)
+  expect(matchSpecial(original,[target,{...target,key:'duplicate'}])).toBeUndefined()
+  expect(matchSpecial(original,[regular])).toBeUndefined()
+  for (const name of ['SP01','第 2 集','Special 2','番外篇','02.mkv','S00E03']) {
+    expect(matchSpecial({...original,name},[{...target,name}])).toBeUndefined()
+  }
+})
+
+it('特别篇、番外和季号冲突的条目不自动连播',()=>{
+  const entries=[1,2].map(episode=>({id:'nas',key:'video:'+episode,season:'season:show:extras',name:'Story',seasonNumber:0,episode}))
+  expect(followingEpisode(entries,0)).toBeUndefined()
+  expect(followingEpisode([entries[0],{...entries[1],seasonNumber:1}],0)).toBeUndefined()
+  expect(followingEpisode([{...entries[0],seasonNumber:1},{...entries[1],seasonNumber:2}],0)).toBeUndefined()
+})
+
+it('缺集只计算同季内部空档，忽略重复文件，不推断首尾和特别篇',()=>{
+  const season={name:'Season 2',key:'season:show:two',detail:'#02',folder:true}
+  const items=['#09','#04','#04','#06'].map(detail=>({name:detail,key:detail,detail,folder:false}))
+  expect(episodeGaps(items,season)).toEqual(['5','7–8'])
+  expect(episodeGaps(items,{...season,detail:'#00'})).toEqual([])
+  expect(episodeGaps([...items,{...items[0],detail:'SP'}],season)).toEqual([])
+  const local=items.map(item=>({...item,detail:item.detail.replace('#','S02E')}))
+  const group={...season,key:'season:.local:02',detail:'02'}
+  expect(episodeGaps(local,group)).toEqual(['5','7–8'])
+  expect(episodeGaps([...local,{...items[0],detail:'S01E07'}],group)).toEqual([])
+})
 import { interfaceLocale, messages } from './locale'
 
 describe('player',()=>{

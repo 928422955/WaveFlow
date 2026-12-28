@@ -20,7 +20,7 @@
 }
 body { overflow: hidden; background: var(--canvas); user-select: none }
 input:not([type=range],[type=checkbox]),textarea,[contenteditable=true],.error,dialog p.cut,
-.title-stack h1,.synopsis :is(h2,p,.facts,.credits),.credit>div,.sub-filter>.cut { user-select: text }
+.title-stack h1,.synopsis :is(h2,p,.facts,.credits),div.credit>span,.sub-filter>.cut { user-select: text }
 .error button { user-select: none }
 ::-webkit-scrollbar { width: 8px; height: 8px }
 ::-webkit-scrollbar-button,::-webkit-scrollbar-corner { display: none }
@@ -70,6 +70,21 @@ button.danger, .error { color: #ff9f99 }
 .sort-menu { position: relative }
 .sort-menu .popover { right: -38px; width: 184px }
 .sort-menu .popover button { display: flex; padding-inline: 12px; justify-content: space-between; border-radius: 8px }
+.sort-menu .film-order { width: min(330px,70vw); display: flex; flex-direction: column }
+.film-rows { overflow-y: auto; font-size: 14px; padding-left: 12px }
+.film-rows .row { gap: 2px }
+.sort-menu .film-rows button { width: 32px; padding: 7px; flex-shrink: 0 }
+.film-rows button[aria-disabled=true] { opacity: .3; cursor: default }
+.film-rows svg { rotate: 90deg }
+@media (prefers-reduced-motion: no-preference) {
+  .film-move { transition: transform .2s var(--ease) }
+}
+.poster-sizing { display: flex; gap: 3px; padding: 3px; border-radius: 11px; background: #0003 }
+.sort-menu .poster-sizing button { justify-content: center; color: var(--muted); transition: background-color .18s var(--ease),color .18s }
+.poster-sizing button:hover { background: #ffffff0e }
+.sort-menu .poster-sizing [aria-pressed=true] { background: #ffffff1a; color: var(--accent); box-shadow: var(--rim) }
+.poster-sizing span { display: grid; gap: 2px; width: 18px; height: 18px }
+.poster-sizing i { background: currentColor; border-radius: 1px }
 .spacer { flex: 1 }
 .topbar>button, .path button { background: transparent; padding: 9px }
 .topbar>button:hover, .path button:hover { background: #ffffff1a }
@@ -100,6 +115,7 @@ button.danger, .error { color: #ff9f99 }
 .source-menu summary svg:first-child { color: var(--orange) }
 .source-menu summary svg:last-child { margin-left: auto; width: 14px; color: var(--muted) }
 .source-menu .popover { bottom: 44px; left: 0; top: auto }
+.source-menu .auth-choice { padding: 8px 11px; font-size: 14px; cursor: pointer }
 .popover { position: absolute; top: 40px; right: -28px; width: 246px; max-height: 62vh; overflow: auto; background: var(--menu); padding: 7px; border-radius: 16px; box-shadow: var(--lift); animation: arrive .17s var(--ease) }
 .popover button { justify-content: flex-start; text-align: left; width: 100%; background: transparent; gap: 10px; padding: 8px 11px; font-size: 14px; transition-property: color,scale }
 .popover>button:hover:not(:disabled) { background: #ffffff13 }
@@ -161,6 +177,10 @@ dialog>form { margin-top: 20px }
 .rail.wide { gap: clamp(12px,1.45vw,24px) }
 .rail.wide .tile { flex-basis: clamp(148px,18.6%,265px) }
 .rail.poster .tile { flex-basis: clamp(108px,13.9%,202px) }
+[data-poster-size=compact] .rail.poster .tile { flex-basis: clamp(90px,11%,158px) }
+[data-poster-size=large] .rail.poster .tile { flex-basis: clamp(140px,18%,248px) }
+[data-poster-size=compact] .covers.poster:not(.rail) { grid-template-columns: repeat(auto-fill,minmax(clamp(98px,13cqw,136px),1fr)) }
+[data-poster-size=large] .covers.poster:not(.rail) { grid-template-columns: repeat(auto-fill,minmax(clamp(166px,22cqw,224px),1fr)) }
 .load-more { min-height: 100px; align-self: stretch }
 .tile { position: relative; min-width: 0 }
 .watched { position: absolute; inset: auto 8% 8px; height: 3px; border-radius: 3px; background: #ffffff52; box-shadow: 0 1px 4px #0005 }
@@ -250,7 +270,9 @@ fieldset :is(.auth-choice,.playback-switch) input { flex: none }
 .details.episodic.scenic { --scene: min(63cqw,68vh,880px) }
 .episodic .synopsis { animation: arrive .22s var(--ease); max-width: 72ch }
 .episodic .facts { gap: 5px 11px }
-.season-count { font-variant-numeric: tabular-nums }
+.season-count { font-variant-numeric: tabular-nums; max-width: 60%; white-space: nowrap }
+.season-count .cut { color: var(--accent) }
+.episode-badge { position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 5px; background: var(--orange); color: #20170e; font-size: 12px; font-weight: 600 }
 @media (max-height: 680px) {
   .details.episodic.scenic { --scene: min(56cqw,56vh) }
   .episodic .title-stack { gap: 8px }
@@ -276,8 +298,14 @@ fieldset :is(.auth-choice,.playback-switch) input { flex: none }
 .synopsis .read-more { justify-self: start; background: transparent; padding: 0; color: var(--accent); font-size: 13px }
 .credits .row { gap: 5px; font-weight: 600; color: white }
 .credits svg { width: 15px; color: var(--orange) }
+.directors { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px }
+.directors button,button.credit { background: transparent; font-size: inherit; padding: 0 }
+.directors button:is(:hover,[aria-pressed=true]),button.credit:is(:hover,[aria-pressed=true]) { color: var(--accent) }
+button.credit { justify-content: flex-start; text-align: left; white-space: normal }
 .edition .choice-trigger { max-width: 70%; padding: 5px 8px }
+.edition .copy-layout { padding: 5px 8px; font-size: 13px; color: var(--accent); background: transparent }
 .cast { margin: 32px var(--gutter) 0 }
+.related { margin-top: 30px }
 .cast>.row { padding-block: 18px; overflow: auto; gap: 28px }
 .credit { flex: none; width: 208px; gap: 14px; overflow-wrap: anywhere }
 .credit small { display: block; margin-top: 4px }
@@ -500,6 +528,16 @@ footer>small { padding-top: 6px; color: #ddd }
 .contents { align-self: start; margin-right: var(--edge); animation: step-in .2s var(--ease) }
 .contents>input,.style-pane>* { flex-shrink: 0 }
 .contents .playback-switch { margin-top: 6px; padding-inline: 10px }
+.night-mode { padding: 9px 10px; scroll-snap-align: end }
+.queue-item { gap: 0; scroll-snap-align: start }
+.queue-item>button { min-width: 0 }
+.queue-item>button,.playback-tool>button.spacer { justify-content: flex-start; min-height: 38px }
+.queue-actions { gap: 0; opacity: 0; transition: opacity .16s var(--ease) }
+.queue-item:is(:hover,:focus-within) .queue-actions { opacity: 1 }
+.player .queue-actions button { padding: 6px }
+.contents :is(.queue-actions,.playback-tool) svg { width: 16px; height: 16px }
+.playback-tool:has(>.choice-trigger) { padding-left: 9px }
+.playback-tool :is(kbd,time) { margin-left: auto; color: var(--muted); font-size: 12px }
 .style-pane { padding-left: 5px; padding-bottom: 3px; gap: 12px }
 .style-pane input[type=range] { flex: 1; min-width: 0; appearance: none; height: 4px; background: linear-gradient(to right,#fff var(--fill),#ffffff36 var(--fill)); border-radius: 4px; cursor: pointer; margin-block: 12px }
 .style-pane input[type=range]::-webkit-slider-thumb { appearance: none; background: #fff; border-radius: 50%; width: 13px; height: 13px; box-shadow: 0 2px 4px #0004 }
@@ -519,8 +557,8 @@ footer>small { padding-top: 6px; color: #ddd }
 .track-actions,.track-scroll:not(:empty)+.row { border-top: 1px solid #ffffff1c; padding-top: 6px; margin-top: 6px }
 .track-entries>:not(.track-scroll) { flex: none }
 .player :is(.track-scroll,.track-actions)>button { width: 100%; justify-content: flex-start; text-align: left; border-radius: 11px; padding: 8px 10px; min-height: 38px }
-.track-scroll { scroll-snap-type: y proximity; scroll-padding-block: 1px }
-.track-scroll>button { scroll-snap-align: start }
+.track-entries .track-scroll { scroll-snap-type: y proximity; scroll-padding-block: 1px }
+.track-entries .track-scroll>button { scroll-snap-align: start }
 .track-scroll>small { display: block; padding: 6px 10px }
 .track-entries>.row { padding-inline: 8px }
 .track-entries>.row .choice-trigger,.style-pane .choice-trigger { max-width: 60% }

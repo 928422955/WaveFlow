@@ -4,6 +4,7 @@
   "packageManager": "pnpm@10.12.4",
   "scripts": {
     "test:update": "node apps/desktop/scripts/test-update.mjs",
+    "test:desktop": "node apps/desktop/scripts/desktop-regression.mjs",
     "package:windows": "node apps/desktop/scripts/package.mjs release",
     "setup:mpv": "powershell.exe -NoProfile -File scripts/setup-mpv.ps1",
     "fixture": "node apps/desktop/scripts/fixture.mjs",

@@ -11,6 +11,13 @@ export interface Source {
   kind:SourceKind
   endpoint:string
 }
+export interface Credit {
+  name:string
+  role:string
+  director:boolean
+  id:string|null
+  tag:string|null
+}
 export interface Item {
   artKey?:string
   parts?:number
@@ -19,9 +26,13 @@ export interface Item {
   folder:boolean
   detail:string
   feature?:{
-    credits?:{name:string,role:string,director:boolean,id:string|null,tag:string|null}[]
+    movieIds?:{imdb:string|null,tmdb:number|null}
+    showIds?:{imdb:string|null,tmdb:number|null}
+    filmSet?:string
+    credits?:Credit[]
     remote?:RemoteProgress
     seriesName?:string
+    seasonKey?:string
     seasonNumber?:number
     parts?:number
     tags:[string,string]
@@ -60,7 +71,7 @@ export function qualityLabel(source:Version|undefined,snapshot?:Snapshot) {
     bitrate && bitrate>0?(bitrate/1_000_000).toFixed(1)+' Mbps':''].filter(Boolean).join(' · ')
 }
 export type Details=[NonNullable<Item['feature']>,Version[]]
-export type Card=Item & {saved?:SavedTitle,versions?:Version[],selectedVersion?:string}
+export type Card=Item & {sourceId?:string,setName?:string,backs?:Card[],saved?:SavedTitle,versions?:Version[],selectedVersion?:string}
 export interface SearchHit {
   id:string
   parent:string
@@ -89,12 +100,14 @@ export interface CachedSubtitle {
 
 /** 复用内嵌轨的语言偏好，显式关闭时不自动选择远端字幕。 */
 export function preferredSidecar(entries:SourceSubtitle[],saved:string|null,tracks:Track[],language='zh') {
-  if (saved==='0' || language==='off' || preferredSubtitle(tracks,language) || tracks.some(track=>track.kind==='sub' && track.id===Number(saved))) {
+  if (language==='off' || preferredSubtitle(tracks,language) || savedSubtitle(tracks,saved)!==undefined) {
     return undefined
   }
   return preferredSubtitle(entries.map((entry,index)=>({...entry,kind:'sub',id:index,selected:false})),language)?.id
 }
 export interface Snapshot {
+  network?:boolean
+  staleOpening?:boolean
   syncFailed?:boolean
   signal?:{
     container:string
@@ -118,6 +131,7 @@ export interface Snapshot {
     contrast:number
     saturation:number
     channelMode:string
+    nightMode:boolean
     aspect:number|null
     panscan:number|null
     pixelFormat:string
@@ -293,6 +307,86 @@ export function trackLanguage(track:SourceSubtitle,names:Intl.DisplayNames) {
   return languageName(track.lang,names)
 }
 
+/** 区分正片、评论和无障碍解说，不把同语种的解说轨当作普通配音。 */
+function audioRole(title:string) {
+  if (/commentar(?:y|ies)|评论|評論|导评|導評|讲评|講評|导演解说|導演解說|コメンタリー/i.test(title)) {
+    return 'commentary'
+  }
+  if (/audio description|descriptive audio|\bdescribed\b|口述影像|无障碍|無障礙|视障|視障/i.test(title)) {
+    return 'description'
+  }
+  return 'main'
+}
+
+/** 只记录可跨文件识别的音轨特征，不保存上一集的数字轨号。 */
+export function audioProfile(track?:Track) {
+  if (!track || track.kind!=='audio') {
+    return
+  }
+  const title=track.title.trim().toLowerCase().replace(/\s+/g,' ').slice(0,160)
+  const base=track.lang.trim().toLowerCase().split(/[-_]/)[0]
+  let language=languageAliases[base]??base
+  if (['zho','chi','cmn','chs','cht'].includes(language)) {
+    language='zh'
+  }
+  if (/粤语|粵語|广东话|廣東話|cantonese/.test(title)) {
+    language='yue'
+  }
+  if (!/^[a-z]{2,3}$/.test(language) || ['und','mul','zxx'].includes(language)) {
+    return
+  }
+  return {language,role:audioRole(title),title,codec:track.codec?.toLowerCase()??'',channels:track.channels??0}
+}
+
+/** 只识别明确的配音地区，不用简繁字形、声道数或普通的“国语”猜版本。 */
+function dubbing(title:unknown) {
+  if (typeof title!=='string') {
+    return
+  }
+  const taiwan=/[台臺](?:配|[湾灣](?:版|配音|国[语語]|國語|普通[话話]))|taiwan(?:ese)? mandarin/i.test(title)
+  const mainland=/[陆陸]配|大[陆陸](?:版|配音|国[语語]|國語|普通[话話])|mainland mandarin/i.test(title)
+  if (taiwan!==mainland) {
+    return taiwan?'tw':'cn'
+  }
+}
+
+/** 先匹配语种、用途和明确配音版本，再按标题、声道和编码择优；无匹配保留原片默认轨。 */
+export function followingAudio(tracks:Track[],stored:string|null) {
+  if (!stored) {
+    return
+  }
+  let wanted:ReturnType<typeof audioProfile> & {id?:number}
+  try {
+    wanted=JSON.parse(stored)
+  } catch {
+    return
+  }
+  if (!wanted) {
+    return
+  }
+  let best:Track|undefined
+  let bestScore=-1
+  const edition=wanted.language==='zh'?dubbing(wanted.title):undefined
+  for (const track of tracks) {
+    const candidate=audioProfile(track)
+    if (!candidate || candidate.language!==wanted.language || candidate.role!==wanted.role) {
+      continue
+    }
+    const variant=edition && dubbing(candidate.title)
+    if (variant && variant!==edition) {
+      continue
+    }
+    const score=(variant?16:0)+(candidate.title && candidate.title===wanted.title?8:0)+
+      (candidate.channels && candidate.channels===wanted.channels?4:0)+
+      (candidate.codec && candidate.codec===wanted.codec?2:0)+Number(track.id===wanted.id)+Number(track.selected)*0.5
+    if (score>bestScore) {
+      best=track
+      bestScore=score
+    }
+  }
+  return best?.id
+}
+
 /** 兼容媒体文件常用的两位、三位语言码和标题，未知语种保持原片选择。 */
 function matchesLanguage(track:Track,language:string) {
   const code=track.lang.toLowerCase().split(/[-_]/)[0]
@@ -320,19 +414,65 @@ export function preferredSubtitle(tracks:Track[],language='zh') {
     matches.find(track=>/双语|雙語|中英/.test(track.title))??matches[0]
 }
 
-/** 优先恢复用户明确选择的可用轨道，字幕关闭也属于显式选择。 */
-export function resolveTrack(tracks:Track[],kind:Track['kind'],stored:string|null,language=kind==='sub'?'zh':'original') {
-  if (kind==='sub' && stored==='0') {
+/** 记录内嵌字幕的语言、标题和格式，轨号只在相同特征中用于消歧。 */
+export function subtitlePreference(track:Track) {
+  const code=track.lang.trim().toLowerCase().replaceAll('_','-')
+  const language=['chi','zho','cmn'].includes(code)?'zh':languageAliases[code]??code
+  const title=track.title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ')
+  return {id:track.id,language,title,forced:track.forced,codec:track.codec?.toLowerCase()??''}
+}
+
+/** 显式关闭和旧数字记录保持原义；重新封装后不把原编号误用于另一语种或强制字幕。 */
+function savedSubtitle(tracks:Track[],stored:string|null) {
+  if (!stored) {
+    return
+  }
+  if (stored==='0') {
     return 0
+  }
+  if (!stored.startsWith('{')) {
+    return tracks.find(track=>track.kind==='sub' && track.id===Number(stored))?.id
+  }
+  let wanted:ReturnType<typeof subtitlePreference>
+  try {
+    wanted=JSON.parse(stored)
+  } catch {
+    return
+  }
+  const matches=tracks.filter(track=>track.kind==='sub').map(subtitlePreference).filter(track=>
+    track.language===wanted.language && track.title===wanted.title && track.forced===wanted.forced &&
+    track.codec===wanted.codec)
+  const same=matches.find(track=>track.id===wanted.id)
+  if (same) {
+    return same.id
+  }
+  if (matches.length===1 && (wanted.title || wanted.language && wanted.language!=='und')) {
+    return matches[0].id
+  }
+}
+
+/** 优先恢复用户明确选择的可用轨道，字幕关闭也属于显式选择。 */
+export function resolveTrack(tracks:Track[],kind:Track['kind'],stored:string|null,language=kind==='sub'?'zh':'original',profile:string|null=null,previous?:string) {
+  if (kind==='sub') {
+    return savedSubtitle(tracks,stored)??(language==='off'?0:preferredSubtitle(tracks,language)?.id)
+  }
+  if (stored?.startsWith('{')) {
+    return followingAudio(tracks,stored)
   }
   const selected=tracks.find(track=>track.kind===kind && track.id===Number(stored))
   if (selected) {
     return selected.id
   }
-  if (kind==='audio') {
-    return tracks.find(track=>track.kind==='audio' && matchesLanguage(track,language))?.id
+  if (previous) {
+    const matched=followingAudio(tracks,previous)
+    if (matched!==undefined) {
+      return matched
+    }
   }
-  return language==='off'?0:preferredSubtitle(tracks,language)?.id
+  if (language==='follow') {
+    return followingAudio(tracks,profile)
+  }
+  return tracks.find(track=>track.kind==='audio' && audioRole(track.title)==='main' && matchesLanguage(track,language))?.id
 }
 
 const naturalOrder=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'})
@@ -355,9 +495,64 @@ export function localSeasons(entries:Item[]) {
   return {groups,options,first}
 }
 
+/** 仅报告同季明确集号之间的空档，不推断首尾缺集，也不展开巨大的数字区间。 */
+export function episodeGaps(items:Item[],season:Item) {
+  const number=Number(season.detail.replace(/^#/,''))
+  if (!Number.isSafeInteger(number) || number<=0 || !season.key.startsWith('season:')) {
+    return []
+  }
+  const episodes=new Set<number>()
+  const local=season.key.startsWith('season:.local:')
+  for (const item of items) {
+    const match=local?/^S(\d+)E(\d+)$/.exec(item.detail):/^#(\d+)$/.exec(item.detail)
+    if (!match || item.folder || (local && Number(match[1])!==number) ||
+      (item.feature?.seasonNumber!=null && item.feature.seasonNumber!==number)) {
+      return []
+    }
+    const episode=Number(match.at(-1))
+    if (!Number.isSafeInteger(episode) || episode<1) {
+      return []
+    }
+    episodes.add(episode)
+  }
+  const gaps:string[]=[]
+  let previous=0
+  for (const episode of [...episodes].sort((left,right)=>left-right)) {
+    if (previous && episode>previous+1) {
+      gaps.push(episode===previous+2?String(previous+1):String(previous+1)+'–'+(episode-1))
+    }
+    previous=episode
+  }
+  return gaps
+}
+
 /** 分季页按数字集号排序，不把标题字母顺序误当播放顺序。 */
 export function episodeOrder(items:Item[]) {
   return [...items].sort((left,right)=>naturalOrder.compare(left.detail,right.detail) || naturalOrder.compare(left.name,right.name))
+}
+
+/** 特别篇目录可缺少季号，不把未知季或普通数字标题强行归为第零季。 */
+export function isSpecialSeason(item:Item) {
+  return /^#?0+$/.test(item.detail) || /^(?:specials?|特别篇|特別篇|番外篇?)$/i.test(item.name.trim())
+}
+
+/** 只比较明确标题，去除本地集号和扩展名，不用同一编号代替标题。 */
+function specialTitle(item:Item) {
+  const title=item.name.normalize('NFKC').toLowerCase()
+    .replace(/\.(?:mkv|mp4|avi|mov|m4v|ts|webm)$/i,'')
+    .replace(/^(?:.*?[. _-])?(?:s0+e|sp|specials?|特别篇|特別篇|番外篇?)\s*\d+(?:[.: _-]+|$)/i,'')
+    .replace(/[._\s]+/g,' ').trim()
+  return /^(?:specials?|特别篇|特別篇|番外篇?|(?:(?:episode|part|第|#)\s*)?\d+\s*(?:集|话|話)?)$/i.test(title)?'':title
+}
+
+/** 特别篇在不同片源的编号可能完全不同；找不到唯一匹配就留在原来源。 */
+export function matchSpecial(item:Item,entries:Item[]) {
+  const title=specialTitle(item)
+  if (!title || item.folder || (item.feature?.seasonNumber??0)!==0) {
+    return
+  }
+  const candidates=entries.filter(entry=>!entry.folder && (entry.feature?.seasonNumber??0)===0 && specialTitle(entry)===title)
+  return candidates.length===1?candidates[0]:undefined
 }
 
 /** 仅明确识别出的同剧单集加入自动连播序列，普通目录仍可手动切换。 */
@@ -373,7 +568,7 @@ export function selectionFor(item:Item,id:string,trail:Item[]):Selection {
   if (parent?.key.startsWith('season:') && /^#\d+$/.test(item.detail)) {
     const seriesName=item.feature?.seriesName||series?.name||undefined
     const name=[seriesName,parent.name===seriesName?'':parent.name,item.detail,item.name===item.detail?'':item.name].filter(Boolean).join(' · ')
-    const seasonNumber=item.feature?.seasonNumber??(/^#\d+$/.test(parent.detail)?Number(parent.detail.slice(1)):undefined)
+    const seasonNumber=isSpecialSeason(parent)?0:item.feature?.seasonNumber??(/^#\d+$/.test(parent.detail)?Number(parent.detail.slice(1)):undefined)
     return {...base,name,seriesName,season:parent.key,seasonNumber,episode:Number(item.detail.slice(1))}
   }
   return base
@@ -404,7 +599,8 @@ export function restoredEpisodes(title:Selection,entries:Item[]) {
   return episodeOrder(entries).filter(item=>!item.folder).map(item=>{
     const selection=selectionFor(item,title.id!,[parent])
     const name=remote && !selection.seriesName && seriesName?seriesName+' · '+selection.name:selection.name
-    return {...selection,name,seriesName:selection.seriesName||seriesName||undefined,seasonNumber:selection.seasonNumber??title.seasonNumber}
+    const seasonNumber=title.seasonNumber===0?0:selection.seasonNumber??title.seasonNumber
+    return {...selection,name,seriesName:selection.seriesName||seriesName||undefined,seasonNumber}
   }).filter(item=>item.season===season)
 }
 
@@ -432,6 +628,10 @@ export function followingEpisode(queue:Selection[],index:number) {
   if (!current?.season || !current.episode || !next || current.id!==next.id) {
     return undefined
   }
+  if (current.seasonNumber===0 || next.seasonNumber===0 ||
+      current.season===next.season && current.seasonNumber!==next.seasonNumber) {
+    return undefined
+  }
   if (current.season===next.season ? next.episode!==current.episode+1 : !nextSeason(current,next)) {
     return undefined
   }
@@ -447,8 +647,8 @@ export function followingEpisode(queue:Selection[],index:number) {
 /** 避免文件列表把第十集排在第二集前面，目录始终靠前。 */
 export function visibleItems(items:Item[],search:string) {
   const keyword=search.trim().toLocaleLowerCase()
-  return items.filter(item=>item.name.toLocaleLowerCase().includes(keyword))
-    .sort((left,right)=>Number(right.folder)-Number(left.folder) || naturalOrder.compare(left.name,right.name))
+  const matches=keyword?items.filter(item=>item.name.toLocaleLowerCase().includes(keyword)):items.slice()
+  return matches.sort((left,right)=>Number(right.folder)-Number(left.folder) || naturalOrder.compare(left.name,right.name))
 }
 
 /** 只有最后一次浏览请求可以覆盖当前列表，允许离线来源延迟返回。 */

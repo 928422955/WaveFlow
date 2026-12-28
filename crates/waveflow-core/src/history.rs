@@ -28,7 +28,35 @@ pub struct SavedTitle {
 
 impl Catalog {
     /// 收藏以作品为单位，进度以原片版本为单位；来源删除和迟到写入互斥。
-    pub fn save_title(&self, mut title: SavedTitle, remove: bool) -> Result<()> {
+    pub fn save_title(&self, title: SavedTitle, remove: bool) -> Result<()> {
+        let connection = database(self.database_path())?;
+        let entries = self.entries.read().map_err(|_| "storage")?;
+        if !entries.iter().any(|source| source.id == title.id) {
+            return Err("missing".into());
+        }
+        Self::write_title(&connection, title, remove)
+    }
+
+    /// 同一作品的所有文件在一次事务中收藏或取消；任何来源失效时整批回滚。
+    pub fn save_favorites(&self, titles: Vec<SavedTitle>, remove: bool) -> Result<()> {
+        let mut connection = database(self.database_path())?;
+        let entries = self.entries.read().map_err(|_| "storage")?;
+        let tx = connection.transaction().map_err(|_| "storage")?;
+        for title in titles {
+            if !title.pinned || !entries.iter().any(|source| source.id == title.id) {
+                return Err("invalid".into());
+            }
+            Self::write_title(&tx, title, remove)?;
+        }
+        tx.commit().map_err(|_| "storage".into())
+    }
+
+    /// 统一校验收藏和断点数据；由调用方在持有来源读锁时写入。
+    fn write_title(
+        connection: &rusqlite::Connection,
+        mut title: SavedTitle,
+        remove: bool,
+    ) -> Result<()> {
         if title.id.is_empty()
             || title.key.is_empty()
             || title.name.is_empty()
@@ -57,11 +85,6 @@ impl Catalog {
         let data = serde_json::to_string(&title).map_err(|_| "storage")?;
         if data.len() > 32768 {
             return Err("tooLarge".into());
-        }
-        let connection = database(self.database_path())?;
-        let entries = self.entries.read().map_err(|_| "storage")?;
-        if !entries.iter().any(|source| source.id == title.id) {
-            return Err("missing".into());
         }
         let version = title.version.as_deref().unwrap_or_default();
         if remove {
@@ -222,7 +245,23 @@ mod tests {
         assert!(retained[0].pinned);
         item.id = "two".into();
         store.save_title(item.clone(), false).unwrap();
+        let mut other = item.clone();
+        other.pinned = true;
+        assert!(
+            store
+                .save_favorites(vec![other.clone(), item.clone()], false)
+                .is_err()
+        );
+        assert_eq!(open().personal_shelf().unwrap().len(), 2);
+        let copies = vec![retained[0].clone(), other];
+        store.save_favorites(copies.clone(), false).unwrap();
+        assert_eq!(open().personal_shelf().unwrap().len(), 3);
+        store.save_favorites(copies.clone(), true).unwrap();
+        assert_eq!(store.position("two", "video", Some("B")).unwrap(), Some(30));
+        assert_eq!(open().personal_shelf().unwrap().len(), 1);
+        store.save_favorites(copies, false).unwrap();
         store.remove("two").unwrap();
+        assert_eq!(open().personal_shelf().unwrap()[0].id, "one");
         assert!(store.save_title(item, false).is_err());
         store.remove("one").unwrap();
         assert!(store.personal_shelf().unwrap().is_empty());

@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use waveflow_core::{
     catalog::Catalog,
     player::Snapshot,
-    sources::{CheckIn, Version},
+    sources::{CheckIn, RemoteProgress, Source, Version},
 };
 
 enum Job {
@@ -18,20 +18,86 @@ enum Job {
 
 pub struct Queue(mpsc::Sender<Job>);
 
+/// 暂停后比较同一版本的断点；设备主动回退、重看或完播同样视为新进度。
+fn changed_elsewhere(
+    before: &Option<RemoteProgress>,
+    after: &Option<RemoteProgress>,
+    event: &CheckIn,
+) -> bool {
+    let Some(current) = after else {
+        return before.is_some();
+    };
+    if before.as_ref().is_some_and(|previous| {
+        previous.version == current.version
+            && previous.position == current.position
+            && previous.finished == current.finished
+    }) {
+        return false;
+    }
+    if current
+        .version
+        .as_ref()
+        .is_some_and(|version| version != &event.version)
+    {
+        return true;
+    }
+    current.finished || (current.position as f64 - event.position).abs() > 1.5
+}
+
+/// 检查写回冲突只占用上报队列；远端超时不拖住播放器和应用退出。
+async fn checkpoint(
+    source: &Source,
+    secret: &str,
+    event: &CheckIn,
+) -> Result<Option<RemoteProgress>, ()> {
+    let (feature, _) = tokio::time::timeout(
+        Duration::from_millis(600),
+        source.item_details(secret, &event.key),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    Ok(feature.remote)
+}
+
 impl Queue {
     /// 一个桌面一个有界队列，先结束旧会话再开始新会话；网络不占播放锁。
     pub fn new(catalog: Arc<Catalog>) -> Self {
         let (sender, mut receiver) = mpsc::channel(32);
         tauri::async_runtime::spawn(async move {
+            let mut paused: Option<(Arc<AtomicBool>, Option<RemoteProgress>)> = None;
             while let Some(job) = receiver.recv().await {
                 match job {
                     Job::Send(id, event, failed) => {
+                        if failed.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let Ok((source, secret)) = catalog.get(&id) else {
                             failed.store(true, Ordering::Relaxed);
                             continue;
                         };
+                        if let Some((owner, before)) = paused.take()
+                            && Arc::ptr_eq(&owner, &failed)
+                        {
+                            let current = checkpoint(&source, &secret, &event).await;
+                            if !current
+                                .is_ok_and(|after| !changed_elsewhere(&before, &after, &event))
+                            {
+                                failed.store(true, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
                         let result = source.check_in(&secret, &event).await;
-                        failed.store(result.is_err(), Ordering::Relaxed);
+                        if result.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        if event.paused && event.event != "Stop" {
+                            match checkpoint(&source, &secret, &event).await {
+                                Ok(current) => paused = Some((failed, current)),
+                                Err(()) => failed.store(true, Ordering::Relaxed),
+                            }
+                        }
                     }
                     Job::Flush(done) => {
                         let _ = done.send(());
@@ -85,9 +151,52 @@ pub struct Tracker {
     last: Option<Instant>,
 }
 
+#[derive(serde::Serialize)]
+pub struct Clock {
+    position: f64,
+    duration: f64,
+    ended: bool,
+}
+
+impl Clock {
+    /// 只采信稳定时钟；断网导致的提前结束、失效预读和未完成的定位不能覆盖断点。
+    pub fn sample(snap: &Snapshot) -> Option<Self> {
+        if !snap.loaded
+            || snap.failed
+            || snap.seeking
+            || snap.buffering
+            || snap.stale_opening
+            || !snap.position.is_finite()
+            || !snap.duration.is_finite()
+            || snap.duration <= 0.0
+            || (snap.network && snap.ended && snap.position + 3.0 < snap.duration)
+        {
+            return None;
+        }
+        Some(Self {
+            position: if snap.ended {
+                snap.duration
+            } else {
+                snap.position.clamp(0.0, snap.duration)
+            },
+            duration: snap.duration,
+            ended: snap.ended,
+        })
+    }
+}
+
 impl Tracker {
+    /// 断网重开时丢弃排队中的事件，析构也不再补发停止事件。
+    pub fn retire(mut self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.last = None;
+    }
+
     /// 每次只入队一条不可变快照，失败只提示用户，不打断解码。
     fn submit(&mut self, event: &'static str) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
         self.event.event = event;
         let job = Job::Send(self.owner.clone(), self.event.clone(), self.failed.clone());
         if self.queue.try_send(job).is_err() {
@@ -100,18 +209,14 @@ impl Tracker {
     /// 暂停首帧不算观看；用已确认的时钟上报定位、暂停和十秒心跳。
     pub fn observe(&mut self, snap: &mut Snapshot, seek: bool) {
         snap.sync_failed = self.failed.load(Ordering::Relaxed);
-        if !snap.loaded || snap.seeking || snap.failed || snap.buffering || snap.duration <= 0.0 {
+        let Some(clock) = Clock::sample(snap) else {
             return;
-        }
+        };
         if self.last.is_none() && (snap.paused || snap.position <= 0.0 || snap.ended) {
             return;
         }
         let changed = self.event.paused != snap.paused;
-        self.event.position = if snap.ended {
-            snap.duration
-        } else {
-            snap.position.clamp(0.0, snap.duration)
-        };
+        self.event.position = clock.position;
         self.event.paused = snap.paused;
         if snap.ended {
             self.stop();
@@ -135,12 +240,8 @@ impl Tracker {
         if self.last.is_none() {
             return;
         }
-        if snap.loaded && !snap.failed && !snap.seeking && !snap.buffering && snap.duration > 0.0 {
-            self.event.position = if snap.ended {
-                snap.duration
-            } else {
-                snap.position.clamp(0.0, snap.duration)
-            };
+        if let Some(clock) = Clock::sample(snap) {
+            self.event.position = clock.position;
             self.event.paused = snap.paused;
         }
         self.stop();
@@ -187,6 +288,29 @@ mod tests {
         (tracker, receiver)
     }
 
+    /// 本机落盘使用与停止事件相同的原生时钟，异常状态不能被解释为重新观看。
+    #[test]
+    fn local_clock() {
+        let mut snap = Snapshot {
+            loaded: true,
+            position: 10.042,
+            duration: 30.0,
+            ..Default::default()
+        };
+        assert_eq!(Clock::sample(&snap).unwrap().position, 10.042);
+        snap.seeking = true;
+        assert!(Clock::sample(&snap).is_none());
+        snap.seeking = false;
+        snap.stale_opening = true;
+        assert!(Clock::sample(&snap).is_none());
+        snap.stale_opening = false;
+        snap.network = true;
+        snap.ended = true;
+        assert!(Clock::sample(&snap).is_none());
+        snap.position = 29.99;
+        assert_eq!(Clock::sample(&snap).unwrap().position, 30.0);
+    }
+
     /// 拖动后直接返回时记录最新确认时刻，不重复发送停止或把新片的首帧写回。
     #[test]
     fn final_clock() {
@@ -215,5 +339,100 @@ mod tests {
             }
             assert!(receiver.try_recv().is_err());
         }
+    }
+
+    /// 同一会话上报失败后不补写心跳、定位或停止事件，防止覆盖另一设备的新断点。
+    #[test]
+    fn failed_session_stays_local() {
+        let (mut tracker, mut receiver) = tracking();
+        let mut snap = Snapshot {
+            loaded: true,
+            duration: 180.0,
+            position: 75.0,
+            ..Default::default()
+        };
+        tracker.observe(&mut snap, false);
+        let Job::Send(_, _, failed) = receiver.try_recv().unwrap() else {
+            panic!("expected initial report");
+        };
+        failed.store(true, Ordering::Relaxed);
+        snap.position = 30.0;
+        tracker.observe(&mut snap, true);
+        assert!(snap.sync_failed);
+        tracker.finish(&snap);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// 重连的旧会话不得在重新读取服务器之前覆盖另一端的断点。
+    #[test]
+    fn retired_session_cancels_pending_events() {
+        let (mut tracker, mut receiver) = tracking();
+        tracker.submit("Start");
+        tracker.retire();
+        let Job::Send(_, _, failed) = receiver.try_recv().unwrap() else {
+            panic!("expected start");
+        };
+        assert!(failed.load(Ordering::Relaxed));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// 另一端向前或向后定位均不可被旧暂停位置覆盖，时间戳独立变化不应误报。
+    #[test]
+    fn paused_conflict() {
+        let (tracker, _) = tracking();
+        let mut event = tracker.event.clone();
+        event.position = 40.0;
+        let before = RemoteProgress {
+            position: 40,
+            duration: 120.0,
+            finished: false,
+            updated: None,
+            version: Some(event.version.clone()),
+        };
+        let mut after = before.clone();
+        after.updated = Some("2026-12-28T02:00:00Z".into());
+        assert!(!changed_elsewhere(
+            &Some(before.clone()),
+            &Some(after.clone()),
+            &event
+        ));
+        for position in [8, 75] {
+            after.position = position;
+            assert!(changed_elsewhere(
+                &Some(before.clone()),
+                &Some(after.clone()),
+                &event
+            ));
+        }
+        event.position = 8.0;
+        assert!(!changed_elsewhere(
+            &Some(before.clone()),
+            &Some(before),
+            &event
+        ));
+    }
+
+    /// 远程文件异常截断时不把停止上报标记为完整播放。
+    #[test]
+    fn interrupted_network_clock() {
+        let (mut tracker, mut receiver) = tracking();
+        let mut snap = Snapshot {
+            network: true,
+            loaded: true,
+            duration: 180.0,
+            position: 42.0,
+            ..Default::default()
+        };
+        tracker.observe(&mut snap, false);
+        receiver.try_recv().unwrap();
+        snap.ended = true;
+        snap.position = 0.0;
+        tracker.observe(&mut snap, false);
+        tracker.finish(&snap);
+        let Job::Send(_, event, _) = receiver.try_recv().unwrap() else {
+            panic!("expected stop");
+        };
+        assert_eq!(event.position, 42.0);
+        assert_eq!(event.event, "Stop");
     }
 }

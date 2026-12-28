@@ -1,7 +1,8 @@
 <script lang="ts">
 import { invoke } from '@tauri-apps/api/core'
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
-import type { Item } from './domain'
+import type { Card } from './domain'
+import { artChoice, artUnavailable } from './customArt'
 
 const pending:Array<()=>void>=[]
 let running=0
@@ -9,6 +10,26 @@ const depths=new Map<string,Promise<number>>()
 const cache=new Map<string,Blob>()
 const requests=new Map<string,Promise<Blob>>()
 let cacheBytes=0
+const targets=new WeakMap<Element,Ref<boolean>>()
+const visibility=new IntersectionObserver(entries=>{
+  for (const entry of entries) {
+    const shown=targets.get(entry.target)
+    if (shown) {
+      shown.value=entry.isIntersecting
+    }
+  }
+},{rootMargin:'140px'})
+
+/** 复用在途请求，命中的海报移至缓存末端，优先淘汰长期未访问的图片。 */
+function cachedImage(token:string) {
+  const blob=cache.get(token)
+  if (!blob) {
+    return requests.get(token)
+  }
+  cache.delete(token)
+  cache.set(token,blob)
+  return blob
+}
 
 /** 同一部剧在多个分区共享查询，失败不缓存，单次会话至多保留 256 项。 */
 function seriesDepth(id:string,key:string) {
@@ -29,9 +50,9 @@ function seriesDepth(id:string,key:string) {
 }
 
 /** 海报队列限制并发数，避免滚动时抢占视频网络带宽。 */
-async function loadImage(id:string,key:string,wide:boolean,tag:string,cachedOnly:boolean,current:()=>boolean) {
+async function loadImage(id:string,key:string,wide:boolean,tag:string,cachedOnly:boolean,current:()=>boolean,custom=false) {
   const token=JSON.stringify([id,key,wide,tag])
-  const existing=cache.get(token)??requests.get(token)
+  const existing=custom?undefined:cachedImage(token)
   if (existing) {
     return existing
   }
@@ -43,7 +64,11 @@ async function loadImage(id:string,key:string,wide:boolean,tag:string,cachedOnly
     if (!current()) {
       return
     }
-    const saved=cache.get(token)??requests.get(token)
+    if (custom) {
+      const bytes=await invoke<ArrayBuffer>('custom_art',{id,key,wide})
+      return new Blob([bytes])
+    }
+    const saved=cachedImage(token)
     if (saved) {
       return saved
     }
@@ -68,16 +93,19 @@ async function loadImage(id:string,key:string,wide:boolean,tag:string,cachedOnly
 </script>
 
 <script setup lang="ts">
-const props=defineProps<{item:Item,id:string,wide?:boolean,poster?:boolean}>()
+const props=defineProps<{item:Card,id:string,wide?:boolean,poster?:boolean}>()
 const offlineSources=inject<Ref<Set<string>>>('offlineSources')
 const disconnected=computed(()=>offlineSources?.value.has(props.id)??false)
 const element=ref<HTMLElement>()
 const image=ref('')
+const choice=computed(()=>{
+  const selected=artChoice(props.id,props.item,!!props.wide)
+  return selected?.missing?undefined:selected
+})
 const visible=ref(false)
 const discovered=ref(1)
 const knownParts=computed(()=>props.item.parts??props.item.feature?.parts)
 const layers=computed(()=>props.poster?Math.min(3,knownParts.value??discovered.value)-1:0)
-let observer:IntersectionObserver|undefined
 let revision=0
 const design=computed(()=>{
   const palette=[193,227,167,27,356,253,207,45]
@@ -106,17 +134,21 @@ async function refresh() {
   const feature=props.item.feature
   const wide=Boolean(props.wide && feature?.backdrop)
   const tag=feature?.tags[wide?1:0]
-  if (!tag) {
+  const custom=choice.value
+  if (!tag && !custom) {
     return
   }
   const generation=revision
   try {
-    const blob=await loadImage(props.id,props.item.artKey??props.item.key,wide,tag,disconnected.value,()=>generation===revision)
+    const blob=await loadImage(props.id,custom?.key??props.item.artKey??props.item.key,custom?.wide??wide,tag??'',disconnected.value,()=>generation===revision,!!custom)
     if (generation===revision && blob) {
       image.value=URL.createObjectURL(blob)
     }
   } catch {
     if (generation===revision) {
+      if (custom) {
+        artUnavailable(custom)
+      }
       clear()
     }
   }
@@ -124,7 +156,7 @@ async function refresh() {
 
 watch([visible,()=>props.id,()=>props.item.key,()=>props.poster,knownParts,disconnected],([shown,id,key,poster,count],_,cleanup)=>{
   discovered.value=1
-  if (disconnected.value || !shown || !poster || count || !key.startsWith('series:')) {
+  if (disconnected.value || props.item.sourceId || !shown || !poster || count || !key.startsWith('series:')) {
     return
   }
   let active=true
@@ -140,27 +172,42 @@ watch([visible,()=>props.id,()=>props.item.key,()=>props.poster,knownParts,disco
   })
 })
 
-watch([()=>props.item.key,()=>props.item.artKey,()=>props.item.feature?.tags.join('|'),()=>props.id,()=>props.wide,visible,disconnected],refresh)
+/** 已过期的解码错误不能清除新图；自选图片损坏时重新加载原图。 */
+function imageFailed(event:Event) {
+  if ((event.target as HTMLImageElement).src!==image.value) {
+    return
+  }
+  if (choice.value) {
+    artUnavailable(choice.value)
+  }
+  clear()
+}
+
+watch([()=>props.item.key,()=>props.item.artKey,()=>props.item.feature?.tags.join('|'),()=>props.id,()=>props.wide,visible,disconnected,choice],refresh)
 onMounted(()=>{
-  observer=new IntersectionObserver(entries=>{
-    visible.value=entries[0].isIntersecting
-  },{rootMargin:'140px'})
-  observer.observe(element.value!)
+  targets.set(element.value!,visible)
+  visibility.observe(element.value!)
 })
 onBeforeUnmount(()=>{
-  observer?.disconnect()
+  if (element.value) {
+    visibility.unobserve(element.value)
+    targets.delete(element.value)
+  }
   clear()
 })
 </script>
 
 <template>
   <span v-if="layers>0" class="poster-backs" aria-hidden="true" :style="{'--hue':design.hue}">
-    <span v-for="layer in layers" :key="layer" class="poster-back"><img v-if="image" :src="image" alt="" decoding="async"/></span>
+    <span v-for="layer in layers" :key="layer" class="poster-back">
+      <Artwork v-if="item.backs?.[layer-1]" :id="item.backs[layer-1].sourceId??id" :item="item.backs[layer-1]"/>
+      <img v-else-if="image" :src="image" alt="" decoding="async"/>
+    </span>
   </span>
   <span ref="element" class="artwork" :class="{landscape:wide}" :style="{'--hue':design.hue}" aria-hidden="true">
     <span v-if="!image" class="contour" :data-theme="design.variant"></span>
     <span v-if="!image && !wide" class="poster-name">{{item.name.replace(/\.[a-z0-9]{2,4}$/i,'')}}</span>
-    <img v-if="image" :src="image" alt="" decoding="async" @error="clear"/>
+    <img v-if="image" :key="image" :src="image" alt="" decoding="async" @error="imageFailed"/>
   </span>
 </template>
 

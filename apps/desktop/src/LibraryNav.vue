@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Bookmark, ChevronDown, CirclePlay, EyeOff, Film, History, Layers, MonitorPlay, Play, Search, Server, Star, Tv, Video } from 'lucide-vue-next'
 
-defineProps<{section:string,search:string,catalog:boolean,busy:boolean,empty?:boolean}>()
+defineProps<{section:string,search:string,catalog:boolean,busy:boolean,empty?:boolean,multiple:boolean}>()
 const emit=defineEmits<{open:[label:string],filter:[term:string],find:[]}>()
 const {t}=useI18n()
 const folded=ref<string[]>([])
@@ -48,6 +48,9 @@ function fold(key:string) {
         @input="emit('filter',($event.target as HTMLInputElement).value)" @keydown.enter="!$event.isComposing && emit('find')"/>
     </div>
     <nav v-if="!empty" :aria-label="t('library')">
+      <button v-if="multiple" data-testid="tab-unified" :aria-current="section==='unified'?'page':undefined" :disabled="busy" @click="emit('open','unified')">
+        <Layers/>{{t('unified')}}
+      </button>
       <template v-if="catalog">
         <section v-for="group in groups" :key="group.key">
           <div class="row group" :class="{current:section===group.key}">

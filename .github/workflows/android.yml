@@ -159,7 +159,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: WaveFlow-${{ github.ref_name }}-android
-          path: WaveFlow-android-${{ env.CODE }}.apk
+          path: ${{ env.APK }}
           retention-days: 14
           compression-level: 0
           if-no-files-found: error

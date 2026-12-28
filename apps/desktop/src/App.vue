@@ -1,21 +1,29 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { ArrowDownWideNarrow, Check, ChevronLeft, ChevronRight, HardDrive, Layers, LayoutGrid } from 'lucide-vue-next'
+import { ArrowDownWideNarrow, Bell, Check, ChevronLeft, ChevronRight, HardDrive, Layers, LayoutGrid } from 'lucide-vue-next'
 import AppTooltip from './AppTooltip.vue'
 import { sortModes, sortTitles, type SortMode } from './collections'
 import ChoiceMenu from './ChoiceMenu.vue'
 import WindowButtons from './WindowButtons.vue'
 import UpdateMenu from './UpdateMenu.vue'
 import LibraryNav from './LibraryNav.vue'
-import { mergeShelf, remoteWins } from './progress'
+import HomeLayout from './HomeLayout.vue'
+import { homeLayout, moveFilm, orderedFilms } from './discovery'
+import { useEpisodeUpdates } from './episodeUpdates'
+import { useSeasonCheck } from './seasonCheck'
+import { useLibraryRefresh } from './libraryRefresh'
+import { forgetArt, loadArtChoices } from './customArt'
+import { mergeShelf, progressBatch, rememberProgress, remoteWins } from './progress'
 import type { Card, Details } from './domain'
 import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, Eye, EyeOff, FolderOpen, Globe, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
-import { nextSeason, isMediaServer, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
-import { clearHistory, forgetSource, personalShelf, saveTitle } from './history'
+import { nextSeason, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
+import { clearHistory, forgetSource, personalShelf, saveFavorites, saveTitle } from './history'
+import { favoriteFor, fileKey } from './movieGroups'
+import { moviePosters, useMovieLibrary } from './movieLibrary'
 import Player from './Player.vue'
 import Cinema from './Cinema.vue'
 import LibraryEmpty from './LibraryEmpty.vue'
@@ -26,12 +34,14 @@ const locales=[{value:'zh-CN',label:'简体中文'},{value:'zh-TW',label:'繁體
 const sources=ref<Source[]>([])
 const active=ref<Source>()
 const trail=ref<Item[]>([])
+const rootTrail:Item[]=[]
 const singleLibrary=ref(false)
 const seasons=ref<Item[]>([])
 const items=shallowRef<Item[]>([])
 const search=ref('')
 const finder=ref<InstanceType<typeof LibrarySearch>>()
 const queueGate=requestGate()
+const showGate=requestGate()
 const loading=ref(false)
 const starting=ref(true)
 const saving=ref(false)
@@ -66,7 +76,23 @@ const dragging=ref(false)
 let dropListener:Promise<()=>void>|undefined
 let restoreAfterPlayback=false
 const saved=ref<SavedTitle[]>([])
-const shelf=computed(()=>active.value && isMediaServer(active.value.kind)?mergeShelf(saved.value,active.value.id,items.value,trail.value):saved.value)
+const accountProgress=shallowReactive(new Map<string,Item[]>())
+const progressCursors=new Map<string,number>()
+const progressGate=requestGate()
+const shelfReady=ref(false)
+let progressTimer:number|undefined
+const accountShelf=computed(()=>{
+  let records=saved.value
+  for (const [id,entries] of accountProgress) {
+    records=mergeShelf(records,id,entries,[])
+  }
+  return records
+})
+const shelf=computed(()=>{
+  const records=accountShelf.value
+  const source=active.value
+  return source && isMediaServer(source.kind)?mergeShelf(records,source.id,items.value,trail.value):records
+})
 const cinema=ref<InstanceType<typeof Cinema>>()
 const section=ref('')
 const detail=ref<Card>()
@@ -74,19 +100,65 @@ const detailLoading=ref(false)
 const detailGate=requestGate()
 const intent=ref<'resume'|'restart'>()
 const directoryCache=new Map<string,Item[]>()
+const updates=useEpisodeUpdates(localStorage)
 const offline=ref(new Set<string>())
 provide('offlineSources',offline)
 const expired=ref(new Set<string>())
+const movies=useMovieLibrary(sources,active,shelf,offline,expired)
+const unified=computed(()=>section.value.startsWith('unified'))
+const layouts=ref({
+  unified:homeLayout(true,localStorage.getItem('home:unified')),
+  catalog:homeLayout(false,localStorage.getItem('home:catalog'))
+})
+const layout=computed({
+  get:()=>layouts.value[unified.value?'unified':'catalog'],
+  set:value=>{
+    const scope=unified.value?'unified':'catalog'
+    layouts.value[scope]=value
+    localStorage.setItem('home:'+scope,JSON.stringify(value))
+  }
+})
+const deferredSource=ref(false)
+watch([active,unified],([source,all])=>{
+  if (source && all) {
+    localStorage.setItem('lastLibrary','unified')
+    return
+  }
+  localStorage.removeItem('lastLibrary')
+})
+const movieLoading=ref(false)
+const movieGate=requestGate()
+const movieRevision=ref(0)
+const movieCards=computed(()=>unified.value?sortTitles(moviePosters(movies.works.value,search.value),sortMode.value):[])
 const needsLogin=computed(()=>!!active.value && expired.value.has(active.value.id))
 const disconnected=computed(()=>!!active.value && offline.value.has(active.value.id))
+const {report:seasonReport,check:checkSeasons,stop:stopChecking}=useSeasonCheck(updates,publishSeason,connectionIssue)
+const canCheckSeasons=computed(()=>active.value && !unified.value && isMediaServer(active.value.kind) &&
+  !needsLogin.value && !disconnected.value && updates.targets(active.value.id).length>0)
+const seasonStatus=computed(()=>{
+  const report=seasonReport.value
+  if (!report) {
+    return ''
+  }
+  if (report.busy) {
+    return t('checkingSeasons',{checked:report.checked,total:report.total})
+  }
+  const added=report.added?t('newEpisodes',{count:report.added},report.added):''
+  const failed=report.failed?t('failedSeasons',{count:report.failed},report.failed):''
+  return [added,failed].filter(Boolean).join(' · ')||t('noNewEpisodes')
+})
+watch([()=>active.value?.id,unified,playing,disconnected,needsLogin],stopChecking,{flush:'sync'})
 const personal=computed(()=>['favorites','continueWatching','recentlyFinished'].includes(section.value))
-const unavailable=computed(()=>(needsLogin.value || disconnected.value) && !personal.value && !detail.value && !items.value.length)
+const unavailable=computed(()=>(needsLogin.value || disconnected.value) && !personal.value && !unified.value && !detail.value && !items.value.length)
 const retrying=ref(false)
 const isCatalog=computed(()=>isMediaServer(active.value?.kind) && !!trail.value.length || smart.value)
-const seasonPage=computed(()=>trail.value.at(-1)?.key.startsWith('season:'))
+const seasonPage=computed(()=>!unified.value && trail.value.at(-1)?.key.startsWith('season:'))
 const sortMode=ref<SortMode>('title')
+const posterSizes=['compact','regular','large'] as const
+const posterSize=ref(posterSizes.find(size=>size===localStorage.getItem('posterSize'))??'regular')
+watch(posterSize,size=>localStorage.setItem('posterSize',size))
 const sortMenu=ref<HTMLDetailsElement>()
-const sectionName=computed(()=>section.value.startsWith('genre:')?'genres':section.value||'home')
+const sectionName=computed(()=>unified.value?'unified':section.value.startsWith('genre:')?'genres':section.value||'home')
 const heading=computed(()=>{
   if (detail.value) {
     return detail.value.name
@@ -97,7 +169,13 @@ const heading=computed(()=>{
   if (section.value.startsWith('genre:')) {
     return section.value.slice(6)
   }
-  return t(section.value==='movies'?'allMovies':section.value==='shows'?'allShows':sectionName.value)
+  if (section.value.startsWith('filmSet:') || section.value.startsWith('unifiedSet:')) {
+    return section.value.slice(section.value.indexOf(':')+1)
+  }
+  if (section.value==='unifiedSets') {
+    return t('filmSets')
+  }
+  return t(['movies','unifiedMovies'].includes(section.value)?'allMovies':['shows','unifiedShows'].includes(section.value)?'allShows':sectionName.value)
 })
 type Page=NonNullable<ReturnType<typeof capturePage>>
 const past=shallowRef<Page[]>([])
@@ -121,6 +199,42 @@ const davScan=ref<HTMLDialogElement>()
 const canIndex=computed(()=>active.value?.kind==='local' || active.value?.kind==='dav')
 const partial=ref(false)
 const indexed=shallowRef<Indexed[]>([])
+const visible=ref(!document.hidden)
+const canAutoRefresh=computed(()=>!unified.value && !!active.value && (
+  isMediaServer(active.value.kind)?updates.targets(active.value.id).length>0:
+    smart.value && canIndex.value && !scanning.value && (active.value.kind==='local' || localStorage.getItem('davIndexed:'+active.value.id)==='true')
+))
+const refreshReady=computed(()=>canAutoRefresh.value && visible.value && !playing.value && !loading.value &&
+  !scanning.value && !retrying.value && !scraping.value && !correcting.value && !removing.value &&
+  !seasonReport.value?.busy && !disconnected.value && !needsLogin.value && !failure.value)
+const {automatic,completed}=useLibraryRefresh(localStorage,active,refreshReady,refreshInBackground,cancelBackground)
+const needsMovies=computed(()=>unified.value || seasonPage.value || !!detail.value || saved.value.some(title=>title.pinned))
+
+/** 只有目录内容变化才使全库快照失效，不随前进后退重新读取。 */
+function invalidateMovies(clear=false) {
+  movies.invalidate(clear)
+  movieRevision.value++
+}
+
+watch([needsMovies,()=>sources.value.length,loading,scanning,movieRevision],async()=>{
+  const current=movieGate()
+  movieLoading.value=false
+  if (!needsMovies.value || sources.value.length<2 || loading.value || scanning.value) {
+    return
+  }
+  movieLoading.value=true
+  try {
+    await movies.load()
+  } catch {
+    if (current()) {
+      fail('storage')
+    }
+  } finally {
+    if (current()) {
+      movieLoading.value=false
+    }
+  }
+})
 const grouped=computed(()=>groupMedia(indexed.value))
 const filtered=computed(()=>{
   if ((smart.value && trail.value.length) || trail.value.at(-1)?.key.startsWith('season:')) {
@@ -128,6 +242,51 @@ const filtered=computed(()=>{
   }
   return sortTitles(visibleItems(items.value,search.value),sortMode.value)
 })
+const filmSet=computed(()=>/^(?:filmSet|unifiedSet):(.+)$/.exec(section.value)?.[1])
+const orderKey=computed(()=>JSON.stringify(['filmOrder',unified.value?null:active.value?.id,filmSet.value]))
+const filmOrder=ref<string|null>(null)
+watch(orderKey,key=>{
+  filmOrder.value=filmSet.value?localStorage.getItem(key):null
+},{immediate:true})
+const films=computed(()=>filmSet.value && active.value?orderedFilms(unified.value?movieCards.value:filtered.value,
+  filmSet.value,active.value.id,unified.value?movies.byFile.value:new Map(),filmOrder.value):[])
+const filmCards=computed(()=>films.value.map(row=>row.item))
+
+/** 排序以完整系列为准，搜索结果不能覆盖隐藏影片的位置。 */
+function orderFilms(index?:number,step?:-1|1) {
+  if (search.value || !filmSet.value) {
+    return
+  }
+  const order=step && index!==undefined?moveFilm(films.value,index,step):null
+  if (order===undefined) {
+    return
+  }
+  try {
+    if (order) {
+      localStorage.setItem(orderKey.value,JSON.stringify(order))
+    } else {
+      localStorage.removeItem(orderKey.value)
+    }
+    filmOrder.value=order?JSON.stringify(order):null
+  } catch {
+    fail('storage')
+  }
+}
+
+/** 从系列启动时固定这一次的队列，片源推荐变化不会重排正在播放的影片。 */
+function filmQueue(title:Selection) {
+  const source=active.value
+  if (!source || !filmSet.value || !filmCards.value.some(item=>(item.sourceId??source.id)===title.id && item.key===title.key)) {
+    return
+  }
+  return filmCards.value.map(item=>{
+    const id=item.sourceId??source.id
+    if (id===title.id && item.key===title.key) {
+      return title
+    }
+    return {...selectionFor(item,id,[]),version:movies.progress.value.get(fileKey(id,item.key))?.version}
+  })
+}
 const baseQueue=computed(()=>{
   if (restoredQueue.value) {
     return restoredQueue.value
@@ -211,7 +370,7 @@ function capturePage() {
   if (!active.value || loading.value || failure.value) {
     return
   }
-  return {source:active.value,trail:trail.value,items:items.value,seasons:seasons.value,
+  return {source:active.value,deferred:deferredSource.value,trail:trail.value,items:items.value,seasons:seasons.value,
     smart:smart.value,indexed:indexed.value,single:singleLibrary.value,partial:partial.value,
     search:search.value,section:section.value,detail:detail.value,sort:sortMode.value,view:cinema.value?.capture()}
 }
@@ -230,8 +389,10 @@ function pushPage() {
 
 /** 删除、重登、重新索引或刷新后不复用旧来源快照。 */
 function invalidate(id:string) {
-  past.value=past.value.filter(page=>page.source.id!==id && page.detail?.saved?.id!==id)
-  future.value=future.value.filter(page=>page.source.id!==id && page.detail?.saved?.id!==id)
+  const keep=(page:Page)=>page.source.id!==id && page.detail?.saved?.id!==id && page.detail?.sourceId!==id &&
+    (sources.value.length>1 || !page.section.startsWith('unified'))
+  past.value=past.value.filter(keep)
+  future.value=future.value.filter(keep)
   for (const key of directoryCache.keys()) {
     if (key.startsWith(id+':')) {
       directoryCache.delete(key)
@@ -240,7 +401,7 @@ function invalidate(id:string) {
   if (active.value?.id===id) {
     section.value=''
   }
-  if (active.value?.id===id || detail.value?.saved?.id===id) {
+  if (active.value?.id===id || detail.value?.saved?.id===id || detail.value?.sourceId===id) {
     detail.value=undefined
     detailLoading.value=false
     navigation++
@@ -269,6 +430,7 @@ async function travel(direction:number) {
   failure.value=''
   metadataError.value=''
   active.value=page.source
+  deferredSource.value=page.deferred
   localStorage.setItem('lastSource',page.source.id)
   smart.value=page.smart
   indexed.value=page.indexed
@@ -288,17 +450,62 @@ async function travel(direction:number) {
   }
 }
 
-/** 浏览过的目录最多保留二十四个，键包含来源，刷新时显式清理。 */
+/** 只从已核对的季目录补充账户断点；无需整库续播接口或额外单片请求。 */
+function rememberSeason(id:string,key:string,entries:Item[]) {
+  const watched:Item[]=[]
+  for (const item of entries) {
+    const remote=item.feature?.remote
+    if (!remote || !item.feature || !remote.finished && remote.position<5) {
+      continue
+    }
+    watched.push({...item,feature:{...item.feature,seasonKey:key}})
+  }
+  if (watched.length) {
+    accountProgress.set(id,rememberProgress(accountProgress.get(id)??[],watched))
+  }
+}
+
+/** 更新同来源同一季的内存目录和历史快照，不改变滚动位置或导航栈。 */
+function publishSeason(id:string,key:string,result:Item[]) {
+  rememberSeason(id,key,result)
+  cacheDirectory(id,key,result)
+  for (const page of [...past.value,...future.value]) {
+    if (page.source.id===id && page.trail.at(-1)?.key===key) {
+      page.items=result
+    }
+  }
+  if (active.value?.id===id && trail.value.at(-1)?.key===key) {
+    items.value=result
+  }
+}
+
+/** 浏览过的目录最多保留二十四个，刷新同一键时不挤掉其他目录。 */
+function cacheDirectory(id:string,key:string,result:Item[]) {
+  const token=id+':'+key
+  directoryCache.delete(token)
+  if (directoryCache.size>=24) {
+    directoryCache.delete(directoryCache.keys().next().value!)
+  }
+  directoryCache.set(token,result)
+}
+
+/** 前台刷新优先，避免后台批次覆盖新打开的目录。 */
 async function directory(source:Source,key:string,current:()=>boolean) {
-  const token=source.id+':'+key
+  stopChecking()
   const result=await invoke<Item[]>('browse',{id:source.id,key})
+  if (!key.startsWith('season:') && !key.startsWith('series:')) {
+    invalidateMovies()
+  }
   if (active.value?.id===source.id && current()) {
     offline.value.delete(source.id)
     expired.value.delete(source.id)
-    if (directoryCache.size>=24) {
-      directoryCache.delete(directoryCache.keys().next().value!)
+    cacheDirectory(source.id,key,result)
+    const season=trail.value.at(-1)
+    if (season?.key===key && key.startsWith('season:') && isMediaServer(source.kind)) {
+      if (updates.visit(source.id,season,result)!==undefined) {
+        rememberSeason(source.id,key,result)
+      }
     }
-    directoryCache.set(token,result)
   }
   return result
 }
@@ -310,8 +517,11 @@ async function openSection(label:string) {
     return
   }
   const target=label==='home'?'':label
-  const root=isMediaServer(source.kind)?trail.value.slice(0,1):[]
-  const nested=trail.value.length>root.length
+  if (!target && deferredSource.value) {
+    return selectSource(source)
+  }
+  const root=isMediaServer(source.kind) && !trail.value[0]?.key.startsWith('series:')?trail.value.slice(0,1):[]
+  const nested=!target.startsWith('unified') && trail.value.length>root.length
   if (!nested && !detail.value && section.value===target && !search.value) {
     cinema.value?.toTop()
     return
@@ -324,7 +534,7 @@ async function openSection(label:string) {
       localPage([])
       return
     }
-    await browse(source,root,false,false,disconnected.value)
+    await browse(source,root,!root.length,false,disconnected.value)
   }
 }
 
@@ -346,27 +556,75 @@ function changeSort(mode:SortMode) {
 }
 
 /** 优先显示已有资料，再按需补齐单片信息；迟到的响应不得污染下一页。 */
-async function showDetail(item:Card) {
-  const source=item.saved?sources.value.find(entry=>entry.id===item.saved?.id):active.value
+async function showDetail(item:Card,replace=false) {
+  const id=item.sourceId??item.saved?.id??active.value?.id
+  const source=sources.value.find(entry=>entry.id===id)
   if (!source) {
     return
   }
-  pushPage()
+  if (!replace) {
+    pushPage()
+  }
   const existing=source.id===active.value?.id?items.value.find(entry=>entry.key===item.key):undefined
-  detail.value={...item,feature:existing?.feature??item.feature,selectedVersion:item.saved?.version}
+  const progress=movies.progress.value.get(fileKey(source.id,item.key))
+  detail.value={...item,feature:existing?.feature??item.feature,selectedVersion:item.saved?.version??(item.sourceId?progress?.version:undefined)}
+  detailLoading.value=false
   if (!isMediaServer(source.kind) || item.folder) {
     return
   }
   await loadDetail(source,detail.value,false)
 }
 
-/** 切回应用仅更新正在查看的原片，不刷新目录、打断播放或改动手选版本。 */
+/** 独立同步片库进度，不刷新目录；播放、换源或清理后丢弃旧请求。 */
+async function syncProgress(manual=false) {
+  const current=progressGate()
+  if (!shelfReady.value || playing.value || document.hidden || !active.value) {
+    return
+  }
+  const targets=unified.value || personal.value?sources.value:[active.value]
+  for (const source of targets) {
+    const id=source.id
+    if (!isMediaServer(source.kind) || expired.value.has(id)) {
+      continue
+    }
+    const {keys,next}=progressBatch(shelf.value,id,progressCursors.get(id),manual)
+    const entries=await invoke<Item[]>('shelf_progress',{id,keys}).catch(()=>undefined)
+    if (!current() || playing.value || document.hidden) {
+      return
+    }
+    if (!entries || expired.value.has(id)) {
+      continue
+    }
+    progressCursors.set(id,next)
+    if (entries.length) {
+      accountProgress.set(id,rememberProgress(accountProgress.get(id)??[],entries))
+    }
+  }
+}
+
+watch([shelfReady,()=>active.value?.id,unified,needsLogin],()=>syncProgress())
+watch(playing,title=>{
+  if (title) {
+    progressGate()
+  }
+},{flush:'sync'})
+
+/** 返回前台时同时读取账户进度和已打开的单片，不重载导航。 */
+function refreshProgress() {
+  if (document.hidden || playing.value || document.querySelector('dialog[open]')) {
+    return
+  }
+  void syncProgress()
+  refreshDetail()
+}
+
+/** 只更新正在查看的原片，不打断播放或改动手选版本。 */
 function refreshDetail() {
   const item=detail.value
   if (!item || playing.value || detailLoading.value || document.hidden || document.querySelector('dialog[open]')) {
     return
   }
-  const source=item.saved?sources.value.find(entry=>entry.id===item.saved?.id):active.value
+  const source=sources.value.find(entry=>entry.id===(item.sourceId??item.saved?.id??active.value?.id))
   if (source && isMediaServer(source.kind) && item.key.startsWith('video:')) {
     void loadDetail(source,item,true)
   }
@@ -384,13 +642,19 @@ async function loadDetail(source:Source,item:Card,background:boolean) {
     }
     const current=detail.value
     const prior=current.feature
-    const local=shelf.value.find(entry=>entry.id===source.id && entry.key===item.key && !entry.pinned)
     const remote=feature.remote
+    const records=shelf.value.filter(entry=>entry.id===source.id && entry.key===item.key && !entry.pinned)
+    const local=records[0]
     const recent=remote && remoteWins(remote,local,remote.version??undefined,versions.length>1)?remote.version:undefined
+    if (remote) {
+      const entry={key:item.key,name:item.name,folder:false,detail:item.detail,feature}
+      accountProgress.set(source.id,rememberProgress(accountProgress.get(source.id)??[],[entry]))
+    }
     const preferred=current.selectedVersion??recent??local?.version
     current.versions=versions
     current.selectedVersion=versions.find(entry=>entry.id===preferred)?.id??versions[0]?.id
     current.feature={...feature,overview:feature.overview||prior?.overview||'',
+      filmSet:feature.filmSet??prior?.filmSet,movieIds:feature.movieIds??prior?.movieIds,
       genres:feature.genres.length?feature.genres:prior?.genres??[],
       rating:feature.rating??prior?.rating??null,minutes:feature.minutes??prior?.minutes??null,
       tags:[feature.tags[0]||prior?.tags[0]||'',feature.tags[1]||prior?.tags[1]||''],
@@ -407,12 +671,18 @@ async function loadDetail(source:Source,item:Card,background:boolean) {
 /** 已在详情明确选择继续或重播时，播放页不再询问第二次。 */
 function playDetail(item:Card,mode?:'resume'|'restart') {
   intent.value=mode
+  if (item.sourceId) {
+    const version=item.selectedVersion??movies.progress.value.get(fileKey(item.sourceId,item.key))?.version
+    void openSaved({...selectionFor(item,item.sourceId,[]),version})
+    return
+  }
   if (item.saved) {
     void openSaved({...item.saved,version:item.selectedVersion??item.saved.version})
     return
   }
   if (active.value) {
     playing.value={...selectionFor(item,active.value.id,trail.value),version:item.selectedVersion}
+    restoredQueue.value=filmQueue(playing.value)
   }
 }
 
@@ -441,13 +711,19 @@ function fail(error:unknown) {
   failure.value=te(key)?key:'error.other'
 }
 
-/** 重新读取已保存来源，启动时不自动请求上次的远端服务器以外的来源。 */
+/** 从统一首页重启时直接打开本机索引，选择具体来源后才请求对应目录。 */
 async function restore() {
   try {
     sources.value=await invoke<Source[]>('sources')
     starting.value=false
     void refreshShelf()
     const last=sources.value.find(entry=>entry.id===localStorage.getItem('lastSource'))??sources.value[0]
+    if (last && sources.value.length>1 && localStorage.getItem('lastLibrary')==='unified') {
+      active.value=last
+      deferredSource.value=true
+      section.value='unified'
+      return
+    }
     if (last) {
       await selectSource(last)
     }
@@ -464,6 +740,7 @@ async function refreshShelf() {
     if (current()) {
       const ids=new Set(sources.value.map(source=>source.id))
       saved.value=entries.filter(entry=>ids.has(entry.id))
+      shelfReady.value=true
     }
   } catch {
     if (current()) {
@@ -475,7 +752,13 @@ async function refreshShelf() {
 /** 本机收藏与观看记录独立，取消其中一种不会移除另一种。 */
 async function updateShelf(title:SavedTitle,remove:boolean) {
   try {
-    await saveTitle(title,remove)
+    if (title.pinned && sources.value.length>1) {
+      await movies.load()
+      const work=movies.byFile.value.get(fileKey(title.id,title.key))
+      await saveFavorites(work?work.copies.map(favoriteFor):[title],remove)
+    } else {
+      await saveTitle(title,remove)
+    }
     await refreshShelf()
   } catch {
     fail('storage')
@@ -486,7 +769,11 @@ async function updateShelf(title:SavedTitle,remove:boolean) {
 async function eraseHistory() {
   erase.value?.close()
   try {
+    progressGate()
+    stopChecking()
     await clearHistory()
+    accountProgress.clear()
+    progressCursors.clear()
     await refreshShelf()
   } catch {
     fail('storage')
@@ -496,7 +783,7 @@ async function eraseHistory() {
 /** 直接播放记录对应的版本，再异步恢复同季队列，失败只影响上下集。 */
 async function openSaved(title:Selection) {
   const current=queueGate()
-  restoredQueue.value=[title]
+  restoredQueue.value=filmQueue(title)??[title]
   playing.value=title
   const season=title.season
   if (!season || !title.id) {
@@ -558,7 +845,8 @@ function connectionIssue(source:Source,error:unknown) {
 }
 
 /** 切换来源立即清空旧列表，忽略较慢来源迟到的响应。 */
-async function browse(source:Source,path:Item[],enterOnlyLibrary=false,playFirst=false,snapshotOnly=false) {
+async function browse(source:Source,path:Item[],enterOnlyLibrary=false,playFirst=false,snapshotOnly=false,preferredSeason?:number) {
+  deferredSource.value=false
   cancelDav()
   cancelScrape()
   metadataError.value=''
@@ -612,8 +900,11 @@ async function browse(source:Source,path:Item[],enterOnlyLibrary=false,playFirst
     if (current()) {
       if (path.at(-1)?.key.startsWith('series:') && result.length && result.every(item=>item.key.startsWith('season:'))) {
         seasons.value=episodeOrder(result)
-        const recent=saved.value.find(entry=>entry.id===source.id && entry.position && seasons.value.some(item=>item.key===entry.season))
-        const first=seasons.value.find(item=>!playFirst && item.key===recent?.season)??seasons.value.find(item=>item.detail!=='#00')??seasons.value[0]
+        const recent=shelf.value.find(entry=>entry.id===source.id && entry.position && seasons.value.some(item=>item.key===entry.season))
+        const matched=seasons.value.find(item=>/^#?\d+$/.test(item.detail) && Number(item.detail.replace(/^#/,''))===preferredSeason)
+        const updated=playFirst?undefined:updates.firstSeason(source.id,key)
+        const first=matched??seasons.value.find(item=>!playFirst && item.key===recent?.season)??
+          seasons.value.find(item=>Number(item.detail.replace(/^#/,''))===updated)??seasons.value.find(item=>!isSpecialSeason(item))??seasons.value[0]
         await browse(source,[...path,first],false,playFirst,disconnected.value)
         return
       }
@@ -643,12 +934,69 @@ function cancelDav() {
   void invoke('scan_cancel').catch(()=>fail('network'))
 }
 
-/** 先展示已有索引；WebDAV 恢复时只读缓存，用户确认或刷新后才递归。 */
+/** 只在当前片库可见时运行，恢复窗口后仍保留一段空闲时间。 */
+function visibilityChanged() {
+  visible.value=!document.hidden
+}
+
+/** 手动检查抢占静默检查；取消操作不改变下次计划。 */
+async function checkNow(source:Source) {
+  const success=await checkSeasons(source)
+  if (success!==undefined) {
+    completed(source.id,success)
+  }
+}
+
+/** 取消时让出原生扫描资源，不能关闭刚接手的手动追剧任务。 */
+function cancelBackground(source:Source) {
+  if (isMediaServer(source.kind)) {
+    if (!seasonReport.value?.busy) {
+      stopChecking()
+    }
+    return
+  }
+  void invoke('scan_cancel').catch(()=>{})
+}
+
+/** 手动与自动扫描共用索引和跳过计数；仅前台扫描展示进度。 */
+function scanIndex(source:Source,notify?:(counts:[number,number])=>void) {
+  const remote=source.kind==='dav'
+  const progress=remote?new Channel<[number,number]>(notify):undefined
+  return invoke<{entries:Indexed[],skipped:number}>(remote?'scan_dav':'scan',{id:source.id,progress,silent:!notify})
+}
+
+/** 只发布完整扫描；不清除筛选、详情、历史栈或当前季的滚动位置。 */
+async function refreshInBackground(source:Source,current:()=>boolean) {
+  if (isMediaServer(source.kind)) {
+    return (await checkSeasons(source,true))===true
+  }
+  const result=await scanIndex(source)
+  if (!current() || result.skipped) {
+    return false
+  }
+  indexed.value=result.entries
+  updates.scan(source.id,result.entries,0)
+  partial.value=false
+  invalidateMovies()
+  for (const page of [...past.value,...future.value]) {
+    if (page.smart && page.source.id===source.id) {
+      page.indexed=result.entries
+      page.partial=false
+      Object.assign(page,localView(page.trail))
+    }
+  }
+  localPage(trail.value)
+  void enrich(source)
+  return true
+}
+
+/** 先展示已有索引；未开启自动更新的 WebDAV 只在用户确认或刷新后递归。 */
 async function library(source:Source,refresh=false) {
   if (scanning.value && source.id===active.value?.id) {
     return
   }
   cancelDav()
+  deferredSource.value=false
   const remote=source.kind==='dav'
   const reuse=smart.value && active.value?.id===source.id
   const current=begin()
@@ -684,15 +1032,16 @@ async function library(source:Source,refresh=false) {
       return
     }
     scanning.value=true
-    const progress=new Channel<[number,number]>()
-    progress.onmessage=counts=>{
+    const result=await scanIndex(source,counts=>{
       if (current()) {
         davProgress.value=counts
       }
-    }
-    const result=await invoke<{entries:Indexed[],skipped:number}>(remote?'scan_dav':'scan',{id:source.id,progress:remote?progress:undefined})
+    })
     if (current()) {
+      completed(source.id,result.skipped===0)
       indexed.value=result.entries
+      updates.scan(source.id,result.entries,result.skipped)
+      invalidateMovies()
       invalidate(source.id)
       partial.value=result.skipped>0
       if (remote) {
@@ -704,6 +1053,7 @@ async function library(source:Source,refresh=false) {
     }
   } catch (error) {
     if (current() && error!=='cancelled') {
+      completed(source.id,false)
       if (remote && connectionIssue(source,error)) {
         return
       }
@@ -733,6 +1083,7 @@ async function enrich(source:Source) {
     const refreshed=await invoke<Indexed[]>('indexed',{id:source.id})
     if (latest() && valid() && !playing.value) {
       indexed.value=refreshed
+      invalidateMovies()
       if (!trail.value.length) {
         items.value=grouped.value.listing
       }
@@ -807,6 +1158,7 @@ async function saveCorrection(reset=false) {
       return
     }
     indexed.value=refreshed
+    invalidateMovies()
     invalidate(source.id)
     const parent=trail.value.length?grouped.value.listing.find(group=>group.folder && grouped.value.groups.get(group.key)?.some(file=>file.key===key)):undefined
     localPage(parent?[parent,...trail.value.slice(1)]:[])
@@ -859,7 +1211,7 @@ function leaveSourceMenu(event:FocusEvent) {
 
 /** 已索引来源打开聚合视图，其他来源保留各自的原生目录。 */
 function selectSource(source:Source) {
-  if (source.id!==active.value?.id) {
+  if (source.id!==active.value?.id || unified.value || deferredSource.value) {
     pushPage()
   }
   detail.value=undefined
@@ -888,21 +1240,27 @@ function navigate(source:Source,path:Item[]) {
   localPage(path)
 }
 
-/** 在智能片库内切换分组和真实季号，刷新时尽量保留当前季。 */
-function localPage(path:Item[]) {
+/** 将新索引映射到原目录；季号不变时复用路径，避免触发页面滚动重置。 */
+function localView(path:Item[],playFirst=false) {
   const parent=path[0]
   const group=parent && grouped.value.groups.get(parent.key)
-  seasons.value=[]
   if (!group || !parent.key.startsWith('["show"')) {
-    trail.value=group?[parent]:[]
-    items.value=group??grouped.value.listing
-    return
+    return {trail:group || !path.length?path:[],items:group??grouped.value.listing,seasons:[]}
   }
   const split=localSeasons(group)
-  seasons.value=split.options
-  const season=split.options.find(option=>option.key===path[1]?.key)??split.first
-  trail.value=[parent,season]
-  items.value=split.groups.get(season.key)??[]
+  const source=active.value
+  const recent=source && !playFirst?saved.value.find(entry=>entry.id===source.id && entry.position && entry.season?.startsWith(parent.key+':')):undefined
+  const preferred=recent?.seasonNumber??(source && !playFirst?updates.firstSeason(source.id,parent.key):undefined)
+  const season=split.options.find(option=>option.key===path[1]?.key)??split.options.find(option=>Number(option.detail)===preferred)??split.first
+  return {trail:season.key===path[1]?.key?path:[parent,season],items:split.groups.get(season.key)??[],seasons:split.options}
+}
+
+/** 当前页和导航历史使用同一套选季规则。 */
+function localPage(path:Item[],playFirst=false) {
+  const page=localView(path,playFirst)
+  seasons.value=page.seasons
+  trail.value=page.trail
+  items.value=page.items
 }
 
 /** 首次递归读取远端前单独说明范围；已有索引只读取本机缓存。 */
@@ -917,6 +1275,16 @@ function enableLibrary(source:Source) {
 
 /** 关闭菜单后刷新当前视图，不把智能片库的虚拟分组传给远端。 */
 function refreshSource(source:Source) {
+  void syncProgress(true)
+  refreshDetail()
+  if (unified.value) {
+    failure.value=''
+    invalidateMovies()
+    if (menu.value) {
+      menu.value.open=false
+    }
+    return
+  }
   if (!smart.value && (isMediaServer(source.kind) || source.kind==='dav')) {
     return reloadDirectory(source)
   }
@@ -978,6 +1346,7 @@ async function reloadDirectory(source:Source) {
 
 /** 网络恢复后仅重连当前受影响来源，后台播放期间不插入目录请求。 */
 function networkRestored() {
+  refreshProgress()
   if (active.value && disconnected.value && !playing.value && !smart.value && !editor.value?.open) {
     void reloadDirectory(active.value)
   }
@@ -1032,6 +1401,16 @@ function cancelEditor() {
   editor.value?.close()
 }
 
+/** 从实际播放的条目找到失效来源，不切换用户正在浏览的片库。 */
+function renewPlayback() {
+  const source=sources.value.find(entry=>entry.id===playing.value?.id)
+  if (!source || !isMediaServer(source.kind) || editor.value?.open) {
+    return
+  }
+  expired.value.add(source.id)
+  showEditor(source)
+}
+
 /** 显示独立来源编辑器；关闭时清空敏感字段。 */
 function showEditor(source?:Source) {
   reconnecting.value=source
@@ -1062,10 +1441,18 @@ async function add() {
   try {
     if (reconnecting.value) {
       const source=reconnecting.value
+      const interrupted=playing.value
       await invoke('reconnect',{id:source.id,username:form.value.username,password:form.value.password})
-      invalidate(source.id)
+      expired.value.delete(source.id)
       form.value.password=''
       editor.value?.close()
+      if (interrupted || playing.value) {
+        if (interrupted?.id===source.id && interrupted===playing.value) {
+          player.value?.retryPlayback()
+        }
+        return
+      }
+      invalidate(source.id)
       await selectSource(source)
       return
     }
@@ -1075,6 +1462,7 @@ async function add() {
       input.password=''
     }
     const source=await invoke<Source>('add_source',{input})
+    invalidateMovies()
     sources.value.push(source)
     editor.value?.close()
     await selectSource(source)
@@ -1107,16 +1495,31 @@ async function remove() {
   const id=removalTarget.value.id
   removing.value=true
   try {
+    await movies.preserveFavorites(id)
     await invoke('remove_source',{id,activeId:active.value?.id})
     sources.value=sources.value.filter(source=>source.id!==id)
+    progressGate()
+    accountProgress.delete(id)
+    progressCursors.delete(id)
+    invalidateMovies(true)
     invalidate(id)
+    if (sources.value.length<2 && unified.value) {
+      section.value=''
+    }
     offline.value.delete(id)
     expired.value.delete(id)
     forgetSource(id)
+    updates.forget(id)
+    forgetArt(id)
     saved.value=saved.value.filter(entry=>entry.id!==id)
+    void refreshShelf()
     localStorage.removeItem('smart:'+id)
     localStorage.removeItem('davIndexed:'+id)
     if (active.value?.id!==id) {
+      if (active.value && deferredSource.value && sources.value.length===1) {
+        deferredSource.value=false
+        void selectSource(active.value)
+      }
       return
     }
     begin()
@@ -1124,6 +1527,7 @@ async function remove() {
     scraping.value=false
     metadataError.value=''
     active.value=undefined
+    deferredSource.value=false
     smart.value=false
     partial.value=false
     scanning.value=false
@@ -1199,6 +1603,7 @@ function choose(item:Item) {
     return
   }
   playing.value=selectionFor(item,active.value.id,trail.value)
+  restoredQueue.value=filmQueue(playing.value)
 }
 
 /** 从剧集横幅进入第一季并直接播放首个可用单集。 */
@@ -1206,7 +1611,7 @@ function playFirst(item:Item) {
   pushPage()
   section.value=''
   if (smart.value && item.key.startsWith('["show"')) {
-    localPage([item])
+    localPage([item],true)
     if (filtered.value.length) {
       choose(filtered.value[0])
     }
@@ -1219,23 +1624,137 @@ function playFirst(item:Item) {
   choose(item)
 }
 
+/** 切换特别篇前先核对目标季和单集，不匹配时不改变当前来源或历史。 */
+async function openSpecial(source:Source,hit:SearchHit,special:Item,current:()=>boolean) {
+  const revision=navigation
+  const path=trail.value
+  const valid=()=>current() && revision===navigation && path===trail.value && !playing.value
+  const id=source.id
+  try {
+    const remote=isMediaServer(source.kind)
+    const records=remote?[]:await invoke<Indexed[]>('indexed',{id})
+    const files=remote?undefined:localSeasons(groupMedia(records).groups.get(hit.item.key)??[])
+    const options=files?.options??await invoke<Item[]>('browse',{id,key:hit.item.key})
+    if (!valid()) {
+      return
+    }
+    const candidates=options.filter(item=>item.folder && isSpecialSeason(item))
+    if (candidates.length!==1) {
+      cinema.value?.selectSpecial()
+      return
+    }
+    const season=candidates[0]
+    const entries=files?files.groups.get(season.key)??[]:await invoke<Item[]>('browse',{id,key:season.key})
+    if (!valid()) {
+      return
+    }
+    const match=matchSpecial(special,entries)
+    if (!match) {
+      cinema.value?.selectSpecial()
+      return
+    }
+    pushPage()
+    section.value=''
+    search.value=''
+    if (remote) {
+      const parent={key:hit.parent,name:source.name,folder:true,detail:''}
+      cacheDirectory(id,hit.item.key,options)
+      cacheDirectory(id,season.key,entries)
+      seasons.value=episodeOrder(options)
+      singleLibrary.value=false
+      await browse(source,hit.parent?[parent,hit.item,season]:[hit.item,season])
+    } else {
+      selectIndexedShow(source,records,[hit.item,season])
+    }
+    await nextTick()
+    if (current() && active.value?.id===id && trail.value.at(-1)?.key===season.key) {
+      cinema.value?.selectSpecial(match.key)
+    }
+  } catch (error) {
+    if (valid()) {
+      fail(error)
+    }
+  }
+}
+
+/** 使用已读取的索引切换整剧，不发起新的递归扫描。 */
+function selectIndexedShow(source:Source,records:Indexed[],path:Item[]) {
+  cancelDav()
+  cancelScrape()
+  active.value=source
+  deferredSource.value=false
+  localStorage.setItem('lastSource',source.id)
+  smart.value=true
+  indexed.value=records
+  search.value=''
+  localPage(path)
+}
+
+/** 进入整剧或切换片源时按真实季号定位，只加载选定来源，不混合不同版本的单集。 */
+async function openShow(hit:SearchHit,preferredSeason?:number,special?:Item) {
+  const latest=showGate()
+  const source=sources.value.find(entry=>entry.id===hit.id)
+  if (!source || !hit.item.folder) {
+    return
+  }
+  if (preferredSeason===0) {
+    if (special) {
+      await openSpecial(source,hit,special,latest)
+    }
+    return
+  }
+  pushPage()
+  section.value=''
+  if (isMediaServer(source.kind)) {
+    const parent={key:hit.parent,name:source.name,folder:true,detail:''}
+    singleLibrary.value=false
+    await browse(source,hit.parent?[parent,hit.item]:[hit.item],false,false,offline.value.has(source.id),preferredSeason)
+    return
+  }
+  cancelDav()
+  cancelScrape()
+  const current=begin()
+  loading.value=true
+  failure.value=''
+  try {
+    const records=await invoke<Indexed[]>('indexed',{id:source.id})
+    if (!current()) {
+      return
+    }
+    const files=groupMedia(records).groups.get(hit.item.key)
+    if (!files) {
+      throw 'missing'
+    }
+    const split=localSeasons(files)
+    const recent=saved.value.find(entry=>entry.id===source.id && entry.position && entry.season?.startsWith(hit.item.key+':'))
+    const target=split.options.find(option=>Number(option.detail)===(preferredSeason??recent?.seasonNumber))
+    selectIndexedShow(source,records,target?[hit.item,target]:[hit.item])
+  } catch (error) {
+    if (current()) {
+      fail(error)
+    }
+  } finally {
+    if (current()) {
+      loading.value=false
+    }
+  }
+}
+
 /** 搜索结果使用所属来源播放；剧集则打开真实季列表，不串用当前来源。 */
-function pickHit(hit:SearchHit) {
+function pickHit(hit:SearchHit,version?:string) {
   const source=sources.value.find(entry=>entry.id===hit.id)
   if (!source) {
     return
   }
   const parent={key:hit.parent,name:source.name,folder:true,detail:''}
   if (hit.item.folder) {
-    pushPage()
-    section.value=''
-    void browse(source,hit.parent?[parent,hit.item]:[hit.item])
+    void openShow(hit)
     return
   }
   if (hit.series) {
     parent.key=JSON.stringify(['show',hit.series.toLocaleLowerCase(),null])
   }
-  void openSaved(selectionFor(hit.item,hit.id,parent.key?[{...parent,name:hit.series??''}]:[]))
+  void openSaved({...selectionFor(hit.item,hit.id,parent.key?[{...parent,name:hit.series??''}]:[]),version})
 }
 
 /** 先处理系统传入的文件，返回片库后才恢复之前的来源，避免开片被离线服务器拖慢。 */
@@ -1258,7 +1777,7 @@ function findShortcut(event:KeyboardEvent) {
     return
   }
   if (!playing.value && !event.isComposing && !document.querySelector('dialog[open]')) {
-    if (event.target instanceof HTMLInputElement) {
+    if (event.target instanceof HTMLInputElement && !(event.target.type==='search' && event.code==='KeyK' && (event.ctrlKey || event.metaKey))) {
       return
     }
     if (event.key==='Escape' && sortMenu.value?.open) {
@@ -1288,8 +1807,11 @@ function findShortcut(event:KeyboardEvent) {
 }
 
 onMounted(()=>{
+  void loadArtChoices()
+  document.addEventListener('visibilitychange',visibilityChanged)
   window.addEventListener('online',networkRestored)
-  window.addEventListener('focus',refreshDetail)
+  window.addEventListener('focus',refreshProgress)
+  progressTimer=window.setInterval(refreshProgress,120000)
   window.addEventListener('mouseup',sideButton)
   window.addEventListener('keydown',findShortcut)
   dropListener=getCurrentWebview().onDragDropEvent(({payload})=>{
@@ -1304,8 +1826,12 @@ onMounted(()=>{
   void startDesktop().finally(()=>{starting.value=false})
 })
 onBeforeUnmount(()=>{
+  document.removeEventListener('visibilitychange',visibilityChanged)
+  stopChecking()
   window.removeEventListener('online',networkRestored)
-  window.removeEventListener('focus',refreshDetail)
+  progressGate()
+  window.clearInterval(progressTimer)
+  window.removeEventListener('focus',refreshProgress)
   window.removeEventListener('mouseup',sideButton)
   window.removeEventListener('keydown',findShortcut)
   void dropListener?.then(stop=>stop())
@@ -1314,10 +1840,10 @@ onBeforeUnmount(()=>{
 
 <template>
   <AppTooltip/>
-  <Player v-if="playing" ref="player" :item="playing" :intent="intent" :queue="queue" :dragging="dragging" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" />
+  <Player v-if="playing" ref="player" :item="playing" :intent="intent" :queue="queue" :account="shelf" :dragging="dragging" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" @renew="renewPlayback" />
   <main v-show="!playing" class="library" @keydown.esc="menu?.open && (menu.open=false,$event.stopPropagation())">
     <div v-if="dragging" class="drop-hint" data-testid="drop-hint"><FolderOpen/>{{t('dropVideo')}}</div>
-    <LibraryNav :empty="!active" :section="sectionName" :catalog="isCatalog" :busy="loading" :search="search"
+    <LibraryNav :empty="!active" :multiple="sources.length>1" :section="sectionName" :catalog="isCatalog" :busy="loading || scanning" :search="search"
       @open="openSection" @filter="filterLibrary" @find="finder?.show(search)">
       <button v-if="active && needsLogin && !unavailable" class="offline-chip" data-testid="reconnect-alert" @click="showEditor(active)">
         <span></span>{{t('loginRequired')}}<ChevronRight/>
@@ -1325,13 +1851,16 @@ onBeforeUnmount(()=>{
       <button v-if="active && disconnected" class="offline-chip" data-testid="offline-source" :disabled="retrying || loading || scanning" :title="t('trySource')" @click="refreshSource(active)">
         <span></span>{{t(retrying?'connecting':'offline')}}<RefreshCw :class="{rotating:retrying}"/>
       </button>
+      <button v-if="seasonReport" class="offline-chip" data-testid="season-status" :aria-label="t(seasonReport.busy?'cancel':'close')" :data-tip="seasonStatus" @click="stopChecking">
+        <span></span><strong class="cut" role="status">{{seasonStatus}}</strong><X/>
+      </button>
       <div v-if="active" class="row source-dock">
       <details ref="menu" class="source-menu" @focusout="leaveSourceMenu">
-        <summary data-testid="source-menu"><CloudOff v-if="disconnected" :aria-label="t('offline')"/><HardDrive v-else/><span class="cut">{{active.name}}</span><ChevronDown/></summary>
+        <summary data-testid="source-menu"><Layers v-if="unified"/><CloudOff v-else-if="disconnected" :aria-label="t('offline')"/><HardDrive v-else/><span class="cut">{{unified?t('unified'):active.name}}</span><ChevronDown/></summary>
         <div class="popover">
           <small>{{t('sources')}}</small>
           <div v-for="source in sources" :key="source.id" class="source-entry">
-            <button data-testid="source" :aria-current="source.id===active.id?'true':undefined" :title="source.name" @click="selectSource(source)">
+            <button data-testid="source" :aria-current="!unified && source.id===active.id?'true':undefined" :title="source.name" @click="selectSource(source)">
               <component :is="icons[source.kind]"/><span class="cut spacer">{{source.name}}</span>
             </button>
             <button class="remove-source" data-testid="remove" :aria-label="t('remove')+' · '+source.name" @click="requestRemoval(source)"><Trash2/></button>
@@ -1339,8 +1868,13 @@ onBeforeUnmount(()=>{
           <hr/>
           <ChoiceMenu v-model="locale" test-id="locale" :label="t('language')" :options="locales"><Globe/></ChoiceMenu>
           <button @click="pickFile"><FolderOpen/>{{t('open')}}</button>
-          <button v-if="isMediaServer(active.kind)" data-testid="reconnect" @click="showEditor(active)"><Server/>{{t('reconnect')}}</button>
-          <button v-if="canIndex" data-testid="metadata" :disabled="scanning" @click="showMetadata(active)"><Search/>{{t('metadata')}}</button>
+          <button v-if="!unified && isMediaServer(active.kind)" data-testid="reconnect" @click="showEditor(active)"><Server/>{{t('reconnect')}}</button>
+          <button v-if="!unified && canIndex" data-testid="metadata" :disabled="scanning" @click="showMetadata(active)"><Search/>{{t('metadata')}}</button>
+          <button v-if="canCheckSeasons" data-testid="check-seasons" :disabled="loading || retrying || seasonReport?.busy" @click="menu && (menu.open=false);checkNow(active)"><Bell/>{{t('checkSeasons')}}</button>
+          <label v-if="canAutoRefresh" class="row auth-choice" :data-tip="t(isMediaServer(active.kind)?'autoSeasonsHint':'autoLibraryHint')">
+            <RefreshCw/><span class="spacer">{{t(isMediaServer(active.kind)?'autoSeasons':'autoLibrary')}}</span>
+            <input v-model="automatic" type="checkbox" role="switch" data-testid="auto-library"/>
+          </label>
           <button data-testid="refresh" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw/>{{t('refresh')}}</button>
           <button v-if="saved.some(title=>!title.pinned)" data-testid="clear-history" @click="erase?.showModal()"><Trash2/>{{t('clearHistory')}}</button>
         </div>
@@ -1356,17 +1890,42 @@ onBeforeUnmount(()=>{
       </nav>
       <strong class="cut spacer" data-tauri-drag-region>{{active?heading:t('home')}}</strong>
       <button v-if="active && seasonPage && !detail" data-testid="up" :aria-label="t('returnTo')" @click="navigate(active,trail.slice(0,-2))"><Layers/></button>
-      <div v-if="active && !detail && !personal && !unavailable && (canIndex || !seasonPage)" class="row tools">
-        <button v-if="canIndex" data-testid="mode" :aria-label="t(smart?'switchFolders':'switchLibrary')" @click="switchMode(active)">
+      <div v-if="active && !detail && !personal && !unavailable" class="row tools">
+        <HomeLayout v-if="!search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" :unified="unified"/>
+        <button v-if="canIndex && !unified" data-testid="mode" :aria-label="t(smart?'switchFolders':'switchLibrary')" @click="switchMode(active)">
           <FolderOpen v-if="smart"/><LayoutGrid v-else/>
         </button>
-        <details v-if="!seasonPage && section!=='genres' && section!=='topRated'" ref="sortMenu" class="sort-menu" @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node) && sortMenu && (sortMenu.open=false)">
+        <details v-if="filmSet && !search" ref="sortMenu" class="sort-menu" @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node) && sortMenu && (sortMenu.open=false)">
+          <summary :aria-label="t('filmOrder')" :data-tip="t('filmOrder')" data-testid="film-order"><ArrowDownWideNarrow/></summary>
+          <div class="popover film-order">
+            <small>{{t('filmOrder')}}</small>
+            <TransitionGroup tag="div" class="film-rows" name="film">
+              <div v-for="({item,key},index) in films" :key="key" class="row">
+                <span class="cut spacer" :title="item.name">{{index+1}}. {{item.name}}</span>
+                <button :aria-label="t('moveShelfUp',{name:item.name})" data-testid="film-up" :aria-disabled="!index" @click="orderFilms(index,-1)"><ChevronLeft/></button>
+                <button :aria-label="t('moveShelfDown',{name:item.name})" data-testid="film-down" :aria-disabled="index===films.length-1" @click="orderFilms(index,1)"><ChevronRight/></button>
+              </div>
+            </TransitionGroup>
+            <hr/>
+            <button data-testid="release-order" @click="orderFilms()">{{t('releaseOrder')}}<Check v-if="!filmOrder"/></button>
+          </div>
+        </details>
+        <details v-else-if="!filmSet && !seasonPage && section!=='genres' && section!=='topRated'" ref="sortMenu" class="sort-menu" @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node) && sortMenu && (sortMenu.open=false)">
           <summary :aria-label="t('sort')" data-testid="sort"><ArrowDownWideNarrow/></summary>
           <div class="popover">
+            <template v-if="isCatalog || unified">
+              <small>{{t('posterSize')}}</small>
+              <div class="poster-sizing" role="group" :aria-label="t('posterSize')">
+                <button v-for="(size,index) in posterSizes" :key="size" :data-testid="'poster-'+size" :aria-label="t('posterSizes.'+size)" :aria-pressed="size===posterSize" @click="posterSize=size">
+                  <span aria-hidden="true" :style="{gridTemplateColumns:'repeat('+(4-index)+', 1fr)'}"><i v-for="cell in (4-index)**2" :key="cell"/></span>
+                </button>
+              </div>
+              <hr/>
+            </template>
             <button v-for="mode in sortModes" :key="mode" :data-testid="'sort-'+mode" @click="changeSort(mode)">{{t(mode)}}<Check v-if="mode===sortMode"/></button>
           </div>
         </details>
-        <button v-if="!seasonPage" :aria-label="t('refresh')" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw/></button>
+        <button data-testid="refresh-view" :aria-label="t('refresh')" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw :class="{rotating:retrying || scanning}"/></button>
       </div>
       <ChoiceMenu v-if="!active" v-model="locale" test-id="locale" :label="t('language')" :options="locales"/>
       <UpdateMenu :connected="!!active && !starting && !loading && !needsLogin && !disconnected" :playing="!!playing"/>
@@ -1395,9 +1954,10 @@ onBeforeUnmount(()=>{
           <button v-else class="glass" @click="pickFile"><FolderOpen/>{{t('open')}}</button>
         </div>
       </section>
-      <div v-else-if="loading && !personal" class="empty" role="status">{{t('loading')}}</div>
-      <Cinema v-else ref="cinema" :source="active" :sources="sources" :saved="shelf" :items="filtered" :trail="trail" :seasons="seasons" :smart="smart" :search="search" :playing="!!playing" :single-library="singleLibrary && isMediaServer(active.kind)"
-        :expanded="section" :selection="detail" :detail-loading="detailLoading" @expand="openSection" @details="showDetail" @back="travel(-1)" @play-detail="playDetail" @version="detail && (detail.selectedVersion=$event)"
+      <div v-else-if="loading && !personal || unified && movieLoading && !movies.works.value.length" class="empty" role="status">{{t('loading')}}</div>
+      <Cinema v-else ref="cinema" :source="active" :sources="sources" :saved="movies.shelf.value" :items="unified?movieCards:filtered" :trail="unified?rootTrail:trail" :seasons="seasons" :smart="!unified && smart" :search="search" :playing="!!playing" :single-library="singleLibrary && isMediaServer(active.kind)"
+        :film-cards="filmCards" :updates="updates" :layout="layout" :works="movies.byFile.value" :progress-map="movies.progress.value" :unavailable="movies.unavailable.value" @copy="showDetail($event,true)" @show="openShow"
+        :expanded="section" :poster-size="posterSize" :selection="detail" :detail-loading="detailLoading" @expand="openSection" @details="showDetail" @back="travel(-1)" @play-detail="playDetail" @version="detail && (detail.selectedVersion=$event)"
         @choose="choose" @start-series="playFirst" @navigate="navigate(active,$event)" @open-saved="openSaved" @update-shelf="updateShelf" @correct="editTitle"/>
       <div v-if="!loading && !needsLogin && !disconnected && !failure && !scanning && !filtered.length && !section && !detail" class="empty">
         <button v-if="smart && active.kind==='dav' && !indexed.length" data-testid="rescan" @click="davScan?.showModal()">{{t('scanNow')}}</button>
@@ -1406,7 +1966,7 @@ onBeforeUnmount(()=>{
     </template>
     </div>
   </main>
-  <LibrarySearch ref="finder" :sources="sources" @pick="pickHit"/>
+  <LibrarySearch ref="finder" :sources="sources" :saved="shelf" @pick="pickHit"/>
   <dialog class="add-source" ref="editor" aria-labelledby="source-heading" @cancel.prevent="cancelEditor" @click.self="!saving && editor?.close()" @close="form.password='';revealPassword=false;failure=''">
     <div class="source-sheet">
       <header class="sheet-bar">

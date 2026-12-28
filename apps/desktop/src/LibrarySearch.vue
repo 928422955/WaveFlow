@@ -1,24 +1,54 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useI18n } from 'vue-i18n'
-import { Search, X } from 'lucide-vue-next'
+import { ArrowLeft, ChevronRight, Search, X } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
-import { requestGate, type SearchHit, type Source } from './domain'
+import { clock, requestGate, type SavedTitle, type SearchHit, type Source } from './domain'
+import { groupMovies, isSeparated, separateMovie, type MovieGroup } from './movieGroups'
 
-const props=defineProps<{sources:Source[]}>()
-const emit=defineEmits<{pick:[hit:SearchHit]}>()
+const props=defineProps<{sources:Source[],saved:SavedTitle[]}>()
+const emit=defineEmits<{pick:[hit:SearchHit,version?:string]}>()
 const {t}=useI18n()
 const dialog=ref<HTMLDialogElement>()
 const input=ref<HTMLInputElement>()
 const query=ref('')
 const results=ref<SearchHit[]>([])
+const groups=computed(()=>groupMovies(results.value))
+const expanded=shallowRef<MovieGroup>()
+let parentIndex=0
+let parentScroll=0
+const list=ref<HTMLElement>()
 const selected=ref(0)
 const pending=ref(false)
 const failed=ref(false)
 const next=requestGate()
 const names=computed(()=>new Map(props.sources.map(source=>[source.id,source.name])))
 let timer:number|undefined
+
+/** 只在明确选定文件后沿用该文件的版本，不在不同来源之间复制断点。 */
+function resume(hit:SearchHit) {
+  return props.saved.find(title=>title.id===hit.id && title.key===hit.item.key && !title.pinned && title.position>0)
+}
+
+const rows=computed(()=>{
+  const entries=expanded.value?[expanded.value]:groups.value
+  return entries.flatMap(group=>{
+    const split=isSeparated(group)
+    const bundled=!expanded.value && !split && group.copies.length>1
+    const copies=bundled?group.copies.slice(0,1):group.copies
+    return copies.map(hit=>{
+      const saved=!bundled && group.copies.length>1?resume(hit):undefined
+      const source=names.value.get(hit.id)??''
+      const label=bundled?t('copyCount',{count:group.copies.length}):source
+      const details=[label,hit.item.detail,saved?clock(saved.position):''].filter(Boolean).join(' · ')
+      const filename=hit.item.key.split(/[\\/]/).at(-1)
+      const title=expanded.value && !hit.item.key.startsWith('video:')?filename:hit.item.name
+      return {hit,group,bundled,split,details,title,version:saved?.version}
+    })
+  })
+})
+const current=computed(()=>rows.value[selected.value])
 
 /** 打开系统模态层，焦点留在输入框，关闭后由浏览器还原。 */
 function show(initial='') {
@@ -33,6 +63,12 @@ function clear() {
   window.clearTimeout(timer)
   next()
   results.value=[]
+  expanded.value=undefined
+  parentScroll=0
+  parentIndex=0
+  if (list.value) {
+    list.value.scrollTop=0
+  }
   pending.value=false
   failed.value=false
   selected.value=0
@@ -65,17 +101,55 @@ watch(query,term=>{
 
 /** 方向键移动预选项，不抢走文本输入焦点。 */
 async function move(offset:number) {
-  selected.value=Math.max(0,Math.min(results.value.length-1,selected.value+offset))
+  selected.value=Math.max(0,Math.min(rows.value.length-1,selected.value+offset))
   await nextTick()
   dialog.value?.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})
 }
 
-/** 结果打开前先移除模态遮罩，避免抢占原生播放层的键盘焦点。 */
-function choose(hit?:SearchHit) {
-  if (hit) {
+/** 退出来源选择时恢复搜索位置，第二次返回才关闭整个面板。 */
+async function back() {
+  if (!expanded.value) {
     dialog.value?.close()
-    emit('pick',hit)
+    return
   }
+  expanded.value=undefined
+  selected.value=parentIndex
+  await nextTick()
+  if (list.value) {
+    list.value.scrollTop=parentScroll
+  }
+  input.value?.focus({preventScroll:true})
+}
+
+/** 一个作品对应多个文件时先展示来源，绝不默认唤醒第一台服务器。 */
+async function choose(index:number) {
+  const row=rows.value[index]
+  if (!row) {
+    return
+  }
+  if (!row.bundled) {
+    dialog.value?.close()
+    emit('pick',row.hit,row.version)
+    return
+  }
+  parentIndex=index
+  parentScroll=list.value?.scrollTop??0
+  expanded.value=row.group
+  selected.value=0
+  await nextTick()
+  if (list.value) {
+    list.value.scrollTop=0
+  }
+  input.value?.focus({preventScroll:true})
+}
+
+/** 只切换当前作品的显示方式，收藏、观看进度和原始索引保持原样。 */
+async function separate(group:MovieGroup,split:boolean) {
+  separateMovie(group,split)
+  expanded.value=undefined
+  selected.value=Math.max(0,rows.value.findIndex(row=>row.group===group))
+  await move(0)
+  input.value?.focus({preventScroll:true})
 }
 
 defineExpose({show})
@@ -83,20 +157,26 @@ onBeforeUnmount(clear)
 </script>
 
 <template>
-  <dialog class="finder" ref="dialog" :aria-label="t('findAll')" @keydown.esc.prevent="dialog?.close()" @close="query='';clear()">
+  <dialog class="finder" ref="dialog" :aria-label="t('findAll')" @keydown.esc.prevent="back" @close="query='';clear()">
     <div class="row">
-      <Search/>
+      <button v-if="expanded" data-testid="find-back" :aria-label="t('goBack')" @click="back"><ArrowLeft/></button>
+      <Search v-else/>
       <input type="search" data-testid="find-term" v-model="query" ref="input" maxlength="128" :placeholder="t('findAll')" :aria-label="t('findAll')" role="combobox"
-        :aria-expanded="!!results.length" aria-controls="find-hits" :aria-activedescendant="results.length?'hit-'+selected:undefined"
-        @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.enter="!$event.isComposing && choose(results[selected])"/>
+        :aria-expanded="!!rows.length" aria-controls="find-hits" :aria-activedescendant="rows.length?'hit-'+selected:undefined"
+        @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.enter.prevent="!$event.isComposing && choose(selected)"/>
       <button :aria-label="t('close')" @click="dialog?.close()"><X/></button>
     </div>
-    <small role="status">{{t(failed?'error.storage':pending?'loading':query.trim() && !results.length?'noItems':'findScope')}}</small>
-    <div id="find-hits" role="listbox" :aria-label="t('findAll')">
-      <button v-for="(hit,index) in results" :id="'hit-'+index" :key="JSON.stringify([hit.id,hit.item.key])" data-testid="find-hit"
-        role="option" :aria-selected="selected===index" @pointermove="selected=index" @click="choose(hit)">
+    <div class="row result-scope">
+      <small role="status" class="spacer cut">{{expanded?t('chooseCopy'):t(failed?'error.storage':pending?'loading':query.trim() && !rows.length?'noItems':'findScope')}}</small>
+      <button v-if="expanded" data-testid="split-film" @click="separate(expanded,true)">{{t('splitFilm')}}</button>
+      <button v-else-if="current?.split" data-testid="merge-film" @click="separate(current.group,false)">{{t('mergeFilm')}}</button>
+    </div>
+    <div id="find-hits" ref="list" role="listbox" :aria-label="t(expanded?'chooseCopy':'findAll')">
+      <button v-for="({hit,bundled,title,details},index) in rows" :id="'hit-'+index" :key="JSON.stringify([hit.id,hit.item.key])" data-testid="find-hit"
+        role="option" :aria-selected="selected===index" @pointermove="selected=index" @click="choose(index)">
         <span class="cover"><Artwork :id="hit.id" :item="hit.item" wide/></span>
-        <span class="cut">{{hit.item.name}}<small>{{[names.get(hit.id),hit.item.detail].filter(Boolean).join(' · ')}}</small></span>
+        <span class="cut spacer">{{title}}<small>{{details}}</small></span>
+        <ChevronRight v-if="bundled"/>
       </button>
     </div>
   </dialog>
@@ -105,7 +185,8 @@ onBeforeUnmount(clear)
 <style scoped>
 .finder { width: min(640px,80vw); padding: 18px }
 .finder input { flex: 1; background: transparent; border: none; padding: 9px; font-size: 18px }
-.finder>small { display: block; margin: 12px 0 4px }
+.result-scope { min-height: 34px; margin: 4px 0 }
+.result-scope button { background: transparent; color: var(--accent); font-size: 13px; padding: 5px 8px }
 [role=listbox] { max-height: 58vh; overflow-y: auto }
 [role=option] { width: 100%; text-align: left; justify-content: start; gap: 16px; background: transparent; transition-property: color,scale }
 [role=option]:hover:not([aria-selected=true]) { background: transparent }

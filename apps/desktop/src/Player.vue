@@ -8,6 +8,9 @@ import { readPosition, saveTitle } from './history'
 import { useMiniWindow } from './miniWindow'
 import { previewSecond, usePreview } from './preview'
 import { SeekClock } from './seek'
+import { RecoveryTimeline, StreamRecovery } from './recovery'
+import { editQueue, orderedQueue, queueKey, sleepElapsed, type QueueEdit } from './playbackTools'
+import { preferenceKey, preferenceScopes, readPreference, type Preference, type Scope } from './preferences'
 import { bufferRate, byteSize, streamRate, type BufferSample } from './playbackStats'
 import { ListboxContent, ListboxItem, ListboxRoot, TabsRoot, TabsList, TabsTrigger, TabsIndicator, TabsContent } from 'reka-ui'
 import ChoiceMenu from './ChoiceMenu.vue'
@@ -15,15 +18,15 @@ import PlayerContextMenu from './PlayerContextMenu.vue'
 import PlaybackLoading from './PlaybackLoading.vue'
 import WindowButtons from './WindowButtons.vue'
 import type { Version } from './domain'
-import { activeSegment, chapterSegments, type Chapter, type Segment } from './segments'
-import { autoSubtitleCandidate, searchLanguage, subtitleIdentity, type SubtitleHit } from './subtitleSearch'
+import { activeSegment, canSkipIntro, customIntro, mergeSegments, type Chapter, type Segment } from './segments'
+import { autoSubtitleCandidate, searchLanguage, subtitleIdentity, subtitleProfile, type SubtitleHit } from './subtitleSearch'
 import OnlineSubtitles from './OnlineSubtitles.vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, AudioLines, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-vue-next'
-import { preferredSubtitle, allowsShortcut, checkpoint, clock, languageName, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, resolveTrack, subtitleExtensions, type CachedSubtitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
+import { Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, AudioLines, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-vue-next'
+import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, languageName, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, requestGate, resolveTrack, subtitleExtensions, subtitlePreference, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
 
-const props=defineProps<{item:Selection,queue:Selection[],dragging:boolean,intent?:'resume'|'restart'}>()
-const emit=defineEmits<{close:[],change:[item:Selection],storageError:[]}>()
+const props=defineProps<{item:Selection,queue:Selection[],account:SavedTitle[],dragging:boolean,intent?:'resume'|'restart'}>()
+const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[]}>()
 const {t,te,locale}=useI18n()
 const viewport=ref<HTMLElement>()
 const controls=ref<HTMLElement>()
@@ -39,11 +42,17 @@ const menuOffset=ref(0)
 const chapters=ref<Chapter[]>([])
 const markers=ref<Segment[]>([])
 const community=ref(localStorage.getItem('introdb')==='on')
+const autoIntro=ref(localStorage.getItem('autoIntro')==='on')
+const undoIntro=ref<number>()
+let introHandled=false
+let lastSeek=-1
+let undoTimer:number|undefined
 const autoSubs=ref(localStorage.getItem('autoSubs')==='on')
 const matching=ref(false)
 const matchStatus=ref('idle')
 const skipLabels={intro:'skipIntro',recap:'skipRecap',outro:'skipOutro'}
-const segments=computed(()=>[...markers.value,...chapterSegments(chapters.value).filter(segment=>!markers.value.some(entry=>entry.kind===segment.kind))])
+const localIntro=ref<Segment>()
+const segments=computed(()=>mergeSegments(localIntro.value,markers.value,chapters.value))
 const chapterTicks=computed(()=>{
   const duration=state.value?.duration??0
   return chapters.value.filter(chapter=>chapter.time>0 && chapter.time<duration).slice(0,200).map(chapter=>100*chapter.time/duration+'%')
@@ -58,6 +67,8 @@ const queueFilter=ref('')
 const online=ref(false)
 const detailed=ref(false)
 const mountedSubs=ref<Record<number,number>>({})
+const externalSubs=new Map<number,CachedSubtitle>()
+const matchGate=requestGate()
 const visibleSubs=computed(()=>{
   const mounted=new Set(Object.values(mountedSubs.value))
   return subtitles.value.filter(track=>!mounted.has(track.id))
@@ -70,6 +81,7 @@ const sourceError=ref(false)
 const playbackId=ref(0)
 const systemMedia=ref(false)
 const syncEnabled=computed(()=>!!props.item.id && props.item.key.startsWith('video:'))
+const needsLogin=computed(()=>syncEnabled.value && ['error.auth','error.credentials'].includes(failure.value))
 const syncBlocked=ref(false)
 const menuOpen=ref(false)
 const contextOpen=ref(false)
@@ -77,10 +89,25 @@ let dismissOnly=false
 const nearTop=ref(false)
 const tab=ref('subtitle')
 const styling=ref(false)
+const editingDefaults=ref(false)
 const editingColors=ref(false)
 const colorButton=ref<HTMLButtonElement>()
 const colorBack=ref<HTMLButtonElement>()
-const hasContents=computed(()=>syncEnabled.value || chapters.value.length>0 || props.queue.length>1)
+const queueEdit=ref<QueueEdit>()
+const queue=computed(()=>orderedQueue(props.queue,queueEdit.value))
+const loopStart=ref<number>()
+const loopEnd=ref<number>()
+const saveIntroButton=ref<HTMLButtonElement>()
+const looping=ref(false)
+const capturing=ref(false)
+const captureNotice=ref('')
+const sleepMode=ref('off')
+let sleepDeadline=0
+const sleepOptions=computed(()=>[
+  {value:'off',label:t('off')},
+  ...[15,30,60,90].map(minutes=>({value:String(minutes),label:t('minutes',{n:minutes})})),
+  {value:'end',label:t('stopAtEnd')}
+])
 const title=computed(()=>{
   const parts=props.item.name.split(' · ')
   if (!props.item.episode || parts.length<3) {
@@ -91,6 +118,12 @@ const title=computed(()=>{
 let reportSeek=false
 const versions=ref<Version[]>([])
 const version=computed(()=>versions.value.find(entry=>entry.active)?.id)
+const mediaFps=ref<number|null>()
+const subtitleVersion=computed(()=>{
+  const name=props.item.name.split(/[\\/]/).at(-1)??''
+  const cut=versions.value.find(entry=>entry.active)?.title??''
+  return subtitleProfile(name+' '+cut,mediaFps.value)
+})
 const full=ref(false)
 const {mini,changing,toggleMini}=useMiniWindow()
 const miniLabel=computed(()=>t(mini.value?'exitMini':'miniWindow'))
@@ -103,18 +136,25 @@ let resumeDrag=false
 let dragPause=Promise.resolve()
 const scale=ref(Number(localStorage.getItem('scale')??1))
 const subPosition=ref(Number(localStorage.getItem('subPosition')??100))
-const activeIndex=computed(()=>props.queue.findIndex(entry=>entry.id===props.item.id && entry.key===props.item.key))
+const textPresets=['standard','warm','serif','contrast']
+const subPreset=ref(textPresets.find(name=>name===localStorage.getItem('subPreset'))??'standard')
+const presetOptions=computed(()=>textPresets.map(value=>({value,label:t('subPresets.'+value)})))
+const activeIndex=computed(()=>queue.value.findIndex(entry=>entry.id===props.item.id && entry.key===props.item.key))
 const subtitleItem=computed(()=>{
-  const queued=props.queue[activeIndex.value]
+  const queued=queue.value[activeIndex.value]
   return {...props.item,seriesName:queued?.seriesName||props.item.seriesName,seasonNumber:queued?.seasonNumber??props.item.seasonNumber}
 })
-const nextEpisode=computed(()=>followingEpisode(props.queue,activeIndex.value))
+const nextEpisode=computed(()=>followingEpisode(queue.value,activeIndex.value))
 const autoplay=ref(localStorage.getItem('autoplay')!=='off')
+const preloadOpening=ref(localStorage.getItem('preloadOpening')==='on')
 const countdownMs=5000
 const secondsLeft=ref(0)
 let advanceAt=0
 const seekClock=ref(new SeekClock())
-const currentPosition=computed(()=>scrubbing.value??seekClock.value.target??(resumeAt.value||state.value?.position||0))
+const recoveryTimeline=ref<RecoveryTimeline>()
+const timelineDuration=computed(()=>recoveryTimeline.value?.duration??state.value?.duration??0)
+const canSeek=computed(()=>!!recoveryTimeline.value || ready.value && !!state.value?.loaded)
+const currentPosition=computed(()=>scrubbing.value??recoveryTimeline.value?.position??seekClock.value.target??(resumeAt.value||state.value?.position||0))
 const activeChapter=computed(()=>{
   const next=chapters.value.findIndex(chapter=>chapter.time>currentPosition.value+0.05)
   return (next<0?chapters.value.length:next)-1
@@ -126,10 +166,10 @@ const nearby=computed(()=>{
   const filter=queueFilter.value.trim().toLocaleLowerCase()
   if (!filter) {
     const start=Math.max(0,activeIndex.value-30)
-    return props.queue.slice(start,start+100).map((entry,index)=>({entry,index:index+start}))
+    return queue.value.slice(start,start+100).map((entry,index)=>({entry,index:index+start}))
   }
   const results=[]
-  for (const [index,entry] of props.queue.entries()) {
+  for (const [index,entry] of queue.value.entries()) {
     if (entry.name.toLocaleLowerCase().includes(filter)) {
       results.push({entry,index})
       if (results.length===100) {
@@ -139,11 +179,11 @@ const nearby=computed(()=>{
   }
   return results
 })
-const elapsed=computed(()=>Math.min(100,100*currentPosition.value/(state.value?.duration||1))+'%')
+const elapsed=computed(()=>Math.min(100,100*currentPosition.value/(timelineDuration.value||1))+'%')
 const buffered=computed(()=>{
-  const stable=seekClock.value.target===undefined && scrubbing.value===undefined && !resumeAt.value
+  const stable=!recoveryTimeline.value && seekClock.value.target===undefined && scrubbing.value===undefined && !resumeAt.value
   const cache=stable?state.value?.cache??0:0
-  return Math.min(100,100*(currentPosition.value+cache)/(state.value?.duration||1))+'%'
+  return Math.min(100,100*(currentPosition.value+cache)/(timelineDuration.value||1))+'%'
 })
 const hovering=ref<number>()
 const canHide=computed(()=>{
@@ -153,8 +193,8 @@ const canHide=computed(()=>{
     && scrubbing.value===undefined && seekClock.value.target===undefined && hovering.value===undefined
 })
 const immersive=computed(()=>idle.value && (canHide.value || secondsLeft.value>0))
-const previewTime=computed(()=>scrubbing.value??(hovering.value===undefined?undefined:hovering.value*(state.value?.duration??0)))
-const previewTarget=computed(()=>mini.value?undefined:previewSecond(previewTime.value,state.value?.duration??0))
+const previewTime=computed(()=>scrubbing.value??(hovering.value===undefined?undefined:hovering.value*timelineDuration.value))
+const previewTarget=computed(()=>mini.value || recoveryTimeline.value?undefined:previewSecond(previewTime.value,timelineDuration.value))
 const {frame:previewFrame,pending:previewPending}=usePreview(playbackId,previewTarget)
 const previewDelta=computed(()=>{
   if (dragStart.value===undefined || scrubbing.value===undefined) {
@@ -172,6 +212,7 @@ const previewChapter=computed(()=>{
   return chapters.value[(next===-1?chapters.value.length:next)-1]?.title??''
 })
 let skipNext=false
+let prefetchedKey:string|undefined
 const audio=computed(()=>state.value?.tracks.filter(track=>track.kind==='audio')??[])
 const subtitles=computed(()=>state.value?.tracks.filter(track=>track.kind==='sub')??[])
 const selectedSub=computed(()=>subtitles.value.find(track=>track.selected)?.id??0)
@@ -184,10 +225,23 @@ const secondaryOptions=computed(()=>[
   {value:'0',label:t('off')},
   ...subtitles.value.filter(track=>track.id!==selectedSub.value).map(track=>({value:String(track.id),label:trackLabel(track,t('subtitle')+' '+track.id)}))
 ])
-const preferredAudio=ref(localStorage.getItem('preferredAudio')??'original')
-const preferredSub=ref(localStorage.getItem('preferredSub')??searchLanguage(null,locale.value))
+const scopes=computed(()=>preferenceScopes(props.item,version.value))
+const editScope=ref<Scope>('global')
+const scopeNames={global:'scopeGlobal',source:'scopeSource',series:'scopeSeries',file:'scopeFile'}
+const scopeOptions=computed(()=>[...scopes.value.keys()].map(value=>({value,label:t(scopeNames[value])})))
+const preferenceRevision=ref(0)
+const preferredAudio=computed(()=>effective('preferredAudio'))
+const preferredSub=computed(()=>effective('preferredSub'))
 const languages=computed(()=>Object.entries({en:'english',ja:'japanese',ko:'korean'}).map(([value,key])=>({value,label:t(key)})))
-const audioOptions=computed(()=>[{value:'original',label:t('original')},{value:'zh',label:t('chinese')},...languages.value])
+const profileKey=computed(()=>scopes.value.has('series')?preferenceKey(scopes.value,'series','audioProfile'):undefined)
+const currentAudioProfile=computed(()=>rendition.value?undefined:audioProfile(audio.value.find(track=>track.selected)))
+const audioOptions=computed(()=>{
+  const options=[{value:'original',label:t('original')},{value:'zh',label:t('chinese')},...languages.value]
+  if (editScope.value==='series' && (currentAudioProfile.value || configured('preferredAudio')==='follow')) {
+    options.unshift({value:'follow',label:t('followAudio')})
+  }
+  return options
+})
 const subOptions=computed(()=>[{value:'zh',label:'简体中文'},{value:'zh-Hant',label:'繁體中文'},...languages.value,{value:'off',label:t('off')}])
 const aspect=ref('fit')
 const aspectOptions=computed(()=>[
@@ -199,12 +253,75 @@ const adjustments=['brightness','contrast','saturation'] as const
 type Adjustment=typeof adjustments[number]
 const colors=ref({brightness:0,contrast:0,saturation:0})
 const stereo=ref(localStorage.getItem('stereo')==='true')
+const nightMode=ref(localStorage.getItem('nightMode')==='true')
 const hdrOptions=computed(()=>[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}])
 const channelOptions=computed(()=>[{value:'auto',label:t('followSystem')},{value:'stereo',label:t('stereo')}])
 const adjustmentFailed=ref(false)
 let lastDiagnostic=0
 let lastBuffer:BufferSample|undefined
 const speeds=[0.5,0.75,1,1.25,1.5,1.75,2].map(rate=>({value:String(rate),label:rate+'×'}))
+const preferenceRows=computed(()=>[
+  {field:'preferredAudio',label:t('preferredAudio'),choices:audioOptions.value,test:'preferred-audio'},
+  {field:'preferredSub',label:t('preferredSub'),choices:subOptions.value,test:'preferred-sub'},
+  {field:'speed',label:t('defaultSpeed'),choices:speeds,test:'preferred-speed'}
+] as const)
+
+/** 读取当前文件的有效语言或倍速；从旧版全局偏好平滑迁移。 */
+function effective(field:Preference) {
+  void preferenceRevision.value
+  const saved=readPreference(localStorage,scopes.value,field)
+  if (saved) {
+    return saved
+  }
+  switch (field) {
+    case 'preferredAudio': return 'original'
+    case 'preferredSub': return searchLanguage(null,locale.value)
+    case 'speed': return '1'
+  }
+}
+
+/** 设置页显示当前层的值，不把来自其他层的偏好复制到当前层。 */
+function configured(field:Preference) {
+  void preferenceRevision.value
+  const scope=editScope.value
+  if (!scopes.value.has(scope)) {
+    return 'inherit'
+  }
+  const value=localStorage.getItem(preferenceKey(scopes.value,scope,field))
+  if (value || scope!=='global') {
+    return value??'inherit'
+  }
+  return field==='preferredSub'?searchLanguage(null,locale.value):field==='speed'?'1':'original'
+}
+
+/** 清除覆盖时恢复上级配置；设置默认语言不打断手动选择的当前轨道。 */
+function configure(field:Preference,value:string,scope=editScope.value) {
+  const key=preferenceKey(scopes.value,scope,field)
+  if (field==='preferredAudio' && scope==='series' && profileKey.value) {
+    if (value!=='follow') {
+      localStorage.removeItem(profileKey.value)
+    }
+    if (value==='follow' && currentAudioProfile.value) {
+      localStorage.setItem(profileKey.value,JSON.stringify(currentAudioProfile.value))
+    }
+  }
+  if (value==='inherit') {
+    localStorage.removeItem(key)
+  } else {
+    localStorage.setItem(key,value)
+  }
+  preferenceRevision.value++
+  if (field==='speed') {
+    void action('speed',Number(effective(field)))
+  }
+}
+
+/** 快速倍速菜单默认只影响本剧，有单文件设置时优先修改该文件。 */
+function changeSpeed(rate:number) {
+  const stored=[...scopes.value.keys()].reverse().find(scope=>localStorage.getItem(preferenceKey(scopes.value,scope,'speed'))!==null)
+  const scope=stored==='file'?'file':scopes.value.has('series')?'series':stored??'global'
+  configure('speed',String(rate),scope)
+}
 const contextOptions=computed(()=>{
   const sidecar=Object.entries(mountedSubs.value).find(([,id])=>id===displayedSub.value)
   return {
@@ -228,10 +345,15 @@ type Quality={resolution:string,bitrate:number}
 const renditions=ref<Quality[]>([])
 const rendition=ref<Quality>()
 const qualityStatus=ref<'idle'|'loading'|'ready'|'unavailable'|'denied'|'switching'|'rejected'>('idle')
-const qualityOptions=computed(()=>[
-  {value:'direct',label:t('directQuality')},
-  ...renditions.value.map(entry=>({value:profileId(entry),label:entry.resolution+' · '+(entry.bitrate/1_000_000).toFixed(1)+' Mbps'}))
-])
+const qualityOptions=computed(()=>{
+  const current=rendition.value
+  const choices=current && !renditions.value.some(entry=>profileId(entry)===profileId(current))
+    ?[current,...renditions.value]:renditions.value
+  return [
+    {value:'direct',label:t('directQuality')},
+    ...choices.map(entry=>({value:profileId(entry),label:entry.resolution+' · '+(entry.bitrate/1_000_000).toFixed(1)+' Mbps'}))
+  ]
+})
 const currentQuality=computed(()=>{
   if (rendition.value) {
     return [qualityLabel(undefined,state.value),(rendition.value.bitrate/1_000_000).toFixed(1)+' Mbps'].filter(Boolean).join(' · ')
@@ -256,7 +378,9 @@ const versionOptions=computed(()=>versions.value.map(entry=>{
   const quality=qualityLabel(entry)
   return {value:entry.id,label:quality?quality+'  ·  '+entry.title.replace(/ · \d+p$/,''):entry.title}
 }))
-let switching:{position:number;paused:boolean}|undefined
+let switching:{position:number;paused:boolean;audio?:string}|undefined
+let recovery=new StreamRecovery()
+let recoveryVersion:string|undefined
 const windowApi=getCurrentWindow()
 let generation=0
 let timer:number|undefined
@@ -291,7 +415,7 @@ function alignQuickMenu() {
 function chooseSpeed(rate:string) {
   panel.value=undefined
   speedButton.value?.focus({preventScroll:true})
-  void action('speed',Number(rate))
+  changeSpeed(Number(rate))
 }
 
 /** 侧栏只占一份宽度，切换面板时不叠加多个独立窗口。 */
@@ -301,6 +425,7 @@ function showPanel(name:Panel) {
   adjustmentFailed.value=false
   queueFilter.value=''
   styling.value=false
+  editingDefaults.value=false
   editingColors.value=false
   tab.value='subtitle'
   panel.value=panel.value===name?undefined:name
@@ -323,7 +448,7 @@ function setContext(open:boolean) {
 /** 在设置面板和右键菜单之间共享音轨、字幕、比例和速度的实际更改逻辑。 */
 function selectContext(group:keyof typeof contextOptions.value,value:string) {
   switch (group) {
-    case 'speed': void action('speed',Number(value)); break
+    case 'speed': changeSpeed(Number(value)); break
     case 'picture': void adjust('aspect',value); break
     case 'audio': void action('audio',Number(value),true); break
     case 'subtitle': {
@@ -431,7 +556,8 @@ function profileId(entry:Quality) {
 /** 先协商再切换，失败时不重开原片；成功后按最新播放时钟恢复。 */
 async function switchQuality(id:string) {
   const choice=renditions.value.find(entry=>profileId(entry)===id)
-  if (qualityStatus.value==='switching' || !ready.value || !state.value?.loaded || (!choice && id!=='direct') ||
+  if (qualityStatus.value==='switching' || !ready.value || !state.value?.loaded || state.value.seeking ||
+    seekClock.value.target!==undefined || scrubbing.value!==undefined || (!choice && id!=='direct') ||
     id===(rendition.value?profileId(rendition.value):'direct')) {
     return
   }
@@ -439,14 +565,23 @@ async function switchQuality(id:string) {
     const session=playbackId.value
     qualityStatus.value='switching'
     try {
-      await invoke('prepare_quality',{generation:session,quality:choice})
+      await invoke('prepare_quality',{generation:session,quality:choice,stereo:stereo.value,sdr:sdr.value})
     } catch (error) {
       if (session===playbackId.value && !closing) {
-        qualityStatus.value=error==='qualityAuthorization'?'denied':'rejected'
+        if (error==='qualityRollback' && state.value) {
+          void start(version.value,{position:currentPosition.value,paused:state.value.paused})
+          return
+        }
+        if (error==='qualityAuthorization' || error==='qualityUnavailable') {
+          renditions.value=[]
+          qualityStatus.value=error==='qualityAuthorization'?'denied':'unavailable'
+          return
+        }
+        qualityStatus.value='rejected'
       }
       return
     }
-    if (session!==playbackId.value || closing) {
+    if (session!==playbackId.value || closing || !state.value) {
       return
     }
   }
@@ -454,19 +589,30 @@ async function switchQuality(id:string) {
   void start(version.value,{position:currentPosition.value,paused:state.value.paused},choice)
 }
 
-/** 当次切换画质沿用当前播放时钟与暂停状态；正常重新打开仍以所选版本的断点为准。 */
+/** 切换剪辑时仅传递已手选的配音特征，不复制数字轨号到其他剪辑。 */
 function switchVersion(id:string) {
   if (id===version.value || !state.value?.loaded || !ready.value) {
     return
   }
   remember()
-  void start(id,{position:currentPosition.value,paused:state.value.paused})
+  const profile=localStorage.getItem(progressKey('audio'))?currentAudioProfile.value:undefined
+  void start(id,{position:currentPosition.value,paused:state.value.paused,audio:profile?JSON.stringify(profile):undefined})
 }
 
-/** 仅保存真实播放状态，不以未知时长覆盖上次进度。 */
+type PlaybackClock=Pick<Snapshot,'position'|'duration'|'ended'>
+
+/** 普通轮询和窗口关闭只保存稳定快照，不以未知时长覆盖上次进度。 */
 function remember() {
   const snap=state.value
-  if (!snap?.loaded || !ready.value || snap.seeking || snap.duration<=0 || resumeAt.value || seekClock.value.target!==undefined || scrubbing.value!==undefined) {
+  if (!snap?.loaded || snap.failed || snap.seeking || snap.buffering || snap.duration<=0) {
+    return
+  }
+  rememberClock(snap)
+}
+
+/** 本机与服务器共用退出瞬间的播放位置，拖动和定位未确认时继续保留旧断点。 */
+function rememberClock(snap:PlaybackClock) {
+  if (!ready.value || resumeAt.value || seekClock.value.target!==undefined || scrubbing.value!==undefined) {
     return
   }
   const finished=snap.ended || snap.position>=snap.duration*0.96
@@ -533,8 +679,16 @@ async function action(type:string,value?:number|boolean,rememberChoice=false) {
     if (revision!==generation) {
       return
     }
-    if (rememberChoice) {
-      localStorage.setItem(key,String(value))
+    if (rememberChoice && (!rendition.value || type!=='audio' && type!=='subtitle')) {
+      if (type==='subtitle' && typeof value==='number') {
+        rememberSubtitle(value)
+      } else {
+        const profile=type==='audio'?audioProfile(audio.value.find(track=>track.id===value)):undefined
+        localStorage.setItem(key,profile?JSON.stringify({...profile,id:value}):String(value))
+        if (profile && profileKey.value && preferredAudio.value==='follow') {
+          localStorage.setItem(profileKey.value,JSON.stringify(profile))
+        }
+      }
     }
     if (state.value && typeof value==='boolean') {
       if (type==='mute') {
@@ -542,12 +696,15 @@ async function action(type:string,value?:number|boolean,rememberChoice=false) {
       }
       if (type==='pause') {
         state.value.paused=value
+        if (recovery.point) {
+          recovery.point.paused=value
+        }
       }
       if (type==='subEnabled') {
         state.value.subEnabled=value
       }
     }
-    if (['volume','scale','subPosition','speed','mute'].includes(type)) {
+    if (['volume','scale','subPosition','mute'].includes(type)) {
       localStorage.setItem(type,String(value))
     }
   } catch (error) {
@@ -616,7 +773,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
     rows.push([t('audio'),''])
     add('audioInput',audioTrack.codec?.toUpperCase(),signal.audioChannels,signal.audioRate && signal.audioRate/1000+' kHz')
     add('bitrate',streamRate(signal.audioBitrate))
-    add('output',signal.audioOutput,signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz')
+    add('output',signal.audioOutput,signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz',signal.nightMode?t('nightMode'):'')
     add('sync',snap.avsync===null?'—':Math.round(snap.avsync*1000)+' ms')
   }
   for (const track of snap.tracks.filter(entry=>entry.kind==='sub' && entry.selected)) {
@@ -626,7 +783,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
 }
 
 /** 非必要的画面、声道和 OSD 操作失败时保留播放，不进入开片失败页。 */
-async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'aspect'|'sdr'|'stereo'|'audioDelay'|'diagnostics'|'previousSubtitle'|'nextSubtitle',value?:string|boolean|number|[string,string][]) {
+async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'stereo'|'nightMode'|'audioDelay'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null) {
   const revision=generation
   if (!playbackId.value || closing) {
     return false
@@ -646,9 +803,18 @@ async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'aspect'
         localStorage.setItem(type,String(value))
         break
       case 'audioDevice': device.value=String(value); break
+      case 'subPreset':
+        subPreset.value=String(value)
+        if (value==='standard') {
+          localStorage.removeItem(type)
+          break
+        }
+        localStorage.setItem(type,String(value))
+        break
       case 'aspect': aspect.value=String(value); break
       case 'audioDelay': localStorage.setItem(progressKey(type),String(value)); break
       case 'stereo': stereo.value=Boolean(value); localStorage.setItem(type,String(value)); break
+      case 'nightMode': nightMode.value=Boolean(value); localStorage.setItem(type,String(value)); break
       case 'sdr': sdr.value=Boolean(value); localStorage.setItem(type,String(value)); break
     }
     return true
@@ -683,6 +849,9 @@ async function jumpLine(next:boolean) {
 
 /** 先尝试来源自带字幕，失败只影响字幕面板，不阻止播放或在线搜索。 */
 async function applySource(index:number,automatic=false) {
+  if (!automatic) {
+    cancelMatch()
+  }
   const revision=generation
   applying.value=true
   sourceError.value=false
@@ -707,8 +876,9 @@ async function applySource(index:number,automatic=false) {
   }
 }
 
-/** 手动加载成功后只记录服务文件标识，不保存下载链接或令牌。 */
-function rememberOnline(choice:CachedSubtitle) {
+/** 外挂字幕按当前文件版本记录本地路径或缓存标识，不保存下载链接或令牌。 */
+function rememberExternal(choice:CachedSubtitle,track:number) {
+  externalSubs.set(track,choice)
   localStorage.removeItem(progressKey('sidecar'))
   localStorage.removeItem(progressKey('subtitle'))
   localStorage.setItem(progressKey('assrt'),JSON.stringify(choice))
@@ -722,13 +892,16 @@ async function restoreOnline(revision:number) {
     return false
   }
   try {
-    const {id,index,name,provider,path}=JSON.parse(raw) as CachedSubtitle
-    if (path) {
-      await invoke('attach',{path,generation:playbackId.value})
-      return revision===generation
+    const choice=JSON.parse(raw) as CachedSubtitle
+    const {id,index,name,provider,path}=choice
+    const track=path
+      ?await invoke<number>('attach',{path,generation:playbackId.value,restore:true})
+      :(await invoke<[number,number]>('subtitle_apply',{id,index,name,provider,cachedOnly:true,generation:playbackId.value}))[1]
+    if (revision!==generation) {
+      return false
     }
-    await invoke('subtitle_apply',{id,index,name,provider,cachedOnly:true,generation:playbackId.value})
-    return revision===generation
+    externalSubs.set(track,choice)
+    return true
   } catch (error) {
     if (revision===generation && error!=='cancelled' && localStorage.getItem(key)===raw) {
       localStorage.removeItem(key)
@@ -749,45 +922,46 @@ async function matchSubtitle(revision:number,snap:Snapshot) {
     return
   }
   const session=playbackId.value
+  const current=matchGate()
   matching.value=true
   matchStatus.value='search'
   try {
     const [,entries]=await invoke<[string,SubtitleHit[]]>('public_subtitles',{generation:session,provider:'xunlei',query,episode})
-    if (revision!==generation || !matching.value || online.value || !autoSubs.value || language!==preferredSub.value) {
+    if (revision!==generation || !current() || online.value || !autoSubs.value || language!==preferredSub.value) {
       return
     }
     const hits=entries.map(entry=>({...entry,provider:'xunlei' as const}))
     matchStatus.value='matching'
-    let best=autoSubtitleCandidate(hits,item,language,snap.duration)
+    let best=autoSubtitleCandidate(hits,item,language,snap.duration,undefined,subtitleVersion.value)
     if (!best && hits.length && syncEnabled.value) {
       matchStatus.value='alias'
       const alias=await invoke<string>('original_title',{generation:session})
-      if (revision!==generation || !matching.value) {
+      if (revision!==generation || !current()) {
         return
       }
       matchStatus.value='matching'
-      best=autoSubtitleCandidate(hits,item,language,snap.duration,alias)
+      best=autoSubtitleCandidate(hits,item,language,snap.duration,alias,subtitleVersion.value)
     }
     if (!best) {
       matchStatus.value='unmatched'
       return
     }
-    if (revision!==generation || !matching.value || language!==preferredSub.value) {
+    if (revision!==generation || !current() || language!==preferredSub.value) {
       return
     }
     const choice:CachedSubtitle={provider:'xunlei',id:best.id,index:0,name:best.name}
     matchStatus.value='apply'
-    const id=await invoke<number>('subtitle_apply',{...choice,generation:session,automatic:true})
-    if (revision===generation && matching.value) {
-      rememberOnline({...choice,id})
+    const [id,track]=await invoke<[number,number]>('subtitle_apply',{...choice,generation:session,automatic:true})
+    if (revision===generation && current()) {
+      rememberExternal({...choice,id},track)
       matchStatus.value='matched'
     }
   } catch (error) {
-    if (revision===generation && matching.value) {
+    if (revision===generation && current()) {
       matchStatus.value=error==='cancelled'?'idle':matchStatus.value+'-failed'
     }
   } finally {
-    if (revision===generation) {
+    if (revision===generation && current()) {
       matching.value=false
     }
   }
@@ -798,6 +972,7 @@ function cancelMatch() {
   if (!matching.value) {
     return
   }
+  matchGate()
   matching.value=false
   matchStatus.value='idle'
   void invoke('cancel_auto_subtitle',{generation:playbackId.value}).catch(()=>{})
@@ -816,7 +991,7 @@ async function discover(revision:number,snap:Snapshot,saved:string|null) {
     }
     const selection=localStorage.getItem(progressKey('sidecar'))
     const prior=entries.findIndex(entry=>JSON.stringify(entry)===selection)
-    const index=prior>=0 && saved===null?prior:preferredSidecar(entries,saved,snap.tracks,preferredSub.value)
+    const index=prior>=0 && saved===null?prior:rendition.value?undefined:preferredSidecar(entries,saved,snap.tracks,preferredSub.value)
     if (index!==undefined) {
       await applySource(index,true)
     }
@@ -827,17 +1002,29 @@ async function discover(revision:number,snap:Snapshot,saved:string|null) {
   } finally {
     if (revision===generation) {
       checkingSource.value=false
-      if (saved===null) {
+      if (saved===null && !rendition.value) {
         void matchSubtitle(revision,snap)
       }
     }
   }
 }
 
-/** 手动切回内嵌轨或关闭字幕时清除外部文件偏好。 */
-function chooseSubtitle(id:number) {
+/** 外挂轨保存来源，内嵌轨保存特征，显式关闭保存零。 */
+function rememberSubtitle(id:number) {
+  const external=externalSubs.get(id)
+  if (external) {
+    rememberExternal(external,id)
+    return
+  }
   localStorage.removeItem(progressKey('sidecar'))
   localStorage.removeItem(progressKey('assrt'))
+  const track=subtitles.value.find(entry=>entry.id===id)
+  localStorage.setItem(progressKey('subtitle'),track?JSON.stringify(subtitlePreference(track)):String(id))
+}
+
+/** 手选先取消自动匹配，只有内核切换成功后才更新偏好。 */
+function chooseSubtitle(id:number) {
+  cancelMatch()
   void action('subtitle',id,true)
 }
 
@@ -860,8 +1047,11 @@ function adjustDelay(seconds:number) {
   void action('delay',delay,true)
 }
 
-/** 恢复字号与垂直位置，同时只清零当前版本的时间偏移。 */
+/** 恢复文字样式、字号与垂直位置，同时只清零当前版本的时间偏移。 */
 function resetSubtitles() {
+  if (subPreset.value!=='standard') {
+    void adjust('subPreset','standard')
+  }
   scale.value=1
   subPosition.value=100
   adjustDelay(0)
@@ -869,14 +1059,195 @@ function resetSubtitles() {
   void action('subPosition',100)
 }
 
+/** 仅导出原生解码帧，连拍中暂停、拖动或切片时停止，不重复保存同一帧。 */
+async function captureFrames(count:1|3) {
+  if (capturing.value || !ready.value || !playbackId.value) {
+    return
+  }
+  const revision=generation
+  capturing.value=true
+  captureNotice.value=''
+  try {
+    let last=-1
+    for (let index=0;index<count;index++) {
+      if (index>0) {
+        await new Promise(resolve=>window.setTimeout(resolve,500))
+      }
+      const snap=state.value
+      if (closing || revision!==generation || !snap?.loaded || snap.seeking || scrubbing.value!==undefined ||
+        (index>0 && (snap.paused || snap.ended || snap.position<=last))) {
+        return
+      }
+      last=snap.position
+      await invoke('capture_frame',{generation:playbackId.value})
+      if (revision!==generation || closing) {
+        return
+      }
+      captureNotice.value=t('frameSaved',{count:index+1})
+    }
+  } catch {
+    if (revision===generation) {
+      captureNotice.value=t('frameError')
+    }
+  } finally {
+    if (revision===generation) {
+      capturing.value=false
+    }
+  }
+}
+
+/** 设置播放停止条件，仅在本次打开播放器期间有效。 */
+function setSleep(mode:string) {
+  sleepMode.value=mode
+  sleepDeadline=Date.now()+Number(mode)*60000
+}
+
+/** 使用原生播放时钟标记区间，清除或切片后不遗留循环。 */
+async function markLoop(clear=false) {
+  if (looping.value || !ready.value || !state.value?.loaded || resumeAt.value) {
+    return
+  }
+  const start=loopStart.value
+  const position=currentPosition.value
+  if (clear || loopEnd.value!==undefined) {
+    looping.value=true
+    if (loopEnd.value===undefined || await adjust('loopRange',null)) {
+      loopStart.value=undefined
+      loopEnd.value=undefined
+    }
+    looping.value=false
+    return
+  }
+  if (state.value.seeking || seekClock.value.target!==undefined) {
+    return
+  }
+  if (start===undefined || position<=start) {
+    loopStart.value=position
+    return
+  }
+  looping.value=true
+  if (await adjust('loopRange',[start,position])) {
+    loopEnd.value=position
+    await nextTick()
+    saveIntroButton.value?.scrollIntoView({block:'nearest'})
+    await seek(start)
+  }
+  looping.value=false
+}
+
+/** 将已试听的 A–B 区间保存到当前文件版本，解除原生循环后再生效。 */
+async function saveIntro() {
+  const start=loopStart.value
+  const end=loopEnd.value
+  const duration=state.value?.duration
+  if (start===undefined || end===undefined || !duration || looping.value || rendition.value) {
+    return
+  }
+  const saved=JSON.stringify({start,end,duration})
+  const segment=customIntro(saved,duration)
+  if (!segment) {
+    return
+  }
+  const revision=generation
+  await markLoop(true)
+  if (revision!==generation || loopStart.value!==undefined) {
+    return
+  }
+  localStorage.setItem(progressKey('intro'),saved)
+  localIntro.value=segment
+  introHandled=true
+}
+
+/** 清除本机标记，不修改服务器记录或影片章节。 */
+function clearIntro() {
+  localStorage.removeItem(progressKey('intro'))
+  localIntro.value=undefined
+}
+
+/** 不改变当前播放项；列表缩短后及时撤销已隐藏的过滤条件。 */
+function changeQueue(index:number,offset:-1|0|1) {
+  const edit=editQueue(queue.value,queueEdit.value?.removed,index,offset,activeIndex.value)
+  if (!edit) {
+    return
+  }
+  queueEdit.value=edit
+  if (queue.value.length<=12) {
+    queueFilter.value=''
+  }
+}
+
+/** 取消连播或重新定位时立即释放待用的播放描述和首段。 */
+function discardNext() {
+  if (prefetchedKey && playbackId.value) {
+    prefetchedKey=undefined
+    void invoke('prefetch_next',{generation:playbackId.value}).catch(()=>{})
+  }
+}
+
+watch(preloadOpening,enabled=>{
+  localStorage.setItem('preloadOpening',enabled?'on':'off')
+  discardNext()
+})
+
+/** 在缓存充足时先解析同源下一集，当前集未结束前不得请求视频字节。 */
+function prepareNext(snap:Snapshot) {
+  const next=nextEpisode.value
+  const remaining=snap.duration-snap.position
+  const eligible=ready.value && autoplay.value && !skipNext && sleepMode.value!=='end' &&
+    sleepDeadlineAllows(remaining/snap.speed) && loopEnd.value===undefined &&
+    snap.network && snap.loaded && snap.duration>0 && remaining<=30 && next?.key.startsWith('video:')
+  const key=eligible?next?.key:undefined
+  if (key===prefetchedKey || !playbackId.value || (key && !snap.ended && (snap.paused || snap.seeking || snap.buffering || snap.cache<Math.min(3,remaining-0.25)))) {
+    return
+  }
+  prefetchedKey=key
+  const version=key && next?next.version??localStorage.getItem(playbackKey('version',next.id,key)):undefined
+  void invoke('prefetch_next',{generation:playbackId.value,key,version,preload:preloadOpening.value}).catch(()=>{})
+}
+
+/** 停止时间早于片尾时无需准备下一集。 */
+function sleepDeadlineAllows(seconds:number) {
+  return sleepMode.value==='off' || sleepDeadline>Date.now()+seconds*1000+countdownMs
+}
+
+/** 每集只自动跳过一次，解码时钟追上目标后才提供撤销入口。 */
+function advanceIntro(snap:Snapshot) {
+  const segment=skip.value
+  if (!autoIntro.value || introHandled || !segment || snap.paused || snap.buffering || mini.value ||
+    loopStart.value!==undefined || failure.value || qualityStatus.value==='switching' ||
+    !canSkipIntro(segment,snap.position,snap.duration,lastSeek)) {
+    return
+  }
+  introHandled=true
+  void seek(segment.end)
+  undoIntro.value=segment.start
+}
+
 /** 仅在真实片尾触发，重新定位、取消或切片都会清空倒计时。 */
 function advance(snap:Snapshot) {
+  prepareNext(snap)
+  if (ready.value && snap.loaded && sleepElapsed(sleepMode.value,sleepDeadline,Date.now(),snap.ended && !snap.seeking)) {
+    setSleep('off')
+    if (snap.ended) {
+      cancelNext()
+    }
+    if (!snap.paused) {
+      void action('pause',true)
+    }
+    return
+  }
+  advanceIntro(snap)
   if (!snap.ended || snap.seeking || !snap.loaded || panel.value || contextOpen.value || !nextEpisode.value || !autoplay.value || skipNext || failure.value) {
     advanceAt=0
     secondsLeft.value=0
     return
   }
-  advanceAt ||= performance.now()+countdownMs
+  if (!advanceAt) {
+    advanceAt=performance.now()+countdownMs
+    if (preloadOpening.value && prefetchedKey===nextEpisode.value.key && !snap.buffering && !rendition.value) {
+      void invoke('prime_next',{generation:playbackId.value,key:prefetchedKey}).catch(()=>{})
+    }
+  }
   secondsLeft.value=Math.max(0,Math.ceil((advanceAt-performance.now())/1000))
   if (secondsLeft.value===0) {
     step(1)
@@ -886,6 +1257,9 @@ function advance(snap:Snapshot) {
 /** 本地记住是否允许连续播放，不向服务器更改偏好。 */
 function toggleAutoplay() {
   autoplay.value=!autoplay.value
+  if (!autoplay.value) {
+    discardNext()
+  }
   skipNext=false
   localStorage.setItem('autoplay',autoplay.value?'on':'off')
 }
@@ -893,6 +1267,7 @@ function toggleAutoplay() {
 /** 只取消这次片尾倒计时，不覆盖用户的跨会话连播设置。 */
 function cancelNext() {
   wake()
+  discardNext()
   skipNext=true
   secondsLeft.value=0
   advanceAt=0
@@ -903,20 +1278,20 @@ function hoverTime(event:PointerEvent) {
   const rect=(event.currentTarget as HTMLElement).getBoundingClientRect()
   hovering.value=Math.min(1,Math.max(0,(event.clientX-rect.left-7)/Math.max(1,rect.width-14)))
   if (pointer===event.pointerId) {
-    scrubbing.value=hovering.value*(state.value?.duration??0)
+    scrubbing.value=hovering.value*timelineDuration.value
   }
 }
 
 /** 捕获指针后只移动预览，保留开始位置和原暂停状态。 */
 function beginDrag(event:PointerEvent) {
-  if (!ready.value || !state.value?.loaded || pointer!==undefined || event.button!==0) {
+  if (!canSeek.value || pointer!==undefined || event.button!==0) {
     return
   }
   const input=event.currentTarget as HTMLInputElement
   input.setPointerCapture(event.pointerId)
   pointer=event.pointerId
   dragStart.value=currentPosition.value
-  resumeDrag=!state.value.paused && !state.value.ended
+  resumeDrag=ready.value && !!state.value?.loaded && !state.value.paused && !state.value.ended
   dragPause=resumeDrag?action('pause',true):Promise.resolve()
   hoverTime(event)
 }
@@ -956,6 +1331,44 @@ function abortDrag() {
   void endDrag()
 }
 
+/** 网络流丢失时保留有效断点；切片、退出及手动操作均使旧定时器失效。 */
+function reconnect(revision:number) {
+  const point=recovery.point
+  if (!point || revision!==generation || closing) {
+    return
+  }
+  recoveryVersion=version.value??recoveryVersion
+  if (!recoveryTimeline.value) {
+    recoveryTimeline.value=new RecoveryTimeline(timelineDuration.value,seekClock.value.target??point.position,Date.now())
+    if (syncEnabled.value && playbackId.value) {
+      void invoke('retire_progress',{generation:playbackId.value}).catch(()=>{})
+    }
+  }
+  ready.value=false
+  const delay=recovery.next()
+  if (delay===undefined) {
+    failure.value='error.network'
+    return
+  }
+  timer=window.setTimeout(()=>{
+    if (revision===generation && !closing) {
+      void start(recoveryVersion,point,undefined,true)
+    }
+  },delay)
+}
+
+/** 手动重试仍使用中断位置，首次开片失败则重新解析媒体。 */
+function retryPlayback() {
+  if (closing || !failure.value) {
+    return
+  }
+  const point=recoveryTimeline.value?recovery.point:undefined
+  const requested=recoveryTimeline.value?recoveryVersion:undefined
+  recovery=new StreamRecovery()
+  recovery.point=point
+  void start(requested,point,undefined,!!point)
+}
+
 /** 轮询不重叠，切片或退出后丢弃迟到快照，所有时钟数据来自 mpv。 */
 async function poll(revision:number) {
   if (revision!==generation || closing) {
@@ -965,9 +1378,19 @@ async function poll(revision:number) {
     const serial=seekClock.value.serial
     const waiting=seekClock.value.target!==undefined
     const canReport=syncEnabled.value && !syncBlocked.value && ready.value && !resumeAt.value && !waiting && scrubbing.value===undefined
-    const details=panel.value==='stats' && performance.now()-lastDiagnostic>=750
+    const details=!ready.value || (panel.value==='stats' && performance.now()-lastDiagnostic>=750)
     const snap=await invoke<Snapshot>('snapshot',{details,syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && reportSeek})
     if (revision!==generation || closing) {
+      return
+    }
+    if (snap.staleOpening) {
+      const carry=ready.value?{position:currentPosition.value,paused:!!state.value?.paused}:switching
+      void start(version.value,carry)
+      return
+    }
+    if (!rendition.value && (ready.value || recoveryTimeline.value && snap.failed) && !resumeAt.value && (!waiting || snap.failed) &&
+      scrubbing.value===undefined && recovery.observe(snap,performance.now())) {
+      reconnect(revision)
       return
     }
     if (snap.failed) {
@@ -989,6 +1412,9 @@ async function poll(revision:number) {
     }
     if (waiting) {
       reportSeek=true
+      if (!rendition.value && !snap.ended && scrubbing.value===undefined) {
+        recovery.observe(snap,performance.now())
+      }
     }
     state.value=snap
     if (snap.signal && panel.value==='stats') {
@@ -1006,6 +1432,8 @@ async function poll(revision:number) {
       wake()
     }
     if (snap.loaded && !ready.value) {
+      mediaFps.value=snap.signal?.fps
+      localIntro.value=customIntro(localStorage.getItem(progressKey('intro')),snap.duration)
       void invoke<Chapter[]>('chapters',{generation:playbackId.value}).then(entries=>{
         if (revision===generation) {
           chapters.value=entries
@@ -1022,8 +1450,10 @@ async function poll(revision:number) {
       if (revision!==generation) {
         return
       }
-      const subtitle=cached || localStorage.getItem(progressKey('sidecar'))?undefined:resolveTrack(snap.tracks,'sub',savedSub,preferredSub.value)
-      const audioId=resolveTrack(snap.tracks,'audio',localStorage.getItem(progressKey('audio')),preferredAudio.value)
+      const subtitle=rendition.value || cached || localStorage.getItem(progressKey('sidecar'))?undefined:resolveTrack(snap.tracks,'sub',savedSub,preferredSub.value)
+      const profile=profileKey.value?localStorage.getItem(profileKey.value):null
+      const previous=switching?.audio && !localStorage.getItem(preferenceKey(scopes.value,'file','preferredAudio'))?switching.audio:undefined
+      const audioId=rendition.value?undefined:resolveTrack(snap.tracks,'audio',localStorage.getItem(progressKey('audio')),preferredAudio.value,profile,previous)
       if (subtitle!==undefined && subtitle!==selectedSub.value) {
         await action('subtitle',subtitle)
       }
@@ -1037,7 +1467,19 @@ async function poll(revision:number) {
       if (revision!==generation) {
         return
       }
+      if (subPreset.value!=='standard') {
+        await adjust('subPreset',subPreset.value)
+        if (revision!==generation) {
+          return
+        }
+      }
       const soundOffset=Number(localStorage.getItem(progressKey('audioDelay')))
+      if (nightMode.value && audio.value.length) {
+        await adjust('nightMode',true)
+        if (revision!==generation) {
+          return
+        }
+      }
       if (soundOffset) {
         await adjust('audioDelay',soundOffset)
       }
@@ -1055,7 +1497,7 @@ async function poll(revision:number) {
         if (revision!==generation) {
           return
         }
-        const stored=localStorage.getItem(name)
+        const stored=name==='speed'?effective('speed'):localStorage.getItem(name)
         if (stored!==null) {
           await action(name,Number(stored))
         }
@@ -1067,7 +1509,9 @@ async function poll(revision:number) {
       initialIntent=undefined
       const carry=switching
       switching=undefined
-      resumeAt.value=carry?Math.min(carry.position,Math.max(0,snap.duration-0.1)):intent==='restart'?0:lastPosition
+      const target=recoveryTimeline.value?.resolve(last.position,last.remoteUpdated)??carry?.position
+      recoveryTimeline.value=undefined
+      resumeAt.value=target!==undefined?Math.min(target,Math.max(0,snap.duration-0.1)):intent==='restart'?0:lastPosition
       if ((carry || intent==='resume' || syncEnabled.value) && resumeAt.value && !failure.value) {
         ready.value=true
         await seek(resumeAt.value)
@@ -1101,8 +1545,17 @@ let positionRequest:ReturnType<typeof readPosition>
 let initialIntent=props.intent
 
 /** 播放请求标记代次，防止旧网络请求覆盖当前影片。 */
-async function start(requested?:string,carry?:typeof switching,quality?:Quality) {
-  const preparedFor=quality?playbackId.value:undefined
+async function start(requested?:string,carry?:typeof switching,quality?:Quality,retry=false) {
+  if (!retry) {
+    recovery=new StreamRecovery()
+    recoveryTimeline.value=undefined
+    recoveryVersion=undefined
+    pointer=undefined
+    dragStart.value=undefined
+    scrubbing.value=undefined
+    hovering.value=undefined
+  }
+  const preparedFor=quality?[playbackId.value,quality]:undefined
   switching=carry
   rendition.value=undefined
   renditions.value=[]
@@ -1116,6 +1569,7 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality)
   const versionKey=playbackKey('version',props.item.id,props.item.key)
   const preferred=requested??props.item.version??localStorage.getItem(versionKey)
   versions.value=[]
+  mediaFps.value=undefined
   window.clearTimeout(timer)
   state.value=undefined
   ready.value=false
@@ -1126,10 +1580,14 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality)
   seekClock.value.reset()
   seekQueue=Promise.resolve()
   reportSeek=false
-  pointer=undefined
-  dragStart.value=undefined
+  undoIntro.value=undefined
+  window.clearTimeout(undoTimer)
   skipNext=false
-  hovering.value=undefined
+  prefetchedKey=undefined
+  capturing.value=false
+  captureNotice.value=''
+  loopStart.value=undefined
+  loopEnd.value=undefined
   secondsLeft.value=0
   advanceAt=0
   matching.value=false
@@ -1140,13 +1598,14 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality)
   sourceError.value=false
   serverSubs.value=[]
   mountedSubs.value={}
+  externalSubs.clear()
   aspect.value='fit'
   adjustmentFailed.value=false
   panel.value=undefined
   chapters.value=[]
+  localIntro.value=undefined
   failure.value=''
   resumeAt.value=0
-  scrubbing.value=undefined
   try {
     await nextTick()
     await resize()
@@ -1156,13 +1615,14 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality)
     const [sessionId,choices,transcoding]=await invoke<[number,Version[],boolean]>('play',{id:props.item.id,key:props.item.key,version:preferred,hold:true,preparedFor})
     if (revision===generation) {
       versions.value=choices
+      editScope.value=scopes.value.has('series')?'series':'global'
       if (transcoding) {
         rendition.value=quality
       }
       if (version.value) {
         localStorage.setItem(versionKey,version.value)
       }
-      positionRequest=carry?Promise.resolve({position:carry.position}):readPosition(props.item,version.value,choices.length>1)
+      positionRequest=readPosition(props.item,version.value,choices.length>1,props.account)
       playbackId.value=sessionId
       for (const key of adjustments) {
         const saved=Number(localStorage.getItem(key))
@@ -1183,6 +1643,14 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality)
     }
   } catch (error) {
     if (revision===generation && error!=='cancelled') {
+      if (quality && carry) {
+        void start(requested,carry)
+        return
+      }
+      if (retry && (error==='network' || error==='server')) {
+        reconnect(revision)
+        return
+      }
       failure.value=te('error.'+error)?'error.'+error:'error.playback'
     }
   }
@@ -1221,6 +1689,7 @@ async function toggle() {
     return
   }
   if (resumeAt.value || state.value.ended) {
+    skipNext=false
     await resume(resumeAt.value)
     return
   }
@@ -1229,13 +1698,24 @@ async function toggle() {
 
 /** 将定位范围限制在当前时长内，拖动过程中只更新预览。 */
 async function seek(position:number) {
+  if (recoveryTimeline.value) {
+    recoveryTimeline.value.seek(position,Date.now())
+    scrubbing.value=undefined
+    return
+  }
   if (!ready.value || !state.value?.loaded) {
     return
+  }
+  if (advanceAt || state.value.ended) {
+    discardNext()
   }
   resumeAt.value=0
   secondsLeft.value=0
   advanceAt=0
   const target=Math.min(state.value.duration,Math.max(0,position))
+  lastSeek=target
+  undoIntro.value=undefined
+  window.clearTimeout(undoTimer)
   const serial=seekClock.value.begin(target)
   scrubbing.value=undefined
   seekQueue=seekQueue.then(async()=>{
@@ -1284,15 +1764,19 @@ async function leave() {
       return
     }
   }
-  remember()
   closing=true
   ++generation
   window.clearTimeout(timer)
-  const [, , fullscreen]=await Promise.all([
+  const [,clock,fullscreen]=await Promise.all([
     invoke('surface',{bounds:null}),
-    invoke('control',{action:{type:'stop'},generation:playbackId.value||undefined}),
+    invoke<PlaybackClock|null>('control',{action:{type:'stop'},generation:playbackId.value||undefined}),
     windowApi.isFullscreen()
   ])
+  if (clock) {
+    rememberClock(clock)
+  } else {
+    remember()
+  }
   if (fullscreen) {
     await windowApi.setFullscreen(false)
   }
@@ -1301,7 +1785,7 @@ async function leave() {
 
 /** 切换相邻视频，不绕回列表首尾。 */
 function step(offset:number) {
-  const item=props.queue[activeIndex.value+offset]
+  const item=queue.value[activeIndex.value+offset]
   if (item && activeIndex.value>=0) {
     remember()
     emit('change',item)
@@ -1322,12 +1806,12 @@ async function attachPath(path:string) {
   if (!state.value?.loaded || closing) {
     return
   }
+  cancelMatch()
   const revision=generation
   try {
-    await invoke('attach',{path,generation:playbackId.value})
+    const track=await invoke<number>('attach',{path,generation:playbackId.value})
     if (revision===generation) {
-      localStorage.removeItem(progressKey('assrt'))
-      localStorage.removeItem(progressKey('sidecar'))
+      rememberExternal({id:0,index:0,name:path.split(/[\\/]/).at(-1)??'',path},track)
       sourceError.value=false
     }
   } catch (error) {
@@ -1338,7 +1822,7 @@ async function attachPath(path:string) {
   }
 }
 
-defineExpose({attachPath,remember})
+defineExpose({attachPath,remember,retryPlayback})
 
 /** 使用当前 Tauri 窗口切换全屏，布局变化由观察器同步。 */
 async function fullscreen() {
@@ -1354,6 +1838,9 @@ async function fullscreen() {
 
 /** 快捷键仅在播放器生效，输入控件保留原有键盘交互。 */
 async function keydown(event:KeyboardEvent) {
+  if (document.querySelector('dialog[open]')) {
+    return
+  }
   if (pointer!==undefined) {
     if (event.key==='Escape') {
       event.preventDefault()
@@ -1383,8 +1870,9 @@ async function keydown(event:KeyboardEvent) {
       online.value=false
       return
     }
-    if (panel.value==='tracks' && styling.value) {
+    if (panel.value==='tracks' && (styling.value || editingDefaults.value)) {
       styling.value=false
+      editingDefaults.value=false
       return
     }
     if (panel.value) {
@@ -1409,18 +1897,29 @@ async function keydown(event:KeyboardEvent) {
   if (failure.value) {
     if (event.code==='Space' && (event.target as HTMLElement)?.tagName!=='BUTTON') {
       event.preventDefault()
-      void start()
+      if (needsLogin.value) {
+        emit('renew')
+        return
+      }
+      retryPlayback()
     }
     return
   }
   const tag=(event.target as HTMLElement)?.tagName
-  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && allowsShortcut(tag==='BUTTON'?'BODY':tag,false) && selectedSub.value &&
+  const shortcutTarget=tag==='BUTTON' && event.code!=='Space'?'BODY':tag
+  if (recoveryTimeline.value && allowsShortcut(shortcutTarget,false) && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      (event.code==='ArrowLeft' || event.code==='ArrowRight')) {
+    event.preventDefault()
+    void seek(currentPosition.value+(event.code==='ArrowLeft'?-10:10))
+    return
+  }
+  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && allowsShortcut(shortcutTarget,false) && selectedSub.value &&
       (event.code==='ArrowLeft' || event.code==='ArrowRight')) {
     event.preventDefault()
     void jumpLine(event.code==='ArrowRight')
     return
   }
-  if (!allowsShortcut(tag==='BUTTON' && event.code!=='Space'?'BODY':tag,event.ctrlKey||event.altKey||event.metaKey) || !state.value?.loaded) {
+  if (!allowsShortcut(shortcutTarget,event.ctrlKey||event.altKey||event.metaKey) || !state.value?.loaded) {
     return
   }
   switch(event.code) {
@@ -1430,6 +1929,12 @@ async function keydown(event:KeyboardEvent) {
     case 'ArrowUp': void action('volume',state.value.volume+5); break
     case 'ArrowDown': void action('volume',state.value.volume-5); break
     case 'KeyP': void switchMini(); break
+    case 'KeyL': {
+      if (!event.repeat) {
+        void markLoop()
+      }
+      break
+    }
     case 'KeyF': void fullscreen(); break
     case 'KeyM': void action('mute',!state.value.muted); break
     case 'KeyZ': adjustDelay(state.value.subDelay-0.1); break
@@ -1451,8 +1956,8 @@ async function keydown(event:KeyboardEvent) {
     case 'Comma': void action('frameBack'); break
     case 'PageDown': jumpChapter(activeChapter.value+1); break
     case 'PageUp': jumpChapter(Math.max(0,activeChapter.value-1)); break
-    case 'BracketLeft': void action('speed',Math.max(0.5,state.value.speed-0.25)); break
-    case 'BracketRight': void action('speed',Math.min(2,state.value.speed+0.25)); break
+    case 'BracketLeft': changeSpeed(Math.max(0.5,state.value.speed-0.25)); break
+    case 'BracketRight': changeSpeed(Math.min(2,state.value.speed+0.25)); break
     default: return
   }
   event.preventDefault()
@@ -1486,7 +1991,7 @@ function mediaButton(command:string) {
   }
 }
 
-watch([playbackId,ready,()=>!!state.value?.paused || !!state.value?.ended,activeIndex,()=>props.queue.length],([session,loaded,paused,index,count])=>{
+watch([playbackId,ready,()=>!!state.value?.paused || !!state.value?.ended,activeIndex,()=>queue.value.length],([session,loaded,paused,index,count])=>{
   if (!session || !loaded) {
     systemMedia.value=false
     return
@@ -1523,6 +2028,12 @@ watch([playbackId,community,ready],([session,allowed,loaded],_,onCleanup)=>{
   }).catch(()=>{})
 })
 watch(community,enabled=>localStorage.setItem('introdb',enabled?'on':'off'))
+watch(autoIntro,enabled=>localStorage.setItem('autoIntro',enabled?'on':'off'))
+watch(()=>seekClock.value.target,target=>{
+  if (target===undefined && undoIntro.value!==undefined) {
+    undoTimer=window.setTimeout(()=>{undoIntro.value=undefined},6000)
+  }
+})
 watch(autoSubs,enabled=>{
   localStorage.setItem('autoSubs',enabled?'on':'off')
   if (!enabled) {
@@ -1562,7 +2073,7 @@ watch(panel,current=>{
 },{flush:'post'})
 watch(panel,async current=>{
   const session=playbackId.value
-  if (current!=='picture' || !session || !syncEnabled.value || !['idle','unavailable'].includes(qualityStatus.value)) {
+  if (current!=='picture' || !session || !syncEnabled.value || !['idle','unavailable','denied'].includes(qualityStatus.value)) {
     return
   }
   qualityStatus.value='loading'
@@ -1574,6 +2085,7 @@ watch(panel,async current=>{
     }
   } catch (error) {
     if (session===playbackId.value) {
+      renditions.value=[]
       qualityStatus.value=error==='qualityAuthorization'?'denied':'unavailable'
     }
   }
@@ -1583,25 +2095,28 @@ watch(panel,(current,previous)=>{
   lastBuffer=undefined
   if (current!=='tracks') {
     online.value=false
+    editingDefaults.value=false
   }
   if (previous==='stats' && playbackId.value) {
     void adjust('diagnostics',[])
   }
 })
 watch([panel,tab,styling,online,displayedSub,selectedAudio],()=>{
-  if (panel.value==='tracks' && !online.value && !styling.value) {
+  if (panel.value==='tracks' && !online.value && !styling.value && !editingDefaults.value) {
     revealSelection()
   }
 },{flush:'post'})
-watch(()=>props.item,()=>start())
+watch(()=>props.item,()=>{
+  introHandled=false
+  lastSeek=-1
+  void start()
+})
 watch(canHide,()=>{
   if (!secondsLeft.value) {
     wake()
   }
 })
 watch([ready,immersive],syncInset,{flush:'post'})
-watch(preferredAudio,language=>localStorage.setItem('preferredAudio',language))
-watch(preferredSub,language=>localStorage.setItem('preferredSub',language))
 onMounted(()=>{
   observer=new ResizeObserver(resize)
   observer.observe(viewport.value!)
@@ -1614,6 +2129,7 @@ onMounted(()=>{
   void start()
 })
 onBeforeUnmount(()=>{
+  window.clearTimeout(undoTimer)
   window.clearTimeout(idleTimer)
   window.clearTimeout(clickTimer)
   observer?.disconnect()
@@ -1638,7 +2154,7 @@ onBeforeUnmount(()=>{
       <small v-if="state?.syncFailed || syncBlocked" data-testid="sync-failed" role="status">{{t('syncFailed')}}</small>
       <div v-if="!failure" class="row player-tools">
       <button data-testid="mini-window" :disabled="changing || !ready" :data-tip="miniLabel+' · P'" :aria-label="miniLabel" @click="switchMini"><ArrowUpLeft v-if="mini"/><PictureInPicture2 v-else/></button>
-      <button v-if="!mini && hasContents" data-testid="contents" :aria-label="t('contents')" :aria-pressed="panel==='contents'" @click="showPanel('contents')"><ListVideo/></button>
+      <button v-if="!mini" data-testid="contents" :aria-label="t('contents')" :aria-pressed="panel==='contents'||loopStart!==undefined||sleepMode!=='off'" @click="showPanel('contents')"><ListVideo/></button>
       <button v-if="!mini" data-testid="stats" :aria-label="t('stats')" :data-tip="t('stats')+' · I / ⇧ I'" :aria-pressed="panel==='stats'" @click="showPanel('stats')"><ChartNoAxesColumn/></button>
       </div>
       <WindowButtons v-if="!full && !mini"/>
@@ -1646,7 +2162,7 @@ onBeforeUnmount(()=>{
     </Transition>
     <div class="stage">
       <PlayerContextMenu :open="contextOpen" :ready="ready" :paused="!!state?.paused || !!state?.ended" :muted="!!state?.muted"
-        :full="full" :has-contents="hasContents" :options="contextOpen?contextOptions:undefined"
+        :full="full" has-contents :options="contextOpen?contextOptions:undefined"
         @update:open="setContext" @toggle="toggle" @fullscreen="fullscreen" @mute="action('mute',!state?.muted)"
         @leave="leave" @panel="contextPanel" @select="selectContext">
         <div ref="viewport" class="viewport" data-testid="surface" @pointerdown="surfaceDown" @click="surfaceClick" @wheel.prevent="wheelVolume"></div>
@@ -1658,7 +2174,8 @@ onBeforeUnmount(()=>{
           <h2>{{networkFailure?t('streamOffline'):t(failure)}}</h2>
           <p v-if="networkFailure && !mini">{{t('streamOfflineHelp')}}</p>
           <div class="row">
-            <button class="primary" @click="start()"><RefreshCw/>{{t('retry')}}</button>
+            <button v-if="needsLogin" class="primary" data-testid="playback-login" @click="emit('renew')"><RefreshCw/>{{t('reconnect')}}</button>
+            <button v-else class="primary" @click="retryPlayback"><RefreshCw/>{{t('retry')}}</button>
             <button class="glass" @click="leave">{{t('back')}}</button>
           </div>
         </section>
@@ -1676,7 +2193,10 @@ onBeforeUnmount(()=>{
         </div>
       </Transition>
       <Transition name="controls">
-        <button v-if="skip && !mini" :key="skip.kind" class="skip-segment" data-testid="skip-segment" :title="skip.community?'IntroDB':undefined" @click="seek(skip.end)">
+        <button v-if="undoIntro!==undefined && seekClock.target===undefined && !panel && !contextOpen && !mini && !failure && !secondsLeft" key="undo" class="skip-segment" data-testid="undo-intro" @click="seek(undoIntro)">
+          <RotateCcw/>{{t('introUndo')}}
+        </button>
+        <button v-else-if="skip && !mini" :key="skip.kind" class="skip-segment" data-testid="skip-segment" :title="skip.community?'IntroDB':undefined" @click="seek(skip.end)">
           <SkipForward/>{{t(skipLabels[skip.kind])}}
         </button>
       </Transition>
@@ -1689,18 +2209,62 @@ onBeforeUnmount(()=>{
         <input v-if="activeIndex>=0 && queue.length>12" type="search" v-model="queueFilter" :placeholder="t('search')"/>
         <div class="track-scroll">
           <template v-if="activeIndex>=0 && queue.length>1">
-            <button v-for="{entry,index} in nearby" :key="entry.key" data-testid="queue-entry" :aria-pressed="index===activeIndex" @click="index!==activeIndex && step(index-activeIndex)">
-              <span class="cut">{{entry.name}}</span>
-            </button>
+            <div v-for="{entry,index} in nearby" :key="queueKey(entry)" class="row queue-item">
+              <button class="spacer" data-testid="queue-entry" :aria-pressed="index===activeIndex" :title="entry.name" @click="index!==activeIndex && step(index-activeIndex)">
+                <span class="cut">{{entry.name}}</span>
+              </button>
+              <div v-if="index!==activeIndex" class="row queue-actions">
+                <template v-if="!queueFilter.trim()">
+                  <button :disabled="!index" :aria-label="t('moveUp')" data-testid="queue-up" @click="changeQueue(index,-1)"><ChevronUp/></button>
+                  <button :disabled="index===queue.length-1" :aria-label="t('moveDown')" data-testid="queue-down" @click="changeQueue(index,1)"><ChevronDown/></button>
+                </template>
+                <button :aria-label="t('unqueue')" data-testid="queue-remove" @click="changeQueue(index,0)"><Minus/></button>
+              </div>
+            </div>
           </template>
           <small v-if="chapters.length">{{t('chapters')}}</small>
           <button v-for="(chapter,index) in chapters" :key="index" data-testid="chapter" :aria-pressed="index===activeChapter" @click="jumpChapter(index)">
             <time>{{clock(chapter.time)}}</time><span class="cut">{{chapter.title||t('chapter',{number:index+1})}}</span>
           </button>
+          <label class="row playback-switch">
+            <span class="spacer">{{t('autoIntro')}}</span>
+            <input v-model="autoIntro" type="checkbox" role="switch" data-testid="auto-intro"/>
+          </label>
+          <label v-if="syncEnabled && item.episode" class="row playback-switch">
+            <span class="spacer">{{t('preloadOpening')}}<small>{{t('preloadNotice')}}</small></span>
+            <input v-model="preloadOpening" type="checkbox" role="switch" data-testid="preload-opening"/>
+          </label>
           <label v-if="syncEnabled" class="row playback-switch">
             <span class="spacer">{{t('communityMarkers')}}<small>{{t('communityNotice')}}</small></span>
             <input v-model="community" type="checkbox" role="switch" data-testid="community-markers"/>
           </label>
+          <div class="row playback-tool">
+            <button class="spacer" data-testid="loop-range" :disabled="!ready || looping || !!resumeAt" :aria-pressed="loopStart!==undefined" @click="markLoop()">
+              <Repeat/>{{t(loopStart===undefined?'markA':loopEnd===undefined?'markB':'clearLoop')}}
+              <time v-if="loopStart!==undefined">{{clock(loopStart)}}{{loopEnd===undefined?'':' – '+clock(loopEnd)}}</time>
+              <kbd v-else>L</kbd>
+            </button>
+            <button v-if="loopStart!==undefined && loopEnd===undefined" :aria-label="t('clearLoop')" @click="markLoop(true)"><X/></button>
+          </div>
+          <button v-if="!rendition && loopStart!==undefined && loopEnd!==undefined && loopEnd-loopStart>=1 && loopEnd<(state?.duration??0)" ref="saveIntroButton" data-testid="save-intro" :disabled="looping" @click="saveIntro">
+            <SkipForward/>{{t('saveIntro')}}
+          </button>
+          <div v-else-if="localIntro" class="row playback-tool">
+            <button class="spacer" data-testid="custom-intro" @click="panel=undefined;seek(localIntro.start)">
+              <SkipForward/>{{t('customIntro')}}<time>{{clock(localIntro.start)}} – {{clock(localIntro.end)}}</time>
+            </button>
+            <button data-testid="clear-intro" :aria-label="t('clearIntro')" @click="clearIntro"><X/></button>
+          </div>
+          <div class="row playback-tool">
+            <Timer/><span class="spacer">{{t('sleepTimer')}}</span>
+            <ChoiceMenu test-id="sleep" :options="sleepOptions" :model-value="sleepMode" :label="t('sleepTimer')" @opened="menuOpen=$event" @update:model-value="setSleep"/>
+          </div>
+          <div class="row playback-tool">
+            <button class="spacer" data-testid="capture" :disabled="!ready || capturing" @click="captureFrames(1)"><Camera/>{{t('saveFrame')}}</button>
+            <button data-testid="capture-burst" :disabled="!ready || capturing || state?.paused || state?.ended" @click="captureFrames(3)">{{t('burst')}}</button>
+          </div>
+          <small v-if="captureNotice" role="status" data-testid="capture-result">{{captureNotice}}</small>
+          <small v-if="adjustmentFailed" role="status">{{t('adjustError')}}</small>
         </div>
       </aside>
       </Transition>
@@ -1761,7 +2325,7 @@ onBeforeUnmount(()=>{
       <Transition name="sheet">
       <aside v-if="panel==='tracks'" class="track-panel" :class="{'online-panel':online}" data-testid="track-panel">
         <Transition name="swap" mode="out-in" @after-enter="revealSelection">
-          <OnlineSubtitles v-if="online && playbackId && state?.loaded" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="rememberOnline"/>
+          <OnlineSubtitles v-if="online && playbackId && state?.loaded" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :profile="subtitleVersion" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="rememberExternal"/>
           <div v-else-if="styling" class="track-root">
             <div class="panel-head">
               <button data-testid="style-back" :aria-label="t('goBack')" @click="styling=false"><ArrowLeft/></button>
@@ -1769,6 +2333,10 @@ onBeforeUnmount(()=>{
               <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
             </div>
             <div class="style-pane panel-scroll">
+              <div class="row">
+                <span class="spacer">{{t('subPreset')}}</span>
+                <ChoiceMenu test-id="sub-preset" :label="t('subPreset')" :model-value="subPreset" :options="presetOptions" @opened="menuOpen=$event" @update:model-value="adjust('subPreset',$event)"/>
+              </div>
               <div class="row">
                 <label class="spacer" for="offset">{{t('delay')}}</label>
                 <button data-testid="delay-minus" :aria-label="t('earlierSub')" @click="adjustDelay((state?.subDelay??0)-0.1)">−</button>
@@ -1790,7 +2358,23 @@ onBeforeUnmount(()=>{
                 <span class="spacer">{{t('autoSubs')}}<small>{{t('autoSubsNotice')}}</small></span>
                 <input v-model="autoSubs" data-testid="auto-subs" type="checkbox" role="switch"/>
               </label>
-              <div class="row"><small class="spacer">{{t('preferredSub')}}</small><ChoiceMenu v-model="preferredSub" test-id="preferred-sub" :options="subOptions" :label="t('preferredSub')"/></div>
+            </div>
+          </div>
+          <div v-else-if="editingDefaults" class="track-root">
+            <div class="panel-head">
+              <button data-testid="defaults-back" :aria-label="t('goBack')" @click="editingDefaults=false"><ArrowLeft/></button>
+              <strong class="spacer">{{t('playbackDefaults')}}</strong>
+              <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
+            </div>
+            <div class="style-pane panel-scroll">
+              <div v-if="scopeOptions.length>1" class="row">
+                <small class="spacer">{{t('preferenceScope')}}</small>
+                <ChoiceMenu :model-value="editScope" test-id="preference-scope" :options="scopeOptions" :label="t('playbackDefaults')" @update:model-value="editScope=$event as Scope"/>
+              </div>
+              <div v-for="row in preferenceRows" :key="row.field" class="row">
+                <small class="spacer">{{row.label}}</small>
+                <ChoiceMenu :model-value="configured(row.field)" :test-id="row.test" :options="editScope==='global'?row.choices:[{value:'inherit',label:t('inheritSetting')},...row.choices]" :label="row.label" @update:model-value="configure(row.field,$event)"/>
+              </div>
             </div>
           </div>
           <TabsRoot v-else v-model="tab" class="track-root">
@@ -1811,8 +2395,12 @@ onBeforeUnmount(()=>{
                 <small>{{[track.codec,track.channels?t('channelCount',{count:track.channels}):''].filter(Boolean).join(' · ')}}</small>
                 <Check v-if="selectedAudio===track.id"/>
               </button>
+              <label v-if="audio.length" class="row playback-switch night-mode">
+                <span class="spacer">{{t('nightMode')}}<small>{{t('nightModeHelp')}}</small></span>
+                <input type="checkbox" role="switch" data-testid="night-mode" :checked="nightMode" @click.prevent="adjust('nightMode',!nightMode)"/>
+              </label>
               </div>
-              <div class="row"><small class="spacer">{{t('preferredAudio')}}</small><ChoiceMenu v-model="preferredAudio" test-id="preferred-audio" :options="audioOptions" :label="t('preferredAudio')"/></div>
+              <button class="row" data-testid="audio-defaults" @click="editingDefaults=true"><span class="spacer">{{t('playbackDefaults')}}</span><ChevronRight/></button>
               <div class="row"><small class="spacer">{{t('outputDevice')}}</small><ChoiceMenu test-id="audio-device" :options="deviceOptions" :label="t('outputDevice')" :model-value="device" @opened="menuOpen=$event" @update:model-value="adjust('audioDevice',$event)"/></div>
               <div class="row"><small class="spacer">{{t('channelMode')}}</small><ChoiceMenu test-id="channels" :label="t('channelMode')" :model-value="stereo?'stereo':'auto'" :options="channelOptions" @opened="menuOpen=$event" @update:model-value="adjust('stereo',$event==='stereo')"/></div>
               <div class="row sound-delay">
@@ -1839,6 +2427,7 @@ onBeforeUnmount(()=>{
                 <button data-testid="find-subs" :title="t('subNotice')" @click="online=true"><Search/><span class="spacer">{{t('findSubs')}}</span><ChevronRight/></button>
                 <button @click="attach"><FilePlus2/>{{t('subFile')}}</button>
                 <button data-testid="sub-style" @click="styling=true"><SlidersHorizontal/><span class="spacer">{{t('subStyle')}}</span><ChevronRight/></button>
+                <button data-testid="playback-defaults" @click="editingDefaults=true"><History/><span class="spacer">{{t('playbackDefaults')}}</span><ChevronRight/></button>
               </div>
             </TabsContent>
           </TabsRoot>
@@ -1853,8 +2442,8 @@ onBeforeUnmount(()=>{
         <time v-if="mini">{{clock(currentPosition)}}</time>
         <div class="seek-track">
         <span v-for="tick in chapterTicks" :key="tick" class="chapter-mark" :style="{left:tick}"></span>
-        <span v-if="dragStart!==undefined" class="drag-origin" :style="{left:100*dragStart/(state?.duration||1)+'%'}"></span>
-        <output v-if="previewTime!==undefined" :style="{'--position':100*previewTime/(state?.duration||1)+'%'}">
+        <span v-if="dragStart!==undefined" class="drag-origin" :style="{left:100*dragStart/(timelineDuration||1)+'%'}"></span>
+        <output v-if="previewTime!==undefined" :style="{'--position':100*previewTime/(timelineDuration||1)+'%'}">
           <span v-if="!mini && (previewPending || previewFrame)" class="preview-picture" :aria-busy="previewPending">
             <img v-if="previewFrame" data-testid="preview-frame" :src="previewFrame" alt=""/>
           </span>
@@ -1864,11 +2453,11 @@ onBeforeUnmount(()=>{
             <span v-if="previewDelta" class="delta" data-testid="drag-delta">{{previewDelta}}</span>
           </span>
         </output>
-        <input type="range" :style="{'--filled':elapsed,'--buffered':buffered}" data-testid="seek" :aria-label="t('seek')" :aria-valuetext="clock(currentPosition)" min="0" step="0.1" :max="state?.duration||0" :value="currentPosition"
-          :disabled="!ready" @pointerdown.prevent="beginDrag" @pointerup="endDrag" @pointermove="hoverTime" @pointerleave="hovering=undefined"
+        <input type="range" :style="{'--filled':elapsed,'--buffered':buffered}" data-testid="seek" :aria-label="t('seek')" :aria-valuetext="clock(currentPosition)" min="0" step="0.1" :max="timelineDuration" :value="currentPosition"
+          :disabled="!canSeek" @pointerdown.prevent="beginDrag" @pointerup="endDrag" @pointermove="hoverTime" @pointerleave="hovering=undefined"
           @pointercancel="abortDrag" @lostpointercapture="abortDrag" @input="scrubbing=value($event)" @change="seek(value($event))"/>
         </div>
-        <time v-if="mini">−{{clock((state?.duration??0)-currentPosition)}}</time>
+        <time v-if="mini">−{{clock(timelineDuration-currentPosition)}}</time>
       </div>
       <div v-if="resumeAt" class="row prompt">
         <History/><span class="spacer">{{t('resume',{time:clock(resumeAt)})}}</span>
@@ -1879,7 +2468,7 @@ onBeforeUnmount(()=>{
         <div v-if="!mini" class="row sound">
           <div class="timecode">
             <time :title="chapters[activeChapter]?.title">{{clock(currentPosition)}}</time>
-            <time :title="'−'+clock((state?.duration??0)-currentPosition)">{{clock(state?.duration??0)}}</time>
+            <time :title="'−'+clock(timelineDuration-currentPosition)">{{clock(timelineDuration)}}</time>
           </div>
           <button data-testid="mute" :aria-label="t(state?.muted?'unmute':'mute')" data-key="M" :aria-pressed="state?.muted" @click="action('mute',!state?.muted)"><VolumeX v-if="state?.muted"/><Volume2 v-else/></button>
           <input type="range" data-testid="volume" :aria-label="t('volume')" :value="state?.volume" :style="{'--volume':(state?.volume??0)+'%'}" @input="action('volume',value($event))"/>
@@ -1897,7 +2486,7 @@ onBeforeUnmount(()=>{
           </svg>
         </button>
         <button class="skip" :aria-label="t('later')" data-key="→" @click="seek(currentPosition+10)"><RotateCw/><span>10</span></button>
-        <button v-if="queue.length>1" :aria-label="t('next')" :disabled="activeIndex<0||activeIndex+1>=queue.length" @click="step(1)"><SkipForward/></button>
+        <button v-if="queue.length>1" data-testid="queue-next" :aria-label="t('next')" :disabled="activeIndex<0||activeIndex+1>=queue.length" @click="step(1)"><SkipForward/></button>
         </div>
         <div v-if="!mini" class="row options">
         <button ref="speedButton" class="quick-trigger" data-testid="speed" :aria-label="t('speed')" aria-haspopup="listbox" :aria-expanded="panel==='speed'" @click="showPanel('speed')">{{state?.speed??1}}×</button>

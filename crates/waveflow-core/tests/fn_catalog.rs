@@ -31,8 +31,65 @@ async fn library() -> Result<(Source, String, Vec<Item>)> {
     let (source, secret) = catalog.get(&entry.id)?;
     let root = source.browse(&secret, "").await?;
     let folder = root.first().ok_or("missing")?;
-    let titles = source.browse(&secret, &folder.key).await?;
+    let mut titles = source.browse(&secret, &folder.key).await?;
+    if let Ok(excluded) = std::env::var("WAVEFLOW_FN_EXCLUDE") {
+        titles.retain(|item| allowed_movie(item, &excluded));
+    }
     Ok((source, secret, titles))
+}
+
+/// 限定实测范围时只选可辨认的独立电影，排除剧集、未知标题和指定别名。
+fn allowed_movie(item: &Item, excluded: &str) -> bool {
+    let name = item.name.trim().to_lowercase();
+    !name.is_empty()
+        && !item.folder
+        && item.key.starts_with("video:")
+        && item
+            .feature
+            .as_ref()
+            .is_some_and(|feature| feature.series_name.is_none() && feature.season_number.is_none())
+        && excluded
+            .split('|')
+            .all(|alias| !name.contains(&alias.trim().to_lowercase()))
+}
+
+/// 只读核对允许的电影断点，不解析原片、不创建会话，不输出片名。
+#[tokio::test]
+#[ignore = "需要已保存的飞牛来源和排除名单"]
+async fn read_shelf_progress() -> Result<()> {
+    std::env::var("WAVEFLOW_FN_EXCLUDE").map_err(|_| "missingExclusions")?;
+    let (source, secret, titles) = library().await?;
+    let movie = titles
+        .iter()
+        .find(|item| {
+            item.feature
+                .as_ref()
+                .and_then(|feature| feature.remote.as_ref())
+                .is_some_and(|remote| !remote.finished && remote.position >= 5)
+        })
+        .ok_or("noAllowedResume")?;
+    let listed = source.shelf_progress(&secret, &[]).await?;
+    let known = source
+        .shelf_progress(&secret, std::slice::from_ref(&movie.key))
+        .await?;
+    let (detail, _) = source.item_details(&secret, &movie.key).await?;
+    let progress = known
+        .iter()
+        .find(|item| item.key == movie.key)
+        .and_then(|item| item.feature.as_ref())
+        .and_then(|feature| feature.remote.as_ref())
+        .ok_or("missingProgress")?;
+    println!(
+        "listed={} timestamp={} version={} duration={}",
+        listed.iter().any(|item| item.key == movie.key),
+        progress.updated.is_some(),
+        progress.version.is_some(),
+        progress.duration > 0.0
+    );
+    if detail.remote.as_ref() != Some(progress) {
+        return Err("detailMismatch".into());
+    }
+    Ok(())
 }
 
 /// 使用用户已有的飞牛来源，只读核验目录、断点和详情，不输出影片或凭据。
@@ -191,6 +248,30 @@ async fn read_quality() -> Result<()> {
     Ok(())
 }
 
+/// 使用影视来源的兼容播放协商接口，只统计转码能力，不取流、不写回、不输出地址。
+#[tokio::test]
+#[ignore = "需要已授权的飞牛来源"]
+async fn compatible_quality() -> Result<()> {
+    let (source, secret, titles) = library().await?;
+    let movie = titles
+        .iter()
+        .find(|item| item.key.starts_with("video:"))
+        .ok_or("missing")?;
+    let offered = waveflow_core::fnos::compatible_quality(&source, &secret, &movie.key).await?;
+    println!("transcode_url={offered}");
+    Ok(())
+}
+
+/// 只核对兼容主清单格式，不请求子清单或写入播放进度。
+#[tokio::test]
+#[ignore = "需要已授权的飞牛来源及限定的电影范围"]
+async fn compatible_manifest() -> Result<()> {
+    std::env::var("WAVEFLOW_FN_EXCLUDE").map_err(|_| "missingExclusions")?;
+    let (source, secret, titles) = library().await?;
+    let movie = titles.first().ok_or("missing")?;
+    waveflow_core::fnos::compatible_manifest(&source, &secret, &movie.key).await
+}
+
 /// 用本机临时字幕建立已知显隐窗口，原片只从现有授权来源读取。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
@@ -203,10 +284,6 @@ async fn read_stream() -> Result<()> {
     assert!((30..=1800).contains(&seconds));
     let (source, secret, titles) = library().await?;
     let movie = titles.iter().find(|item| !item.folder).ok_or("missing")?;
-    let Target::Network(request, _, _) = source.resolve(&secret, &movie.key, None).await? else {
-        return Err("stream".into());
-    };
-    let relay = Relay::start(*request).await?;
     let temp = tempfile::tempdir().map_err(|_| "storage")?;
     let subtitle = temp.path().join("clock.srt");
     let mut cues = String::new();
@@ -219,12 +296,18 @@ async fn read_stream() -> Result<()> {
         ));
     }
     fs::write(&subtitle, cues).map_err(|_| "storage")?;
+    let started = Instant::now();
+    let Target::Network(request, _, _) = source.resolve(&secret, &movie.key, None).await? else {
+        return Err("stream".into());
+    };
+    let relay = Relay::start(*request).await?;
+    let resolve_ms = started.elapsed().as_millis();
     let dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/libmpv-2.dll");
     let surface = support::Surface::new();
     let mut player = Player::new(&dll, Some(surface.0 as usize))?;
     player.control(Control::Mute(true))?;
     player.open(&relay.address)?;
-    let started = Instant::now();
+    let mut first_clock_ms = None;
     let mut prior = 0.0;
     let mut first_drop = None;
     let mut steady_drops = None;
@@ -245,16 +328,29 @@ async fn read_stream() -> Result<()> {
     let mut last_end = None;
     let mut drops = (0u64, 0u64);
     let mut last_drops = (0, 0);
-    let mut max_seek_ms = 0;
+    let mut seek_times = Vec::new();
     let mut seeks = [72.0, 18.0, 92.0, 38.0, 62.0, 8.0, 112.0, 48.0].into_iter();
     let mut target: Option<f64> = None;
     let mut continuous = true;
     let mut seek_start = started;
     loop {
         surface.pump();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let interval = if first_clock_ms.is_none() || target.is_some() {
+            20
+        } else {
+            100
+        };
+        tokio::time::sleep(Duration::from_millis(interval)).await;
         let state = player.snapshot();
         assert!(!state.failed && !state.ended && state.muted);
+        if state.loaded
+            && !state.seeking
+            && !state.buffering
+            && state.width > 0
+            && state.position > 0.0
+        {
+            first_clock_ms.get_or_insert_with(|| started.elapsed().as_millis());
+        }
         buffered += usize::from(continuous && state.buffering);
         if state.dropped > last_drops.0 {
             first_drop.get_or_insert(state.position);
@@ -280,7 +376,7 @@ async fn read_stream() -> Result<()> {
             {
                 continue;
             }
-            max_seek_ms = max_seek_ms.max(seek_start.elapsed().as_millis());
+            seek_times.push(seek_start.elapsed().as_millis());
             target = None;
             advanced = Instant::now();
         } else {
@@ -339,6 +435,9 @@ async fn read_stream() -> Result<()> {
             continue;
         }
         let signal = player.signal();
+        let first_clock_ms = first_clock_ms.expect("missing decoded clock");
+        let max_seek_ms = seek_times.iter().copied().max().unwrap_or_default();
+        println!("resolve_ms={resolve_ms} first_clock_ms={first_clock_ms} seeks_ms={seek_times:?}");
         println!(
             "fps={:?} display={:?} transfer={} first_drop={first_drop:?} steady_drops={steady_drops:?}",
             signal.fps, signal.display_hz, signal.transfer
@@ -353,6 +452,9 @@ async fn read_stream() -> Result<()> {
         assert_eq!(mismatch, 0);
         assert!(max_ms <= 50.0);
         assert_eq!(steady_drops, Some(0));
+        assert_eq!(seek_times.len(), 8);
+        assert!(first_clock_ms <= 2000, "startup exceeded 2s");
+        assert!(max_seek_ms <= 1000, "seek exceeded 1s");
         return player.control(Control::Stop);
     }
 }

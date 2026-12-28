@@ -4,11 +4,13 @@
 mod fn_progress_test;
 mod preview;
 mod progress;
+mod subtitle_choice;
 mod transport;
 mod updates;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -17,6 +19,8 @@ use std::{
     },
 };
 use tauri::{Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::oneshot;
 use waveflow_core::history::SavedTitle;
 use waveflow_core::library::{Indexed, Listing, read_art};
 use waveflow_core::subtitles::{
@@ -26,10 +30,10 @@ use waveflow_core::subtitles::{
 use waveflow_core::{
     Result,
     catalog::Catalog,
-    fn_quality::{self, Quality, Transcode},
+    fnos::playback::{self as fn_quality, Output, Quality, Transcode},
     player::{Chapter, Control, Player, Snapshot},
-    relay::Relay,
-    search::Hit,
+    relay::{Opening, Relay},
+    search::{Hit, LibraryHit},
     segments::Segment,
     sources::{Feature, Input, Item, Kind, Sidecar, Source, Target, Version, media},
 };
@@ -51,11 +55,33 @@ struct Desktop {
     startup: Mutex<Vec<String>>,
     catalog: Arc<Catalog>,
     directory_updates: Arc<tokio::sync::Mutex<()>>,
+    shelf_query: Mutex<Option<oneshot::Sender<()>>>,
+    season_batch: tokio::sync::watch::Sender<u64>,
+    season_requests: Mutex<HashSet<(u64, String)>>,
     surface: usize,
     generation: AtomicU64,
     scraping: AtomicU64,
-    scanning: AtomicU64,
+    scanning: tokio::sync::watch::Sender<u64>,
     session: Mutex<Session>,
+}
+
+impl Desktop {
+    /// 释放当前批次的发送端，让正在等待的进度读取立即退出。
+    fn cancel_shelf(&self) {
+        if let Ok(mut query) = self.shelf_query.lock() {
+            query.take();
+        }
+    }
+
+    /// 作废前次扫描，同时通知仍在等待 WebDAV 响应的任务退出。
+    fn advance_scan(&self) -> u64 {
+        let mut revision = 0;
+        self.scanning.send_modify(|current| {
+            *current += 1;
+            revision = *current;
+        });
+        revision
+    }
 }
 
 #[derive(Default)]
@@ -66,12 +92,13 @@ struct PublicSearch {
 
 #[derive(Default)]
 struct Session {
+    next: Option<NextMedia>,
     transport: Option<transport::Transport>,
     tracker: Option<progress::Tracker>,
     player: Option<Player>,
     relay: Option<Relay>,
     transcode: Option<Transcode>,
-    prepared_transcode: Option<Transcode>,
+    prepared_transcode: Option<(Transcode, Target)>,
     owner: Option<String>,
     media_key: String,
     preview: preview::Reader,
@@ -82,7 +109,16 @@ struct Session {
     remote_revision: u64,
     files: HashMap<usize, (i32, tempfile::NamedTempFile)>,
     external: HashMap<PathBuf, i32>,
-    subtitle_choice: u64,
+    subtitle_choice: subtitle_choice::SubtitleChoice,
+}
+
+struct NextMedia {
+    key: String,
+    version: Option<String>,
+    started: Instant,
+    result: oneshot::Receiver<Target>,
+    trigger: Option<oneshot::Sender<()>>,
+    opening: oneshot::Receiver<Opening>,
 }
 
 #[derive(Deserialize)]
@@ -216,6 +252,7 @@ async fn personal_shelf(state: State<'_, Desktop>) -> Result<Vec<SavedTitle>> {
 /// 清空本机片库观看记录，不影响收藏或远端历史。
 #[tauri::command]
 async fn clear_history(state: State<'_, Desktop>) -> Result<()> {
+    state.cancel_shelf();
     state.catalog.clear_history()
 }
 
@@ -223,6 +260,16 @@ async fn clear_history(state: State<'_, Desktop>) -> Result<()> {
 #[tauri::command]
 async fn save_title(state: State<'_, Desktop>, title: SavedTitle, remove: bool) -> Result<()> {
     state.catalog.save_title(title, remove)
+}
+
+/// 批量更新作品收藏，不改变任一文件的断点。
+#[tauri::command]
+async fn save_favorites(
+    state: State<'_, Desktop>,
+    titles: Vec<SavedTitle>,
+    remove: bool,
+) -> Result<()> {
+    state.catalog.save_favorites(titles, remove)
 }
 
 /// 独立读取历史版本进度，避免进入目录就为每部影片读取存储。
@@ -264,8 +311,9 @@ async fn remove_source(
 ) -> Result<()> {
     let mut session = state.session.lock().map_err(|_| "storage")?;
     let current = active_id.as_ref().is_none_or(|active| active == &id);
+    state.cancel_shelf();
     if current {
-        state.scanning.fetch_add(1, Ordering::SeqCst);
+        state.advance_scan();
         state.scraping.fetch_add(1, Ordering::SeqCst);
     }
     if current || session.owner.as_deref() == Some(&id) {
@@ -277,14 +325,79 @@ async fn remove_source(
     state.catalog.remove(&id)
 }
 
-/// 每次浏览都以来源 ID 校验归属，不在不同服务器间共享令牌。
+/// 人物作品按需读取，不触发文件扫描或覆盖真实目录快照。
 #[tauri::command]
-async fn browse(state: State<'_, Desktop>, id: String, key: String) -> Result<Arc<Vec<Item>>> {
-    state.scanning.fetch_add(1, Ordering::SeqCst);
+async fn person_titles(
+    state: State<'_, Desktop>,
+    id: String,
+    person: String,
+    director: bool,
+) -> Result<Vec<Item>> {
     let (source, secret) = state.catalog.get(&id)?;
-    let items = Arc::new(source.browse(&secret, &key).await?);
+    source.person_titles(&secret, &person, director).await
+}
+
+/// 开始新一轮检查或取消指定批次，过期取消不能中断之后发起的检查。
+#[tauri::command]
+fn season_batch(state: State<'_, Desktop>, cancel: Option<u64>) -> u64 {
+    let mut revision = 0;
+    state.season_batch.send_if_modified(|current| {
+        if cancel.is_some_and(|batch| batch != *current) {
+            return false;
+        }
+        *current += 1;
+        revision = *current;
+        true
+    });
+    revision
+}
+
+/// 批量检查仅访问季目录；限制并发、拦截窗口重载时的重复请求并响应取消。
+#[tauri::command]
+async fn browse(
+    state: State<'_, Desktop>,
+    id: String,
+    key: String,
+    batch: Option<u64>,
+) -> Result<Arc<Vec<Item>>> {
+    let (source, secret) = state.catalog.get(&id)?;
+    let items = if let Some(batch) = batch {
+        let mut check = state.season_batch.subscribe();
+        if !source.kind.is_media_server() || !key.starts_with("season:") {
+            return Err("invalid".into());
+        }
+        let request = (batch, key.clone());
+        {
+            let mut active = state.season_requests.lock().map_err(|_| "storage")?;
+            if batch == 0 || *check.borrow() != batch {
+                return Err("cancelled".into());
+            }
+            active.retain(|(revision, _)| *revision == batch);
+            if active.len() >= 2 || !active.insert(request.clone()) {
+                return Err("cancelled".into());
+            }
+        }
+        let result = tokio::select! {
+            biased;
+            _ = check.changed() => Err("cancelled".into()),
+            result = source.browse(&secret, &key) => result,
+        };
+        state
+            .season_requests
+            .lock()
+            .map_err(|_| "storage")?
+            .remove(&request);
+        result?
+    } else {
+        state.advance_scan();
+        source.browse(&secret, &key).await?
+    };
+    let items = Arc::new(items);
     let catalog = Arc::clone(&state.catalog);
     let update = state.directory_updates.clone().lock_owned().await;
+    if batch.is_some_and(|batch| *state.season_batch.borrow() != batch) {
+        return Err("cancelled".into());
+    }
     let directory = Arc::clone(&items);
     tauri::async_runtime::spawn_blocking(move || {
         let _ = catalog.remember_directory(&id, &key, &directory);
@@ -330,6 +443,23 @@ async fn item_details(
     source.item_details(&secret, &key).await
 }
 
+/// 片库按来源拉取账户进度，不创建播放会话，也不改写本机断点。
+#[tauri::command]
+async fn shelf_progress(
+    state: State<'_, Desktop>,
+    id: String,
+    keys: Vec<String>,
+) -> Result<Vec<Item>> {
+    let (signal, cancelled) = oneshot::channel();
+    *state.shelf_query.lock().map_err(|_| "storage")? = Some(signal);
+    let (source, secret) = state.catalog.get(&id)?;
+    tokio::select! {
+        biased;
+        _ = cancelled => Err("cancelled".into()),
+        result = source.shelf_progress(&secret, &keys) => result,
+    }
+}
+
 /// 只读取指定来源和版本的本机断点及更新时间。
 #[tauri::command]
 async fn saved_progress(
@@ -341,6 +471,16 @@ async fn saved_progress(
     state.catalog.saved_progress(&id, &key, version.as_deref())
 }
 
+/// 等待刚浏览的目录落盘后，在阻塞线程读取合并所需的本机目录。
+#[tauri::command]
+async fn movie_library(state: State<'_, Desktop>) -> Result<Vec<LibraryHit>> {
+    let catalog = Arc::clone(&state.catalog);
+    let _ready = state.directory_updates.lock().await;
+    tauri::async_runtime::spawn_blocking(move || catalog.movie_library())
+        .await
+        .map_err(|_| "storage")?
+}
+
 /// 搜索只运行在本机阻塞线程，不发送检索词到 NAS 或刮削服务。
 #[tauri::command]
 async fn search_titles(state: State<'_, Desktop>, term: String) -> Result<Vec<Hit>> {
@@ -349,6 +489,73 @@ async fn search_titles(state: State<'_, Desktop>, term: String) -> Result<Vec<Hi
     tauri::async_runtime::spawn_blocking(move || catalog.search_titles(&term))
         .await
         .map_err(|_| "storage")?
+}
+
+/// 只列出已经自选图片的作品，不暴露本机路径。
+#[tauri::command]
+async fn custom_art_keys(state: State<'_, Desktop>) -> Result<Vec<(String, String, bool)>> {
+    let catalog = Arc::clone(&state.catalog);
+    tauri::async_runtime::spawn_blocking(move || catalog.custom_art_keys())
+        .await
+        .map_err(|_| "storage")?
+}
+
+/// 生产环境只允许通过原生选择器指定图片，不接收前端传来的路径。
+fn pick_picture(window: &tauri::WebviewWindow) -> Result<Option<PathBuf>> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WAVEFLOW_E2E").is_some() {
+        return Ok(std::env::var_os("WAVEFLOW_E2E_ARTWORK").map(PathBuf::from));
+    }
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .add_filter("JPEG / PNG / WebP", &["jpg", "jpeg", "png", "webp"])
+        .blocking_pick_file()
+        .map(|file| file.into_path().map_err(|_| "invalid".into()))
+        .transpose()
+}
+
+/// 取消选择不影响旧图；撤销只移除引用。
+#[tauri::command]
+async fn change_art(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    id: String,
+    key: String,
+    wide: bool,
+    reset: bool,
+) -> Result<bool> {
+    let catalog = Arc::clone(&state.catalog);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = if reset {
+            None
+        } else {
+            let Some(path) = pick_picture(&window)? else {
+                return Ok(false);
+            };
+            Some(path)
+        };
+        catalog.set_custom_art(&id, &key, wide, path.as_deref())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "storage")?
+}
+
+/// 已绑定的作品直接从本机读图，不触发服务器登录或下载。
+#[tauri::command]
+async fn custom_art(
+    state: State<'_, Desktop>,
+    id: String,
+    key: String,
+    wide: bool,
+) -> Result<tauri::ipc::Response> {
+    let catalog = Arc::clone(&state.catalog);
+    let bytes = tauri::async_runtime::spawn_blocking(move || catalog.custom_art(&id, &key, wide))
+        .await
+        .map_err(|_| "storage")??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// 以二进制响应提供图片，避免编码为大型 JSON 或在 WebView 拼接令牌。
@@ -387,13 +594,17 @@ async fn artwork(
         return Err("missing".into());
     }
     let bytes = source.artwork(&secret, &key, wide, &tag).await?;
+    static WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    if bytes.len() > waveflow_core::search::MAX_CACHED_ARTWORK_BYTES || tag.is_empty() {
+        return Ok(tauri::ipc::Response::new(bytes));
+    }
+    let permit = WRITES.acquire().await.map_err(|_| "cancelled")?;
     let catalog = Arc::clone(&state.catalog);
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let _ = catalog.remember_artwork(&id, &key, wide, &tag, &bytes);
-        bytes
-    })
-    .await
-    .map_err(|_| "storage")?;
+    let image = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = catalog.remember_artwork(&id, &key, wide, &tag, &image);
+        drop(permit);
+    });
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -466,10 +677,10 @@ async fn indexed(state: State<'_, Desktop>, id: String) -> Result<Vec<Indexed>> 
         .map_err(|_| "storage")?
 }
 
-/// 用户暂停 WebDAV 扫描时不提交半成品，保留上次完整目录。
+/// 取消本地或 WebDAV 扫描，保留上次完整目录。
 #[tauri::command]
 fn scan_cancel(state: State<Desktop>) {
-    state.scanning.fetch_add(1, Ordering::SeqCst);
+    state.advance_scan();
 }
 
 /// 远端按目录读取并在播放或切源时取消。
@@ -478,26 +689,35 @@ async fn scan_dav(
     state: State<'_, Desktop>,
     id: String,
     progress: tauri::ipc::Channel<(usize, usize)>,
+    silent: Option<bool>,
 ) -> Result<Listing> {
-    let revision = state.scanning.fetch_add(1, Ordering::SeqCst) + 1;
-    state
-        .catalog
-        .scan_dav(
+    let revision = state.advance_scan();
+    let mut cancelled = state.scanning.subscribe();
+    if *cancelled.borrow() != revision {
+        return Err("cancelled".into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancelled.changed() => Err("cancelled".into()),
+        result = state.catalog.scan_dav(
             &id,
-            || state.scanning.load(Ordering::SeqCst) == revision,
-            |folders, videos| progress.send((folders, videos)).is_ok(),
-        )
-        .await
+            || *state.scanning.borrow() == revision,
+            |folders, videos| silent == Some(true) || progress.send((folders, videos)).is_ok(),
+        ) => result,
+    }
 }
 
 /// 文件系统遍历使用单独阻塞线程，不阻塞界面。
 #[tauri::command]
 async fn scan(state: State<'_, Desktop>, id: String) -> Result<Listing> {
-    state.scanning.fetch_add(1, Ordering::SeqCst);
+    let revision = state.advance_scan();
+    let scanning = state.scanning.subscribe();
     let catalog = Arc::clone(&state.catalog);
-    tauri::async_runtime::spawn_blocking(move || catalog.scan(&id))
-        .await
-        .map_err(|_| "storage")?
+    tauri::async_runtime::spawn_blocking(move || {
+        catalog.scan_while(&id, || *scanning.borrow() == revision)
+    })
+    .await
+    .map_err(|_| "storage")?
 }
 
 /// 首次进入片库时在隐藏的子窗口预热渲染器，不读取媒体，也不改变当前播放代次。
@@ -510,6 +730,102 @@ async fn prepare_player(state: State<'_, Desktop>) -> Result<()> {
     Ok(())
 }
 
+/// 仅在原生时钟确认本集结束后，允许当前连播队列发起一次有限预读。
+#[tauri::command]
+fn prime_next(state: State<'_, Desktop>, generation: u64, key: String) -> Result<()> {
+    let mut session = state.session.lock().map_err(|_| "storage")?;
+    if state.generation.load(Ordering::SeqCst) != generation
+        || !session
+            .player
+            .as_mut()
+            .is_some_and(|player| player.snapshot().ended)
+    {
+        return Err("cancelled".into());
+    }
+    let trigger = session
+        .next
+        .as_mut()
+        .filter(|entry| entry.key == key && entry.started.elapsed() < Duration::from_secs(60))
+        .and_then(|entry| entry.trigger.take())
+        .ok_or("cancelled")?;
+    trigger.send(()).map_err(|_| "cancelled".into())
+}
+
+/// 先交付播放信息，只有明确开启且进入连播倒计时才预读首段，不延迟手动切集。
+#[tauri::command]
+fn prefetch_next(
+    state: State<'_, Desktop>,
+    generation: u64,
+    key: Option<String>,
+    version: Option<String>,
+    preload: Option<bool>,
+) -> Result<()> {
+    let (mut sender, result) = oneshot::channel();
+    let (trigger, start) = oneshot::channel();
+    let (mut deliver, opening) = oneshot::channel();
+    let preload = preload.unwrap_or(false);
+    let (owner, key) = {
+        let mut session = state.session.lock().map_err(|_| "storage")?;
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err("cancelled".into());
+        }
+        session.next = None;
+        let Some(key) = key else {
+            return Ok(());
+        };
+        if !key.starts_with("video:") || key == session.media_key {
+            return Err("invalid".into());
+        }
+        let owner = session.owner.clone().ok_or("missing")?;
+        session.next = Some(NextMedia {
+            key: key.clone(),
+            version: version.clone(),
+            started: Instant::now(),
+            result,
+            trigger: preload.then_some(trigger),
+            opening,
+        });
+        (owner, key)
+    };
+    let catalog = Arc::clone(&state.catalog);
+    tauri::async_runtime::spawn(async move {
+        let (source, secret) = catalog.get(&owner)?;
+        if !matches!(source.kind, Kind::Fn | Kind::Emby | Kind::Jellyfin) {
+            return Err("invalid".into());
+        }
+        let target = tokio::select! {
+            biased;
+            _ = sender.closed() => Err("cancelled".into()),
+            _ = tokio::time::sleep(Duration::from_secs(4)) => Err("network".into()),
+            target = source.resolve(&secret, &key, version.as_deref()) => target,
+        }?;
+        let request = match &target {
+            Target::Network(request, _, _) if preload => request.try_clone(),
+            _ => None,
+        };
+        sender.send(target).map_err(|_| "cancelled")?;
+        if let Some(request) = request {
+            tokio::select! {
+                biased;
+                _ = deliver.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
+                result = start => result.map_err(|_| "cancelled")?,
+            }
+            tokio::select! {
+                biased;
+                _ = deliver.closed() => return Ok(()),
+                bytes = Opening::read(request) => {
+                    if let Some(bytes) = bytes {
+                        let _ = deliver.send(bytes);
+                    }
+                }
+            }
+        }
+        Ok::<(), String>(())
+    });
+    Ok(())
+}
+
 /// 解析文件或受控的网络流，丢弃被之后的选片、停止操作取代的请求。
 #[tauri::command]
 async fn play(
@@ -518,13 +834,14 @@ async fn play(
     key: String,
     version: Option<String>,
     hold: Option<bool>,
-    prepared_for: Option<u64>,
+    prepared_for: Option<(u64, Quality)>,
 ) -> Result<(u64, Vec<Version>, bool)> {
-    state.scanning.fetch_add(1, Ordering::SeqCst);
+    state.cancel_shelf();
+    state.advance_scan();
     state.scraping.fetch_add(1, Ordering::SeqCst);
-    let (current, transcode) = {
+    let (current, transcode, next, opening) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
-        let prepared = if let Some(previous) = prepared_for {
+        let prepared = if let Some((previous, quality)) = prepared_for {
             if previous != state.generation.load(Ordering::SeqCst)
                 || session.owner != id
                 || session.media_key != key
@@ -532,20 +849,43 @@ async fn play(
             {
                 return Err("cancelled".into());
             }
-            Some(session.prepared_transcode.take().ok_or("cancelled")?)
+            if !session
+                .prepared_transcode
+                .as_ref()
+                .is_some_and(|(stream, _)| stream.matches(&quality))
+            {
+                return Err("cancelled".into());
+            }
+            session.prepared_transcode.take()
         } else {
             None
         };
         let current = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let next = session
+            .next
+            .take()
+            .filter(|entry| {
+                session.owner == id
+                    && entry.key == key
+                    && entry.version == version
+                    && entry.started.elapsed() < Duration::from_secs(60)
+            })
+            .map(|mut entry| (entry.result.try_recv().ok(), entry.opening.try_recv().ok()))
+            .unwrap_or_default();
         session.stop()?;
-        (current, prepared)
+        match prepared {
+            Some((stream, target)) => (current, Some(stream), Some(target), None),
+            None => (current, None, next.0, next.1),
+        }
     };
-    let target = match &id {
-        Some(source_id) => {
+    let prefetched = next.is_some();
+    let target = match (&id, next) {
+        (_, Some(target)) => target,
+        (Some(source_id), None) => {
             let (source, secret) = state.catalog.get(source_id)?;
             source.resolve(&secret, &key, version.as_deref()).await?
         }
-        None => {
+        (None, None) => {
             let path = Path::new(&key);
             if !path.is_absolute() || !media(path) || !path.is_file() {
                 return Err("missing".into());
@@ -559,7 +899,11 @@ async fn play(
             if let Some(stream) = &transcode {
                 (stream.address.clone(), None, sidecars, versions)
             } else {
-                let relay = Relay::start(*request).await?;
+                let relay = if prefetched {
+                    Relay::with_opening(*request, opening).await?
+                } else {
+                    Relay::start(*request).await?
+                };
                 (relay.address.clone(), Some(relay), sidecars, versions)
             }
         }
@@ -615,14 +959,54 @@ async fn prepare_quality(
     state: State<'_, Desktop>,
     generation: u64,
     quality: Quality,
+    stereo: bool,
+    sdr: bool,
 ) -> Result<()> {
     let (source, secret, key) = quality_context(&state, generation)?;
-    let stream = fn_quality::start(&source, &secret, &key, &quality).await?;
+    if source.kind != Kind::Fn {
+        return Err("invalid".into());
+    }
+    let version = {
+        let session = state.session.lock().map_err(|_| "storage")?;
+        if generation != state.generation.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        session.version.clone().ok_or("missing")?
+    };
+    let target = source.resolve(&secret, &key, Some(&version)).await?;
+    if !matches!(&target, Target::Network(_, _, versions) if versions.iter().any(|entry|entry.active && entry.id==version))
+    {
+        return Err("missing".into());
+    }
+    let (current, seconds, output) = {
+        let mut session = state.session.lock().map_err(|_| "storage")?;
+        if generation != state.generation.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let player = session.player.as_mut().ok_or("playback")?;
+        let snap = player.snapshot();
+        if !snap.loaded || snap.failed || snap.seeking || !snap.position.is_finite() {
+            return Err("playback".into());
+        }
+        let map_hdr = sdr && matches!(player.signal().transfer.as_str(), "pq" | "hlg");
+        let output = Output::from_snapshot(&snap, stereo, map_hdr);
+        (
+            session.transcode.clone(),
+            snap.position.max(0.0) as u64,
+            output,
+        )
+    };
+    let stream = match current {
+        Some(active) => {
+            fn_quality::change(&source, &secret, &key, &active, &quality, seconds).await?
+        }
+        None => fn_quality::start(&source, &secret, &key, &quality, seconds, &output).await?,
+    };
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
-    session.prepared_transcode = Some(stream);
+    session.prepared_transcode = Some((stream, target));
     Ok(())
 }
 
@@ -701,13 +1085,11 @@ async fn source_subtitle_apply(
 ) -> Result<i32> {
     let (owner, sidecar, choice) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
-        if generation != state.generation.load(Ordering::SeqCst)
-            || (automatic && session.subtitle_choice > 0)
-        {
+        if generation != state.generation.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
         let sidecar = session.sidecars.get(index).ok_or("invalid")?.clone();
-        session.subtitle_choice += 1;
+        let choice = session.subtitle_choice.begin(automatic)?;
         if let Some(&(track, _)) = session.files.get(&index) {
             session
                 .player
@@ -716,16 +1098,14 @@ async fn source_subtitle_apply(
                 .control(Control::Subtitle(track))?;
             return Ok(track);
         }
-        (
-            session.owner.clone().ok_or("missing")?,
-            sidecar,
-            session.subtitle_choice,
-        )
+        (session.owner.clone().ok_or("missing")?, sidecar, choice)
     };
     let (source, secret) = state.catalog.get(&owner)?;
     let file = source.materialize(&secret, &sidecar).await?;
     let mut session = state.session.lock().map_err(|_| "storage")?;
-    if generation != state.generation.load(Ordering::SeqCst) || choice != session.subtitle_choice {
+    if generation != state.generation.load(Ordering::SeqCst)
+        || !session.subtitle_choice.current(choice)
+    {
         return Err("cancelled".into());
     }
     let track = session.player.as_mut().ok_or("playback")?.attach_named(
@@ -793,7 +1173,7 @@ async fn original_title(state: State<'_, Desktop>, generation: u64) -> Result<St
 fn cancel_auto_subtitle(state: State<'_, Desktop>, generation: u64) -> Result<()> {
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation == state.generation.load(Ordering::SeqCst) {
-        session.subtitle_choice += 1;
+        session.subtitle_choice.cancel_auto();
     }
     Ok(())
 }
@@ -817,7 +1197,12 @@ async fn public_subtitles(
         search.revision += 1;
         search.revision
     };
-    let (title, entries) = search_public(provider, &query, episode).await?;
+    let (title, entries) = tokio::time::timeout(
+        Duration::from_secs(12),
+        search_public(provider, &query, episode),
+    )
+    .await
+    .map_err(|_| "network")??;
     let mut session = state.session.lock().map_err(|_| "storage")?;
     let search = session.online.get_mut(&provider).ok_or("cancelled")?;
     if generation != state.generation.load(Ordering::SeqCst) || search.revision != revision {
@@ -874,7 +1259,7 @@ async fn subtitle_apply(
     cached_only: Option<bool>,
     automatic: Option<bool>,
     provider: Option<String>,
-) -> Result<u64> {
+) -> Result<(u64, i32)> {
     let remote = provider.as_deref() == Some("remote");
     let public = match provider.as_deref() {
         Some("open") => Some(PublicProvider::Open),
@@ -885,9 +1270,7 @@ async fn subtitle_apply(
     let restore = cached_only == Some(true);
     let (choice, candidate, server) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
-        if generation != state.generation.load(Ordering::SeqCst)
-            || ((restore || automatic == Some(true)) && session.subtitle_choice > 0)
-        {
+        if generation != state.generation.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
         let candidate = if let Some(provider) = public
@@ -912,8 +1295,10 @@ async fn subtitle_apply(
         } else {
             None
         };
-        session.subtitle_choice += 1;
-        (session.subtitle_choice, candidate, server)
+        let choice = session
+            .subtitle_choice
+            .begin(restore || automatic == Some(true))?;
+        (choice, candidate, server)
     };
     let mut applied_id = id;
     let file = match (server, candidate, public, restore) {
@@ -930,40 +1315,107 @@ async fn subtitle_apply(
         _ => return Err("invalid".into()),
     };
     let mut session = state.session.lock().map_err(|_| "storage")?;
-    if generation != state.generation.load(Ordering::SeqCst) || session.subtitle_choice != choice {
+    if generation != state.generation.load(Ordering::SeqCst)
+        || !session.subtitle_choice.current(choice)
+    {
         return Err("cancelled".into());
     }
-    session.select_file(&file, &name)?;
-    Ok(applied_id)
+    let track = session.select_file(&file, &name)?;
+    Ok((applied_id, track))
 }
 
 impl Session {
-    /// 停止当前媒体并清空所有来源数据，只保留绑定同一原生窗口的空闲引擎。
-    fn stop(&mut self) -> Result<()> {
-        let mut previous = std::mem::take(self);
+    /// 停止前只采样一次，同时提供给本机和服务器，不等待下一轮界面轮询。
+    fn stop(&mut self) -> Result<Option<progress::Clock>> {
+        let previous = std::mem::take(self);
         let Some(mut player) = previous.player else {
-            return Ok(());
+            return Ok(None);
         };
+        let mut clock = None;
         if !previous.media_key.is_empty() {
-            if let Some(tracker) = previous.tracker.as_mut() {
-                tracker.finish(&player.snapshot());
+            let mut status = player.snapshot();
+            status.network = previous.relay.is_some() || previous.transcode.is_some();
+            status.stale_opening = previous.relay.as_ref().is_some_and(Relay::stale_opening);
+            clock = progress::Clock::sample(&status);
+            if let Some(mut tracker) = previous.tracker {
+                if status.stale_opening {
+                    tracker.retire();
+                } else {
+                    tracker.finish(&status);
+                }
             }
             player.control(Control::Stop)?;
         }
         self.player = Some(player);
-        Ok(())
+        Ok(clock)
     }
 
     /// 同一会话反复选择本地或已缓存的字幕时只切换轨道，不重复挂载。
-    fn select_file(&mut self, file: &Path, title: &str) -> Result<()> {
+    fn select_file(&mut self, file: &Path, title: &str) -> Result<i32> {
         let player = self.player.as_mut().ok_or("playback")?;
         if let Some(&track) = self.external.get(file) {
-            return player.control(Control::Subtitle(track));
+            player.control(Control::Subtitle(track))?;
+            return Ok(track);
         }
         let track = player.attach_named(file.to_str().ok_or("invalid")?, title, "")?;
         self.external.insert(file.to_owned(), track);
-        Ok(())
+        Ok(track)
     }
+}
+
+/// 图片目录和唯一文件名由原生端决定，不允许页面传入写入路径；失败清理空文件。
+#[tauri::command]
+async fn capture_frame(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    generation: u64,
+) -> Result<()> {
+    let folder = if cfg!(debug_assertions) && std::env::var_os("WAVEFLOW_E2E").is_some() {
+        std::env::temp_dir().join(format!("WaveFlow-test-{}", std::process::id()))
+    } else {
+        app.path().picture_dir().map_err(|_| "storage")?
+    }
+    .join("WaveFlow");
+    std::fs::create_dir_all(&folder).map_err(|_| "storage")?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "storage")?
+        .as_millis();
+    let path = tempfile::Builder::new()
+        .prefix(&format!("WaveFlow-{stamp}-"))
+        .suffix(".jpg")
+        .tempfile_in(folder)
+        .map_err(|_| "storage")?
+        .into_temp_path();
+    {
+        let session = state.session.lock().map_err(|_| "storage")?;
+        if generation != state.generation.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        session
+            .player
+            .as_ref()
+            .ok_or("playback")?
+            .export_frame(&path)?;
+    }
+    if std::fs::metadata(&path).map_err(|_| "storage")?.len() == 0 {
+        return Err("storage".into());
+    }
+    path.keep().map_err(|_| "storage")?;
+    Ok(())
+}
+
+/// 断流后撤销过期进度，重新打开前不再向服务器提交旧会话的停止位置。
+#[tauri::command]
+fn retire_progress(state: State<'_, Desktop>, generation: u64) -> Result<()> {
+    let mut session = state.session.lock().map_err(|_| "storage")?;
+    if generation != state.generation.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    if let Some(tracker) = session.tracker.take() {
+        tracker.retire();
+    }
+    Ok(())
 }
 
 /// 所有控制动作由 Rust 白名单校验，停止时清理流和媒体状态。
@@ -972,7 +1424,7 @@ async fn control(
     state: State<'_, Desktop>,
     action: Control,
     generation: Option<u64>,
-) -> Result<()> {
+) -> Result<Option<progress::Clock>> {
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation.is_some_and(|id| id != state.generation.load(Ordering::SeqCst)) {
         return Err("cancelled".into());
@@ -982,14 +1434,20 @@ async fn control(
         return session.stop();
     }
     if matches!(action, Control::Subtitle(_)) {
-        session.subtitle_choice += 1;
+        session.subtitle_choice.begin(false)?;
     }
-    session.player.as_mut().ok_or("playback")?.control(action)
+    session.player.as_mut().ok_or("playback")?.control(action)?;
+    Ok(None)
 }
 
 /// 仅从用户选取的本地字幕文件挂载轨道。
 #[tauri::command]
-async fn attach(state: State<'_, Desktop>, path: String, generation: Option<u64>) -> Result<()> {
+async fn attach(
+    state: State<'_, Desktop>,
+    path: String,
+    generation: Option<u64>,
+    restore: Option<bool>,
+) -> Result<i32> {
     let file = Path::new(&path);
     let ext = file
         .extension()
@@ -1006,11 +1464,11 @@ async fn attach(state: State<'_, Desktop>, path: String, generation: Option<u64>
     if generation.is_some_and(|id| id != state.generation.load(Ordering::SeqCst)) {
         return Err("cancelled".into());
     }
-    session.subtitle_choice += 1;
     let name = file
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("invalid")?;
+    session.subtitle_choice.begin(restore == Some(true))?;
     session.select_file(file, name)
 }
 
@@ -1060,6 +1518,11 @@ async fn snapshot(
             status
         })
         .unwrap_or_default();
+    status.network = session.relay.is_some() || session.transcode.is_some();
+    if session.relay.as_ref().is_some_and(Relay::stale_opening) {
+        status.stale_opening = true;
+        return Ok(status);
+    }
     if let Some(signal) = status.signal.as_mut() {
         signal.transcoding = session.transcode.is_some();
         signal.network |= session.relay.is_some() || signal.transcoding;
@@ -1084,8 +1547,10 @@ fn main() {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
                 && let Some(state) = webview.try_state::<Desktop>()
             {
-                state.scanning.fetch_add(1, Ordering::SeqCst);
+                state.cancel_shelf();
+                state.advance_scan();
                 state.scraping.fetch_add(1, Ordering::SeqCst);
+                season_batch(state.clone(), None);
                 state.generation.fetch_add(1, Ordering::SeqCst);
                 unsafe { ShowWindow(state.surface as HWND, SW_HIDE) };
                 if let Ok(mut session) = state.session.lock() {
@@ -1099,6 +1564,9 @@ fn main() {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. })
                 && let Some(state) = window.try_state::<Desktop>()
             {
+                state.cancel_shelf();
+                state.advance_scan();
+                season_batch(state.clone(), None);
                 state.generation.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut session) = state.session.lock() {
                     let _ = session.stop();
@@ -1135,10 +1603,13 @@ fn main() {
                 reports: progress::Queue::new(Arc::clone(&catalog)),
                 catalog,
                 directory_updates: Arc::default(),
+                shelf_query: Mutex::default(),
+                season_batch: tokio::sync::watch::channel(0).0,
+                season_requests: Mutex::default(),
                 surface,
                 generation: AtomicU64::new(0),
                 scraping: AtomicU64::new(0),
-                scanning: AtomicU64::new(0),
+                scanning: tokio::sync::watch::channel(0).0,
                 session: Mutex::new(Session::default()),
             });
             Ok(())
@@ -1153,8 +1624,12 @@ fn main() {
             personal_shelf,
             clear_history,
             save_title,
+            save_favorites,
             position,
             item_details,
+            shelf_progress,
+            person_titles,
+            season_batch,
             series_depth,
             saved_progress,
             metadata_status,
@@ -1166,6 +1641,9 @@ fn main() {
             media_segments,
             source_subtitle_apply,
             artwork,
+            custom_art_keys,
+            change_art,
+            custom_art,
             indexed,
             scan,
             scan_cancel,
@@ -1187,9 +1665,14 @@ fn main() {
             browse,
             directory_snapshot,
             search_titles,
+            movie_library,
             play,
             quality_choices,
             prepare_quality,
+            prefetch_next,
+            prime_next,
+            retire_progress,
+            capture_frame,
             control,
             attach,
             preview::preview_frame,
