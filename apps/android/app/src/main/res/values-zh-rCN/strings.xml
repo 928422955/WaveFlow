@@ -172,7 +172,6 @@
     <string name="cache_cleared">已清理 %1$s</string>
     <string name="cache_failed">部分缓存未能清理</string>
     <string name="cache_safe">不会删除已下载的影片、封面和字幕</string>
-    <string name="stream_original">在线播放</string>
     <string name="play_edition">播放版本</string>
     <string name="cellular_play">使用流量播放？</string>
     <string name="stream_stopped">播放中断，请返回重试</string>
@@ -195,6 +194,7 @@
     <string name="file_size">文件大小</string>
     <string name="caption_search">搜索字幕</string>
     <string name="caption_results">查看结果</string>
+    <string name="caption_hide">收起结果</string>
     <string name="caption_all">全部</string>
     <string name="caption_simple">简体</string>
     <string name="caption_traditional">繁体</string>

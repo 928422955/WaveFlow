@@ -100,7 +100,7 @@ internal fun SubtitlePicker(session: SubtitleSession, tracks: @Composable () -> 
         }
         val action = when {
             session.pending != null -> R.string.cancel
-            session.browsing -> R.string.back
+            session.browsing -> R.string.caption_hide
             !session.results.isNullOrEmpty() -> R.string.caption_results
             else -> R.string.caption_search
         }
@@ -175,8 +175,7 @@ private fun SubtitleResults(session: SubtitleSession) {
             items(visible, key = { it.url.toString() }) { match ->
                 val current = session.applying == match
                 val language = match.languageLabel()?.let { stringResource(it) } ?: match.language
-                val subtitle = listOf(language, match.format.uppercase(),
-                    if (match.seconds > 0) { clock(match.seconds) } else { "" }).filter { it.isNotBlank() }.joinToString("   ·   ")
+                val subtitle = listOf(language, match.format.uppercase()).filter { it.isNotBlank() }.joinToString("  ·  ")
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = session.pending == null, role = Role.Button,
@@ -197,7 +196,7 @@ private fun SubtitleResults(session: SubtitleSession) {
                         current && session.pending != null ->
                             CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
                         current && error != null -> Text(stringResource(R.string.retry), color = Orange, fontSize = 14.sp)
-                        else -> Text(stringResource(R.string.caption_use), color = Orange, fontSize = 14.sp)
+                        match.seconds > 0 -> Text(clock(match.seconds), color = Muted, fontSize = 13.sp)
                     }
                 }
             }

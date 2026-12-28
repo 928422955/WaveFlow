@@ -172,7 +172,6 @@
     <string name="cache_cleared">Cleared %1$s</string>
     <string name="cache_failed">Some files could not be cleared</string>
     <string name="cache_safe">Keeps downloaded videos, artwork and subtitles</string>
-    <string name="stream_original">Play online</string>
     <string name="play_edition">Playback version</string>
     <string name="cellular_play">Play using mobile data?</string>
     <string name="stream_stopped">Playback interrupted. Go back and retry.</string>
@@ -195,6 +194,7 @@
     <string name="file_size">Size</string>
     <string name="caption_search">Find subtitles</string>
     <string name="caption_results">Results</string>
+    <string name="caption_hide">Hide results</string>
     <string name="caption_all">All</string>
     <string name="caption_simple">Simplified</string>
     <string name="caption_traditional">Traditional</string>

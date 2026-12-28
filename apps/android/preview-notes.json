@@ -2,21 +2,21 @@
   "zh": [
     "首页先显示上次的续播和海报，再后台刷新。服务器可在「我的」或「＋」管理",
     "电影详情新增全幅剧照和吸顶片名，可展开简介、查看演职人员，切换原片时同步显示对应音轨和字幕",
-    "选集和下载面板可下滑收起，也可轻点面板外返回",
+    "播放控制栏避开挖孔和手势区，左上角返回，右下角切换横竖屏，画幅和媒体信息移到顶部",
     "在 CC 里一键搜索字幕，按语言筛选，点选直接使用。换字幕时可回到上次结果",
     "剧集详情新增横向分集预览、演职人员和下载选集，浏览其他集不改变续播位置"
   ],
   "zh-Hant": [
     "首頁先顯示上次的續播和海報，再於背景更新。可從「我的」或「＋」管理伺服器",
     "電影詳情新增全幅劇照，捲動時片名保留在頂端。可展開簡介、查看演職人員和不同版本的音軌與字幕",
-    "選集和下載面板可下滑收起，也可輕點面板外返回",
+    "播放控制列避開相機開孔和手勢區，左上角返回，右下角切換橫直向，畫面比例和媒體資訊移到頂端",
     "在 CC 裡一鍵搜尋字幕，依語言篩選，點選直接使用。更換字幕時可回到上次結果",
     "影集詳情新增橫向分集預覽、演職人員和下載選集，瀏覽其他集不改變續播位置"
   ],
   "en": [
     "Home shows saved titles and posters before refreshing. Manage servers from your profile or the + button.",
     "Movie details now feature full-width art, a pinned title, cast, and audio and subtitles for each version.",
-    "Swipe down or tap outside to close episode and download sheets.",
+    "Player controls avoid cutouts and gesture areas. Switch orientation at bottom right and adjust framing at the top.",
     "Search from CC in one tap, filter by language, and pick a subtitle. Reopen your results to try another.",
     "Browse stills, cast and episode details. Preview or select downloads without changing what you resume."
   ]

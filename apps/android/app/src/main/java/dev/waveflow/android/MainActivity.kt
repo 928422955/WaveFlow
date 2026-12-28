@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
     private val videos get() = app.videos
     private var player by mutableStateOf<LocalPlayer?>(null)
     private var openTracks = false
+    private var previousRotationAnimation: Int? = null
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
     private var startingPlayer by mutableStateOf(false)
@@ -232,6 +233,12 @@ class MainActivity : ComponentActivity() {
                 player = pending
                 pending = null
                 videoName = title
+                if (previousRotationAnimation == null) {
+                    previousRotationAnimation = window.attributes.rotationAnimation
+                    window.attributes = window.attributes.apply {
+                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
+                    }
+                }
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 WindowCompat.getInsetsController(window, window.decorView).apply {
                     systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -315,6 +322,10 @@ class MainActivity : ComponentActivity() {
             show(WindowInsetsCompat.Type.systemBars())
         }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        previousRotationAnimation?.let { previous ->
+            window.attributes = window.attributes.apply { rotationAnimation = previous }
+            previousRotationAnimation = null
+        }
     }
 
     /** 应用不可见时不继续播放声音。 */
