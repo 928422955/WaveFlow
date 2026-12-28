@@ -478,8 +478,8 @@ class FnDownloadTest {
         val streams = AtomicInteger()
         val title = "Offline sample ${System.nanoTime() % 100000}"
         val original = """{"Id":"film","Type":"Movie","MediaSources":[
-            {"Id":"hd","Name":"HD","Size":${bytes.size}},
-            {"Id":"large","Name":"Large","Size":9000000000000000}
+            {"Id":"hd","Name":"HD","Container":"mp4","Size":${bytes.size}},
+            {"Id":"large","Name":"Large","Container":"mkv","Size":9000000000000000}
         ]}"""
         service.dispatcher = object : Dispatcher() {
             /** 模拟版本变化返回整片，只有新下载的后续请求允许正确续传。 */
@@ -560,6 +560,13 @@ class FnDownloadTest {
             screen.onNodeWithText("drAMA 2024").assertExists()
             click(title)
             screen.waitUntil(8_000) { screen.onAllNodesWithText("Film overview").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(beforeSearch + 2, service.requestCount)
+            screen.onNodeWithTag("movie-play").assertExists()
+            screen.onNodeWithText("MP4").assertExists()
+            screen.onNodeWithContentDescription(context.getString(R.string.play_edition)).performClick()
+            click("#2 Large")
+            screen.onNodeWithText("MKV").assertExists()
+            screen.onNodeWithText("MP4").assertDoesNotExist()
             assertEquals(beforeSearch + 2, service.requestCount)
             screen.onNodeWithContentDescription(context.getString(R.string.originals)).performClick()
             screen.waitUntil(10_000) { screen.onAllNodesWithText("#2 Large").fetchSemanticsNodes().isNotEmpty() }

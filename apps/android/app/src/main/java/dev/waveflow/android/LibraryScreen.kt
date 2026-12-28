@@ -239,7 +239,7 @@ internal fun LibraryScreen(
                     initialState == Page.DOWNLOADS || (initialState == Page.STORAGE && targetState == Page.LIBRARY) ->
                         (fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 8 })
                             .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 4 })
-                    targetState == Page.DETAIL ->
+                    targetState == Page.DETAIL || (targetState == Page.BROWSE && source.openingTitle?.entry?.folder == false) ->
                         (fadeIn(tween(190)) + scaleIn(tween(270), initialScale = 0.93f))
                             .togetherWith(fadeOut(tween(130)) + scaleOut(tween(220), targetScale = 1.04f))
                     targetState == Page.LIBRARY ->
@@ -326,8 +326,10 @@ internal fun LibraryScreen(
                                             val remote = when (group) {
                                                 LibraryGroup.ALL -> (source.catalog.section("Movie") + source.catalog.section("Series"))
                                                     .filter { source.homeCopy(it) == null }
-                                                LibraryGroup.FAVORITES -> source.catalog.feeds.flatMap { it.sections["Series"].orEmpty() }
-                                                    .filter { source.favoriteShow(it.entry.key, it.feed.id) }
+                                                LibraryGroup.FAVORITES -> source.catalog.feeds.flatMap {
+                                                    it.sections["Series"].orEmpty() + it.sections["Movie"].orEmpty()
+                                                }
+                                                    .filter { source.favoriteTitle(it.entry.key, it.feed.id) }
                                                 else -> emptyList()
                                             }
                                             val titles = if (byName) {

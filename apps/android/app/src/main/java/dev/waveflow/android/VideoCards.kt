@@ -3,7 +3,6 @@ package dev.waveflow.android
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.annotation.StringRes
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateDpAsState
@@ -25,10 +24,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -36,13 +33,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -59,7 +54,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -477,106 +471,64 @@ internal fun VideoDetails(
     remove: (Video) -> Unit,
     back: () -> Unit,
 ) {
-    var confirm by rememberSaveable { mutableStateOf(false) }
-    val scroll = rememberScrollState()
-    Column(
-        Modifier.fillMaxSize().verticalScroll(scroll).navigationBarsPadding(),
-    ) {
-        Box(Modifier.fillMaxWidth().height(340.dp).clipToBounds()) {
-            Artwork(video, Modifier.fillMaxSize().graphicsLayer { translationY = scroll.value * 0.35f })
-            val shade = Brush.verticalGradient(
-                0f to Ink.copy(alpha = 0.52f), 0.34f to Color.Transparent, 0.82f to Ink.copy(alpha = 0.85f), 1f to Ink,
-            )
-            Box(Modifier.fillMaxSize().background(shade))
-            Box(Modifier.statusBarsPadding().padding(12.dp)) { RoundIcon(R.drawable.ic_back, R.string.back, click = back) }
-            Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 12.dp)) {
-                Text(video.title, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp, lineHeight = 35.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                if (video.info.summary.isNotEmpty()) {
-                    Text(video.info.summary, Modifier.padding(top = 6.dp), Muted, fontSize = 14.sp, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(video.subtitle(), color = Muted, fontSize = 14.sp)
-            Progress(video, Modifier.padding(start = 14.dp).weight(1f))
-        }
-        val action = when {
-            video.position > 0 -> R.string.resume
-            video.played > 0 -> R.string.replay
-            else -> R.string.play
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    var confirm by rememberSaveable(video.uri) { mutableStateOf(false) }
+    key(video.uri) {
+        MoviePage(
+            title = video.title, summary = video.info.summary, overview = video.info.overview,
+            library = stringResource(if (video.downloaded) { R.string.downloaded } else { R.string.on_device }),
+            duration = video.duration, position = video.position, finished = video.played > 0 && video.position == 0,
+            back = back, play = { play(video) }, artwork = { Artwork(video, it) },
+            actions = {
+                MovieFavorite(video.favorite) { favorite(video) }
+                val removable = !video.downloaded || (!source.running && !source.restoring && !source.fetchingCaptions && !source.removing)
+                MovieAction(R.drawable.ic_trash, R.string.remove, removable) { confirm = true }
+            },
         ) {
-            Button(
-                onClick = { play(video) },
-                modifier = Modifier.weight(1f).height(50.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Ink),
-            ) {
-                Icon(painterResource(R.drawable.ic_play), null, Modifier.size(16.dp))
-                Text(stringResource(action), Modifier.padding(start = 8.dp), fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (failed) {
+                Text(stringResource(R.string.cannot_open), Modifier.padding(18.dp), MaterialTheme.colorScheme.error)
             }
-            AnimatedContent(video.favorite, label = "favorite") { saved ->
-                if (saved) {
-                    RoundIcon(R.drawable.ic_starred, R.string.unfavorite) { favorite(video) }
-                } else {
-                    RoundIcon(R.drawable.ic_heart, R.string.favorite) { favorite(video) }
+            video.episode?.let { episode ->
+                val copies = remember(videos, episode.season) {
+                    videos.filter { it.episode?.season == episode.season }.sortedBy { it.episode?.number }
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(episode.label, Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
+                }
+                LazyRow(contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(copies, key = { it.uri.toString() }) { entry ->
+                        val selected = video.uri == entry.uri
+                        Text(
+                            "#${entry.episode?.number}  ${entry.title}",
+                            Modifier.clip(CircleShape).background(if (selected) { Orange } else { Panel })
+                                .clickable { show(entry) }.padding(horizontal = 16.dp, vertical = 14.dp),
+                            color = if (selected) { Ink } else { Color.White },
+                        )
+                    }
                 }
             }
-            val removable = !video.downloaded || (!source.running && !source.restoring && !source.fetchingCaptions && !source.removing)
-            RoundIcon(R.drawable.ic_trash, R.string.remove, removable) { confirm = true }
-        }
-        if (failed) {
-            Text(stringResource(R.string.cannot_open), Modifier.padding(18.dp), MaterialTheme.colorScheme.error)
-        }
-        video.episode?.let { episode ->
-            val copies = remember(videos, episode.season) {
-                videos.filter { it.episode?.season == episode.season }.sortedBy { it.episode?.number }
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(episode.label, Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
-                Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
-            }
-            LazyRow(contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(copies, key = { it.uri.toString() }) { entry ->
-                    val selected = video.uri == entry.uri
-                    Text(
-                        "#${entry.episode?.number}  ${entry.title}",
-                        Modifier.clip(CircleShape).background(if (selected) { Orange } else { Panel })
-                            .clickable { show(entry) }.padding(horizontal = 16.dp, vertical = 14.dp),
-                        color = if (selected) { Ink } else { Color.White },
-                    )
+            if (video.downloaded) {
+                val check by produceState<CopyCheck?>(null, video.uri, source.captionStatus) {
+                    value = null
+                    value = source.inspectCopies(listOf(video))[video.uri]
+                }
+                check?.takeIf { it.issue != null || it.tracks > 0 }?.let {
+                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
                 }
             }
-        }
-        if (video.downloaded) {
-            val check by produceState<CopyCheck?>(null, video.uri, source.captionStatus) {
-                value = null
-                value = source.inspectCopies(listOf(video))[video.uri]
-            }
-            check?.takeIf { it.issue != null || it.tracks > 0 }?.let {
-                Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
-            }
-        }
-        if (video.downloaded && !source.offline) {
-            if (source.canFetchCaptions(video)) {
-                TextButton(
-                    onClick = { source.fetchCaptions(video) }, modifier = Modifier.padding(start = 8.dp),
-                    enabled = !source.fetchingCaptions && !source.removing && !source.restoring,
-                ) { Text(stringResource(R.string.fetch_subtitles)) }
-                source.captionStatus?.takeIf { it.uri == video.uri }?.let {
-                    Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted)
+            if (video.downloaded && !source.offline) {
+                if (source.canFetchCaptions(video)) {
+                    TextButton(
+                        onClick = { source.fetchCaptions(video) }, modifier = Modifier.padding(start = 8.dp),
+                        enabled = !source.fetchingCaptions && !source.removing && !source.restoring,
+                    ) { Text(stringResource(R.string.fetch_subtitles)) }
+                    source.captionStatus?.takeIf { it.uri == video.uri }?.let {
+                        Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted)
+                    }
                 }
             }
-        }
-        if (video.info.overview.isNotBlank()) {
-            Text(video.info.overview, Modifier.fillMaxWidth().padding(20.dp), Muted, lineHeight = 24.sp)
+            MovieFacts(video.bytes, listOf(R.string.resolution to video.resolution))
         }
     }
     if (confirm) {

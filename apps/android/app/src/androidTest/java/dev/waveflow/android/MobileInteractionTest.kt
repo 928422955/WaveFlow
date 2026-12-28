@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
@@ -52,6 +53,26 @@ class MobileInteractionTest {
         return screen.runOnUiThread {
             lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().single()
         }
+    }
+
+    /** 仅在授权真机上只读打开电影，核对原片和下半页，不发起播放、下载或收藏。 */
+    @Test
+    fun liveMovieDetail() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveMovie") == "true")
+        val app = activity().application as WaveFlowApp
+        screen.waitUntil(16_000) {
+            app.source.catalog.section("Movie").isNotEmpty() && app.source.catalog.feeds.none { it.loading }
+        }
+        val first = app.source.catalog.section("Movie").first()
+        screen.onNode(hasText(first.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        screen.waitUntil(15_000) { app.source.editions?.video?.key == first.entry.key && !app.source.loading }
+        screen.waitUntil(12_000) {
+            screen.onAllNodesWithTag("movie-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        screen.onNodeWithTag("movie-play").assertIsDisplayed().assertIsEnabled()
+        screen.onNodeWithTag("movie-detail").performTouchInput { swipeUp() }
+        screen.onNodeWithTag("movie-facts").performScrollTo().assertIsDisplayed()
+        screen.runOnIdle { activity().onBackPressedDispatcher.onBackPressed() }
     }
 
     /** 仅显式授权时从真机首页打开可见剧集，验证真实封面与选集，不播放或下载。 */
@@ -87,6 +108,34 @@ class MobileInteractionTest {
         screen.onNodeWithText(app.getString(R.string.series_all_available)).assertIsDisplayed()
         screen.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
         screen.onNodeWithTag("series-play").assertIsDisplayed()
+    }
+
+    /** 长简介展开后片名随滚动进入顶栏，回到顶部仍能原位收起。 */
+    @Test
+    fun movieOverviewAndToolbar() {
+        val activity = activity()
+        var returned = false
+        screen.runOnUiThread {
+            activity.setContent {
+                MoviePage(
+                    title = "Sample", summary = "2026", overview = "Movie overview. ".repeat(140),
+                    library = "Cinema", duration = 6000, position = 600, finished = false,
+                    back = { returned = true }, play = {}, artwork = {}, actions = {},
+                ) {
+                    MovieFacts(1024L, listOf(R.string.video_format to "HEVC"))
+                }
+            }
+        }
+        screen.onNodeWithTag("movie-bar").assertDoesNotExist()
+        screen.onNodeWithText(activity.getString(R.string.series_intro_more)).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithTag("movie-facts").performScrollTo().assertIsDisplayed()
+        screen.onNodeWithTag("movie-bar").assertIsDisplayed()
+        screen.onNodeWithText(activity.getString(R.string.series_intro_less)).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithTag("movie-detail").performTouchInput { swipeDown() }
+        screen.onNodeWithTag("movie-bar").assertDoesNotExist()
+        screen.onNodeWithTag("movie-play").assertIsDisplayed()
+        screen.onNodeWithContentDescription(activity.getString(R.string.back)).performSemanticsAction(SemanticsActions.OnClick)
+        screen.runOnIdle { check(returned) }
     }
 
     /** 窄屏长名称和不同长度的编码切换选中态，左右边界与行高都应保持稳定。 */

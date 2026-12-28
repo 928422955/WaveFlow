@@ -43,6 +43,7 @@ internal data class Video(
     val info: MovieInfo,
     val poster: File,
     val bytes: Long = 0,
+    val resolution: String = "",
 )
 
 internal class VideoLibrary(context: Context) {
@@ -60,8 +61,8 @@ internal class VideoLibrary(context: Context) {
     }
 
     /** 本机实际观看记录优先于服务器快照；未播放过的副本不覆盖在线断点。 */
-    fun episodeState(owner: String, entry: LibraryEntry, copy: Video?): EpisodeState {
-        val version = history.getString(downloadId(owner, entry.key, "last-version"), entry.version)
+    fun episodeState(owner: String, entry: LibraryEntry, copy: Video?, selected: String? = null): EpisodeState {
+        val version = selected ?: history.getString(downloadId(owner, entry.key, "last-version"), entry.version)
         val uri = copy?.uri ?: version?.let { copyUri(downloadId(owner, entry.key, it)) }
         val played = uri?.let { history.getLong("played:$it", 0L) } ?: 0L
         val local = played > 0
@@ -133,7 +134,8 @@ internal class VideoLibrary(context: Context) {
                 episode = history.episode(key),
                 info = history.info(key),
                 poster = poster(key),
-                bytes = history.getLong("length:$key", 0),
+                bytes = history.getLong("length:$key", history.getLong("local-size:$key", 0)),
+                resolution = history.getString("resolution:$key", null).orEmpty(),
             )
         }.sortedByDescending { it.added }
     }
@@ -290,10 +292,23 @@ internal class VideoLibrary(context: Context) {
         try {
             val reader = MediaMetadataRetriever()
             try {
-                resolver.openFileDescriptor(uri, "r")?.use { reader.setDataSource(it.fileDescriptor) } ?: return@withContext
+                val bytes = resolver.openFileDescriptor(uri, "r")?.use {
+                    reader.setDataSource(it.fileDescriptor)
+                    it.statSize
+                } ?: return@withContext
                 val millis = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                if (millis > 0) {
-                    history.edit { putInt("duration:$key", (millis / 1000).toInt()) }
+                val width = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val height = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                history.edit {
+                    if (millis > 0) {
+                        putInt("duration:$key", (millis / 1000).toInt())
+                    }
+                    if (width > 0 && height > 0) {
+                        putString("resolution:$key", "$width × $height")
+                    }
+                    if (bytes > 0 && uri.scheme == "content") {
+                        putLong("local-size:$key", bytes)
+                    }
                 }
                 val frame = reader.getScaledFrameAtTime(
                     millis * 150,
@@ -359,7 +374,7 @@ internal class VideoLibrary(context: Context) {
             if (!downloaded) {
                 remove(key)
             }
-            for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "aid", "sid")) {
+            for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
                 remove("$field:$key")
             }
             for (field in listOf("item", "version", "baseline", "revision", "synced", "finished")) {

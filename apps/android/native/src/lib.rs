@@ -80,6 +80,40 @@ pub struct EpisodeMedia {
 }
 
 #[derive(uniffi::Record)]
+pub struct MovieDetails {
+    pub entry: Option<LibraryEntry>,
+    pub people: Vec<SeriesCast>,
+    pub logo: Option<String>,
+    pub classification: String,
+    pub countries: Vec<String>,
+    pub versions: Vec<Original>,
+    pub media: std::collections::HashMap<String, EpisodeMedia>,
+}
+
+/// 版本与续播位置统一由同一份原片响应推导，不能跨版本套用进度。
+fn original_versions(body: &serde_json::Value) -> Result<Vec<Original>, MediaError> {
+    let (progress, versions) = sources::originals(body)?;
+    Ok(versions
+        .into_iter()
+        .map(|(entry, bytes)| {
+            let remote = progress.as_ref();
+            let baseline = remote.and_then(|value| snapshot(value, &entry.id));
+            let resume_at = remote
+                .filter(|value| baseline.is_some() && !value.finished)
+                .and_then(|value| i32::try_from(value.position).ok())
+                .unwrap_or_default();
+            Original {
+                id: entry.id,
+                title: entry.title,
+                baseline,
+                resume_at,
+                bytes,
+            }
+        })
+        .collect())
+}
+
+#[derive(uniffi::Record)]
 pub struct HomeItem {
     pub entry: LibraryEntry,
     pub work: Option<String>,
@@ -349,9 +383,12 @@ impl MediaLibrary {
         tag: String,
         wide: bool,
     ) -> Result<TransferRequest, MediaError> {
-        let request = self
-            .source
-            .artwork_request(&self.secret, &key, wide, &tag)?;
+        let request = match key.strip_prefix("logo:") {
+            Some(id) => sources::movie_logo(&self.source, &self.secret, id, &tag)?,
+            None => self
+                .source
+                .artwork_request(&self.secret, &key, wide, &tag)?,
+        };
         self.authorized(request, Vec::new())
     }
 }
@@ -405,25 +442,21 @@ impl MediaLibrary {
         if body["Id"] != id {
             return Err(MediaError::Server);
         }
-        let (progress, versions) = sources::originals(&body)?;
-        Ok(versions
-            .into_iter()
-            .map(|(entry, bytes)| {
-                let remote = progress.as_ref();
-                let baseline = remote.and_then(|value| snapshot(value, &entry.id));
-                let resume_at = remote
-                    .filter(|value| baseline.is_some() && !value.finished)
-                    .and_then(|value| i32::try_from(value.position).ok())
-                    .unwrap_or_default();
-                Original {
-                    id: entry.id,
-                    title: entry.title,
-                    baseline,
-                    resume_at,
-                    bytes,
-                }
-            })
-            .collect())
+        original_versions(&body)
+    }
+
+    /// 详情复用原片元数据；可选的海报和演职员缺失不能阻塞播放。
+    pub async fn movie_details(&self, key: String) -> Result<MovieDetails, MediaError> {
+        if !self.source.kind.is_media_server() {
+            return Err(MediaError::Invalid);
+        }
+        let id = key.strip_prefix("video:").ok_or(MediaError::Invalid)?;
+        let body = self.source.media_metadata(&self.secret, id).await?;
+        if body["Id"] != id {
+            return Err(MediaError::Server);
+        }
+        let versions = original_versions(&body)?;
+        Ok(sources::movie_details(&body, key, versions))
     }
 
     /// 用户主动同步时重新取会话，写入前核对进度，写后回读确认；冲突返回空值。
@@ -592,6 +625,28 @@ mod tests {
         ] {
             assert!(check_destination(base, &Url::parse(address).unwrap()).is_err());
         }
+    }
+
+    /// 详情按版本标识关联音轨，不因缺失条目串到其他原片。
+    #[test]
+    fn movie_details_match_original_ids() {
+        let body = serde_json::json!({
+            "Name": "Sample", "Type": "Movie", "ImageTags": {"Logo": "tag_1"},
+            "People": [{"Name": "Actor", "Type": "Actor", "Role": "Lead"}],
+            "MediaSources": [
+                {"Name": "Missing id"},
+                {"Id": "one", "Container": "mkv"},
+                {"Id": "two", "MediaStreams": [{"Type": "Audio", "Codec": "aac"}]}
+            ]
+        });
+        let versions = original_versions(&body).unwrap();
+        let info = sources::movie_details(&body, "video:demo".into(), versions);
+        assert_eq!(info.versions.len(), 2);
+        assert_eq!(info.media["one"].format, "MKV");
+        assert_eq!(info.media["two"].audio, ["AAC"]);
+        assert_eq!(info.logo.as_deref(), Some("tag_1"));
+        assert_eq!(info.people[0].role, "Lead");
+        assert!(!info.entry.unwrap().folder);
     }
 
     /// 播放可回退到存在的第一版，下载绝不能把回退版本拼接进旧文件。

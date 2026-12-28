@@ -186,11 +186,11 @@ internal fun SeriesScreen(
                             if (source.running) { downloads() } else { open(SeriesPanel.DOWNLOAD, current) }
                         }
                         if (show != null) {
-                            val liked = source.favoriteShow(show.key)
+                            val liked = source.favoriteTitle(show.key)
                             RoundIcon(
                                 if (liked) { R.drawable.ic_starred } else { R.drawable.ic_heart },
                                 if (liked) { R.string.unfavorite } else { R.string.favorite },
-                            ) { source.toggleShow(show.key) }
+                            ) { source.toggleTitle(show.key) }
                         }
                     }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -269,7 +269,7 @@ internal fun SeriesScreen(
             }
             val people = details?.people.orEmpty()
             if (people.isNotEmpty()) {
-                item { SeriesPeople(source, people) }
+                item { TitlePeople(source, people) }
             }
             if (watching != null) {
                 item {
@@ -404,8 +404,8 @@ internal fun EpisodeImage(source: MediaSource, episode: EpisodeState, modifier: 
 
 /** 只展示服务器实际提供的演员和导演，头像缺失时使用姓名首字。 */
 @Composable
-private fun SeriesPeople(source: MediaSource, people: List<SeriesCast>) {
-    val actors = people.filterNot { it.director }
+internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
+    val actors = people.sortedByDescending { it.director }
     if (actors.isNotEmpty()) {
         Text(stringResource(R.string.series_cast), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 14.dp),
             Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
@@ -427,17 +427,13 @@ private fun SeriesPeople(source: MediaSource, people: List<SeriesCast>) {
                             Text(actor.name.take(1), color = Muted, fontSize = 22.sp)
                         }
                     }
-                    Text(actor.role.ifBlank { actor.name }, Modifier.padding(top = 7.dp), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (actor.role.isNotBlank()) {
-                        Text(actor.name, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(actor.name, Modifier.padding(top = 7.dp), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
+                    if (role.isNotBlank()) {
+                        Text(role, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
-    }
-    val directors = people.filter { it.director }.joinToString("、") { it.name }
-    if (directors.isNotBlank()) {
-        Text(stringResource(R.string.series_director) + "  " + directors, Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
-            Muted, fontSize = 14.sp)
     }
 }

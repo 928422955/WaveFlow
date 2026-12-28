@@ -173,7 +173,6 @@
     <string name="cache_failed">部分快取未能清理</string>
     <string name="cache_safe">不會刪除已下載的影片、封面和字幕</string>
     <string name="stream_original">線上播放</string>
-    <string name="play_local">播放本機副本</string>
     <string name="play_edition">播放版本</string>
     <string name="cellular_play">使用行動數據播放？</string>
     <string name="stream_stopped">播放中斷，請返回重試</string>
@@ -216,7 +215,11 @@
     <string name="series_number">第 %1$d 集</string>
     <string name="series_minutes">%1$d 分鐘</string>
     <string name="series_left">還剩 %1$d 分鐘</string>
-    <string name="series_cast">劇中人物</string>
+    <string name="series_cast">演職人員</string>
+    <string name="movie_hours">%1$d 小時 %2$d 分鐘</string>
+    <string name="movie_remaining">剩餘 %1$s</string>
+    <string name="movie_audio">%1$d 條音軌</string>
+    <string name="movie_captions">%1$d 條字幕</string>
     <string name="series_director">導演</string>
     <string name="series_next_three">接下來 3 集</string>
     <string name="series_all_available">全選未下載</string>

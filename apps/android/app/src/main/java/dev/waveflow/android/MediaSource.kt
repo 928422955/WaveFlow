@@ -28,6 +28,7 @@ import uniffi.waveflow_mobile.SeriesDetails
 import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.MediaException
 import uniffi.waveflow_mobile.MediaLibrary
+import uniffi.waveflow_mobile.MovieDetails
 import uniffi.waveflow_mobile.Original
 import uniffi.waveflow_mobile.connectSource
 
@@ -45,7 +46,12 @@ internal class Folder(
     val gridState = LazyGridState()
     var filter by mutableStateOf("")
 }
-internal data class Editions(val video: LibraryEntry, val versions: List<Original>, val remaining: Map<String, Long?>)
+internal data class Editions(
+    val video: LibraryEntry,
+    val versions: List<Original>,
+    val remaining: Map<String, Long?>,
+    val details: MovieDetails? = null,
+)
 internal data class CaptionStatus(val uri: Uri, val label: Int)
 internal data class Download(
     val id: String,
@@ -74,16 +80,23 @@ internal class MediaSource(
     val playbackRevision get() = app.playbackRevision
     val videos get() = app.videos
 
-    /** 收藏按账号与剧集键隔离，不写回服务器。 */
-    fun favoriteShow(key: String, account: String? = session?.let(accounts::identity)): Boolean =
+    /** 收藏按账号与作品键隔离，不写回服务器。 */
+    fun favoriteTitle(key: String, account: String? = session?.let(accounts::identity)): Boolean =
         account != null && downloadId(account, key, "show") in savedShows
 
-    /** 收藏当前剧集后，资料库的收藏分类同步刷新。 */
-    fun toggleShow(key: String) {
+    /** 收藏当前作品后，资料库的收藏分类同步刷新。 */
+    fun toggleTitle(key: String) {
         val account = session?.let(accounts::identity) ?: return
         val id = downloadId(account, key, "show")
         savedShows = if (id in savedShows) { savedShows - id } else { savedShows + id }
         addresses.edit { putStringSet("favorite-shows", savedShows) }
+    }
+
+    /** 电影续播只匹配当前版本，切换原片时不能沿用另一版的断点。 */
+    fun movieState(entry: LibraryEntry, version: Original, copy: Video?): EpisodeState? {
+        val identity = owner ?: return null
+        val selected = entry.copy(position = version.resumeAt, finished = entry.finished && entry.version == version.id)
+        return library.episodeState(identity, selected, copy, version.id)
     }
 
     /** 仅按当前账号匹配本地副本，一次构建整季的观看状态。 */
@@ -220,7 +233,7 @@ internal class MediaSource(
             if (entry.folder) {
                 path = path + loadFolder(library, entry)
             } else {
-                editions = options(library, entry)
+                editions = options(library, entry, details = true)
             }
             homeDepth = path.size
             openingTitle = null
@@ -386,7 +399,7 @@ internal class MediaSource(
                 path = path + loadFolder(connection, entry)
                 return@request
             }
-            editions = options(connection, entry)
+            editions = options(connection, entry, details = true)
         }
     }
 
@@ -434,15 +447,27 @@ internal class MediaSource(
     }
 
     /** 读取服务已公开的大小和本机断点，不用探测性下载计算容量。 */
-    private suspend fun options(connection: MediaLibrary, video: LibraryEntry): Editions {
+    private suspend fun options(connection: MediaLibrary, video: LibraryEntry, details: Boolean = false): Editions {
         val identity = owner ?: throw DownloadError(R.string.wrong_account)
-        val versions = connection.originals(video.key).map {
+        val movie = if (details && mediaServer) { connection.movieDetails(video.key) } else { null }
+        val versions = movie?.versions ?: connection.originals(video.key).map {
             if (mediaServer) { it } else { it.copy(title = app.getString(R.string.originals)) }
         }
         if (versions.isEmpty()) {
             throw DownloadError(R.string.wrong_version)
         }
-        return estimate(identity, video, versions)
+        val full = movie?.entry
+        val entry = full?.copy(
+            name = video.name,
+            coverTag = full.coverTag.ifBlank { video.coverTag },
+            backdropTag = full.backdropTag.ifBlank { video.backdropTag },
+            overview = full.overview.ifBlank { video.overview },
+            detail = full.detail.ifBlank { video.detail },
+            minutes = full.minutes.takeIf { it > 0 } ?: video.minutes,
+            genres = full.genres.ifEmpty { video.genres },
+            rating = full.rating ?: video.rating,
+        ) ?: video
+        return estimate(identity, entry, versions).copy(details = movie)
     }
 
     /** 每次打开下载选项时按现有文件重算，避免删除或暂停后仍沿用旧容量。 */
@@ -453,7 +478,7 @@ internal class MediaSource(
             return
         }
         request {
-            editions = estimate(identity, current.video, current.versions)
+            editions = estimate(identity, current.video, current.versions).copy(details = current.details)
         }
     }
 

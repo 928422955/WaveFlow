@@ -173,7 +173,6 @@
     <string name="cache_failed">Some files could not be cleared</string>
     <string name="cache_safe">Keeps downloaded videos, artwork and subtitles</string>
     <string name="stream_original">Play online</string>
-    <string name="play_local">Play download</string>
     <string name="play_edition">Playback version</string>
     <string name="cellular_play">Play using mobile data?</string>
     <string name="stream_stopped">Playback interrupted. Go back and retry.</string>
@@ -218,7 +217,11 @@
     <string name="series_number">Episode %1$d</string>
     <string name="series_minutes">%1$d min</string>
     <string name="series_left">%1$d min left</string>
-    <string name="series_cast">Cast</string>
+    <string name="series_cast">Cast &amp; crew</string>
+    <string name="movie_hours">%1$d h %2$d min</string>
+    <string name="movie_remaining">%1$s left</string>
+    <string name="movie_audio">Audio · %1$d</string>
+    <string name="movie_captions">Subtitles · %1$d</string>
     <string name="series_director">Director</string>
     <string name="series_next_three">Next 3</string>
     <string name="series_all_available">All remaining</string>

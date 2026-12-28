@@ -239,7 +239,84 @@ pub(super) fn series_details(body: &Value, key: String) -> Result<super::SeriesD
         feature: Some(Feature::from_item(body)),
     }
     .into();
-    let people = body["People"]
+    Ok(super::SeriesDetails {
+        entry,
+        people: cast(body),
+    })
+}
+
+/// 海报、演职员和原片参数只返回展示字段，不将服务器路径或令牌交给页面。
+pub(super) fn movie_details(
+    body: &Value,
+    key: String,
+    versions: Vec<super::Original>,
+) -> super::MovieDetails {
+    let entry = required(&body["Name"]).ok().map(|name| {
+        Item {
+            key,
+            name: name.to_owned(),
+            detail: item_detail(body, body["Type"].as_str().unwrap_or("Movie")),
+            folder: false,
+            feature: Some(Feature::from_item(body)),
+        }
+        .into()
+    });
+    let media = body["MediaSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(episode_media(body))
+        .filter_map(|(file, info)| {
+            let id = identifier(file["Id"].as_str()?).ok()?;
+            Some((id.to_owned(), info))
+        })
+        .collect();
+    super::MovieDetails {
+        entry,
+        people: cast(body),
+        logo: body["ImageTags"]["Logo"]
+            .as_str()
+            .and_then(|tag| identifier(tag).ok())
+            .map(str::to_owned),
+        classification: body["OfficialRating"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(20)
+            .collect(),
+        countries: body["ProductionLocations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(2)
+            .map(|country| country.chars().take(40).collect())
+            .collect(),
+        versions,
+        media,
+    }
+}
+
+/// 片名字标只允许访问当前媒体服务器的标准图片路径。
+pub(super) fn movie_logo(
+    source: &Source,
+    secret: &str,
+    id: &str,
+    tag: &str,
+) -> Result<RequestBuilder> {
+    if !source.kind.is_media_server() {
+        return Err("invalid".into());
+    }
+    let id = identifier(id)?;
+    let request = client()?
+        .get(format!("{}Items/{id}/Images/Logo", source.endpoint))
+        .query(&[("tag", identifier(tag)?), ("maxWidth", "960")]);
+    Ok(source.media_request(request, secret))
+}
+
+/// 只接受有姓名的演员和导演，头像缺失保留人物文字。
+fn cast(body: &Value) -> Vec<super::SeriesCast> {
+    body["People"]
         .as_array()
         .into_iter()
         .flatten()
@@ -269,8 +346,7 @@ pub(super) fn series_details(body: &Value, key: String) -> Result<super::SeriesD
             })
         })
         .take(60)
-        .collect();
-    Ok(super::SeriesDetails { entry, people })
+        .collect()
 }
 
 /// 同一版本内分别整理音轨和字幕，缺少轨道描述时仅显示已有编码与语言。
