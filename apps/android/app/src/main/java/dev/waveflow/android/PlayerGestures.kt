@@ -269,6 +269,7 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
                 R.drawable.ic_volume -> R.string.player_volume
                 R.drawable.ic_sun -> R.string.player_brightness
                 R.drawable.ic_next -> R.string.player_speed
+                R.drawable.ic_cc -> R.string.subtitles
                 else -> R.string.player_time
             }
             Icon(

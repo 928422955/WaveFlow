@@ -377,7 +377,7 @@ internal class VideoLibrary(context: Context) {
             for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
                 remove("$field:$key")
             }
-            for (field in listOf("item", "version", "baseline", "revision", "synced", "finished", "online-label")) {
+            for (field in listOf("item", "version", "baseline", "revision", "synced", "finished", "online-label", "last-sid")) {
                 remove("$field:$key")
             }
             if (history.getString("uri", null) == key) {

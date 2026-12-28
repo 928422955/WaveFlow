@@ -82,6 +82,7 @@ internal class LocalPlayer(
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
     private var onlineTrack: Int? = null
+    val subtitlesEnabled get() = subtitles.any { it.selected }
     var audio by mutableStateOf(emptyList<PlaybackTrack>())
         private set
 
@@ -243,6 +244,7 @@ internal class LocalPlayer(
         history.edit {
             putString("online-label:$uri", label)
             putString("sid:$uri", "online")
+            putString("last-sid:$uri", "online")
         }
         return true
     }
@@ -260,28 +262,52 @@ internal class LocalPlayer(
         if (id == null && isAudio) {
             return
         }
+        val previous = if (isAudio) { null } else { subtitles.firstOrNull { it.selected } }
         engine.setPropertyString(property, id?.toString() ?: "no")
         refreshTracks()
         val tracks = if (isAudio) { audio } else { subtitles }
         val selected = tracks.firstOrNull { it.selected }
-        if (selected?.id == id) {
-            val identity = when {
-                selected == null -> "off"
-                !isAudio && selected.id == onlineTrack -> "online"
-                else -> selected.identity
-            }
-            history.edit { putString("$property:$uri", identity) }
+        if (selected?.id != id) {
+            return
         }
+        val last = selected ?: previous
+        val identity = when {
+            last == null -> null
+            !isAudio && last.id == onlineTrack -> "online"
+            else -> last.identity
+        }
+        history.edit {
+            putString("$property:$uri", if (selected == null) { "off" } else { identity })
+            if (!isAudio && identity != null) {
+                putString("last-sid:$uri", identity)
+            }
+        }
+    }
+
+    /** 关闭只隐藏字幕；重新打开优先恢复本片上次所选轨道，失效时才选第一条。 */
+    fun toggleSubtitles() {
+        if (subtitlesEnabled) {
+            selectTrack(false, null)
+            return
+        }
+        val last = history.getString("last-sid:$uri", null)
+        val previous = if (last == "online") {
+            subtitles.firstOrNull { it.id == onlineTrack }
+        } else {
+            subtitles.firstOrNull { it.identity == last }
+        }
+        val track = previous ?: subtitles.firstOrNull() ?: return
+        selectTrack(false, track.id)
     }
 
     /** 只恢复本片已确认过的选择，轨道编号、编码或名称不符时保留内核默认值。 */
     private fun restoreTracks() {
         val sound = history.getString("aid:$uri", null)
         val text = history.getString("sid:$uri", null)
+        refreshTracks()
         if (sound == null && text == null) {
             return
         }
-        refreshTracks()
         audio.singleOrNull { it.identity == sound }?.let {
             engine.setPropertyString("aid", it.id.toString())
         }

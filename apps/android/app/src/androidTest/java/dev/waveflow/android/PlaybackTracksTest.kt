@@ -6,11 +6,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -42,6 +45,7 @@ class PlaybackTracksTest {
     private fun openTracks() {
         val start = hasText(app.getString(R.string.play)) or hasText(app.getString(R.string.resume)) or
             hasText(app.getString(R.string.replay))
+        screen.waitUntil(8_000) { screen.onAllNodes(start).fetchSemanticsNodes().isNotEmpty() }
         screen.onNode(start).performClick()
         screen.waitUntil(10_000) {
             screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
@@ -142,12 +146,22 @@ class PlaybackTracksTest {
             leavePlayer()
             openTracks()
             screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
-            screen.onNodeWithText(app.getString(R.string.sub_off)).performClick().assertIsSelected()
+            val toggle = screen.onNodeWithContentDescription(app.getString(R.string.sub_toggle))
+            toggle.assertIsOn().performClick().assertIsOff()
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").assertIsSelected()
             leavePlayer()
             openTracks()
-            screen.onNodeWithText(app.getString(R.string.sub_off)).assertIsSelected()
+            toggle.assertIsOff().performClick().assertIsOn()
+            screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
+            screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
+            val captions = screen.onNodeWithContentDescription(app.getString(R.string.tracks))
+            captions.performTouchInput { longClick() }
+            screen.onNodeWithText(app.getString(R.string.sub_off)).assertExists()
+            toggle.assertDoesNotExist()
+            captions.performTouchInput { longClick() }
+            captions.performClick()
+            screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").assertIsSelected()
             leavePlayer()

@@ -7,6 +7,7 @@ import android.text.format.Formatter
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -72,8 +73,11 @@ class OfflineSeasonTest {
         }
         screen.onNodeWithContentDescription(context.getString(R.string.tracks)).performClick()
         screen.onNodeWithText("eng").assertIsSelected()
-        screen.onNodeWithText(context.getString(R.string.sub_off)).performClick()
-        screen.onNodeWithText(context.getString(R.string.sub_off)).assertIsSelected()
+        val toggle = screen.onNodeWithContentDescription(context.getString(R.string.sub_toggle))
+        toggle.assertIsOn().performClick().assertIsOff()
+        toggle.performClick().assertIsOn()
+        screen.onNodeWithText("eng").assertIsSelected()
+        toggle.performClick().assertIsOff()
         screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
         screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
             .performSemanticsAction(SemanticsActions.SetProgress) { it(58f) }

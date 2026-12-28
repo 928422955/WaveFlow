@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -95,7 +96,19 @@ class PlayerLayoutTest {
                     assertEquals(shade.center.y, transport.center.y, 1f)
                 }
                 screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).performClick()
+                screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-action").isDisplayed() }
+                screen.onNodeWithTag("subtitle-toggle").assertDoesNotExist()
+                screen.onNodeWithTag("subtitle-edit").performClick()
                 screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-query").isDisplayed() }
+                screen.waitUntil(5_000) {
+                    val field = screen.onNodeWithTag("subtitle-editor").fetchSemanticsNode().boundsInRoot
+                    val keyboard = screen.runOnUiThread {
+                        ViewCompat.getRootWindowInsets(window)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+                    }
+                    field.top >= 0f && field.height >= 48 * density - 1 && field.bottom <= window.height - keyboard
+                }
+                screen.onNodeWithContentDescription(activity.getString(R.string.cancel)).performClick()
+                screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-action").isDisplayed() }
                 screen.onNodeWithContentDescription(activity.getString(R.string.dismiss))
                     .performSemanticsAction(SemanticsActions.OnClick)
                 screen.waitUntil(5_000) { screen.onNodeWithContentDescription(label).isDisplayed() }

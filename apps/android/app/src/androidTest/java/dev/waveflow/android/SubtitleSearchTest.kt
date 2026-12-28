@@ -13,6 +13,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -96,6 +97,11 @@ class SubtitleSearchTest {
         screen.onNodeWithText("Local track").assertIsDisplayed()
         screen.onNodeWithText(activity.getString(R.string.caption_results)).performClick()
         screen.onNodeWithText("Sample.S02E03.WEB").assertIsDisplayed()
+        screen.onNodeWithText("Sample S02E03").performClick()
+        screen.onNodeWithTag("subtitle-query").performTextReplacement("Different")
+        screen.onNodeWithContentDescription(activity.getString(R.string.cancel)).performClick()
+        screen.onNodeWithText("Sample.S02E03.WEB").assertIsDisplayed()
+        screen.onNodeWithText("Sample.S02E03.BluRay").assertDoesNotExist()
         assertEquals(listOf("Sample S02E03"), terms)
         assertEquals(listOf(simple, simple), choices)
     }
@@ -121,10 +127,10 @@ class SubtitleSearchTest {
             }
         }
         screen.onNodeWithTag("subtitle-action").performClick()
-        screen.onNodeWithText(activity.getString(R.string.cancel)).performClick()
+        screen.onNodeWithContentDescription(activity.getString(R.string.cancel)).performClick()
         screen.onNodeWithText("Tracks").assertIsDisplayed()
+        screen.onNodeWithTag("subtitle-edit").performClick()
         val field = screen.onNodeWithTag("subtitle-query")
-        field.performClick()
         field.performTextReplacement("Second")
         assertEquals(listOf("First"), terms)
         field.performImeAction()
@@ -168,6 +174,10 @@ class SubtitleSearchTest {
                 assertTrue(player.applyCaption(next, "Second caption"))
                 assertEquals("Second caption", player.subtitles.single().name)
                 assertTrue(player.subtitles.single().selected)
+                player.toggleSubtitles()
+                assertTrue(!player.subtitlesEnabled)
+                player.toggleSubtitles()
+                assertEquals("Second caption", player.subtitles.single { it.selected }.name)
             }
         } finally {
             screen.runOnUiThread { player.close() }

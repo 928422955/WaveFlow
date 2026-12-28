@@ -7,6 +7,6 @@
         android:strokeColor="#FFFFFF"
         android:strokeLineJoin="round"
         android:strokeLineCap="round"
-        android:strokeWidth="1.7"
-        android:pathData="M6 2h12a2 2 0 0 1 2 2v5 M17 6l3 3 3-3 M18 22H6a2 2 0 0 1 -2 -2v-5 M1 18l3-3 3 3 M7 8h10v8H7z" />
+        android:strokeWidth="1.8"
+        android:pathData="M4 16L16.4 3.6Q17.9 2.1 19.4 3.6L20.4 4.6Q21.9 6.1 20.4 7.6L8 20L3 21Z M14 6L18 10 M13 21H21" />
 </vector>

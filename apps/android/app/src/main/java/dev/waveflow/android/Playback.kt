@@ -8,6 +8,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -17,6 +18,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -53,6 +55,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -82,6 +85,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -138,7 +142,7 @@ internal fun Playback(
     BackHandler {
         when {
             panel == null -> back()
-            captions.browsing -> captions.leave()
+            captions.searching -> captions.back()
             else -> dismiss()
         }
     }
@@ -277,11 +281,11 @@ internal fun Playback(
                 }
                 GestureSheet(
                     label = stringResource(label), dismiss = dismiss, background = Panel,
-                    previous = if (captions.browsing) { captions::leave } else { null },
+                    previous = if (captions.searching) { captions::back } else { null },
                 ) {
                     val frame = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
                     when (sheet) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame, null, captions)
+                        PlayerPanel.TRACKS -> TrackPicker(player, frame.imePadding(), null, captions)
                         PlayerPanel.INFO -> MediaInfo(player, frame, null)
                     }
                 }
@@ -299,7 +303,7 @@ internal fun Playback(
                         .widthIn(max = (maxWidth - side * 2).coerceIn(0.dp, 390.dp)).fillMaxWidth()
                         .clip(RoundedCornerShape(26.dp)).background(Panel.copy(alpha = 0.98f)).padding(12.dp)
                     when (lastPanel) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame, dismiss, captions)
+                        PlayerPanel.TRACKS -> TrackPicker(player, Modifier.imePadding().then(frame), dismiss, captions)
                         PlayerPanel.INFO -> MediaInfo(player, frame, dismiss)
                     }
                 }
@@ -528,9 +532,7 @@ private fun PlayerFooter(
                     Text(rateLabel(player.speed), color = if (player.speed == 1.0) { Color.White } else { Orange },
                         fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                 }
-                IconButton(onClick = { player.refreshTracks(); open(PlayerPanel.TRACKS) }, enabled = player.ready && !player.completed) {
-                    Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(24.dp), Color.White)
-                }
+                CaptionButton(player, controls) { open(PlayerPanel.TRACKS) }
                 IconButton(onClick = {
                     controls.interaction++
                     activity?.requestedOrientation = if (landscape) {
@@ -548,6 +550,42 @@ private fun PlayerFooter(
         if (episode != null && episode.number < episode.last && next == null && player.completed) {
             Text(stringResource(R.string.missing_episode), Modifier.padding(horizontal = 12.dp), color = Orange, fontSize = 14.sp)
         }
+    }
+}
+
+/** 轻点选轨，长按快速开关；没有现成字幕时直接打开查找入口，不向服务发出请求。 */
+@Composable
+private fun CaptionButton(player: LocalPlayer, controls: PlayerControls, open: () -> Unit) {
+    val enabled = player.ready && !player.completed
+    val shown = stringResource(R.string.sub_on)
+    val hidden = stringResource(R.string.sub_off)
+    val color by animateColorAsState(if (player.subtitlesEnabled) { Orange } else { Color.White }, label = "cc-enabled")
+    Box(
+        Modifier.size(48.dp).clip(CircleShape).semantics {
+            if (player.subtitles.isNotEmpty()) {
+                stateDescription = if (player.subtitlesEnabled) { shown } else { hidden }
+            }
+        }.combinedClickable(
+            enabled = enabled, role = Role.Button,
+            onClick = { player.refreshTracks(); open() },
+            onLongClickLabel = stringResource(when {
+                player.subtitles.isEmpty() -> R.string.tracks
+                player.subtitlesEnabled -> R.string.sub_hide
+                else -> R.string.sub_toggle
+            }),
+            onLongClick = {
+                player.refreshTracks()
+                if (player.subtitles.isEmpty()) {
+                    open()
+                } else {
+                    player.toggleSubtitles()
+                    controls.feedback(R.drawable.ic_cc, if (player.subtitlesEnabled) { shown } else { hidden })
+                }
+            },
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(24.dp), color)
     }
 }
 
@@ -606,7 +644,11 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
     } else {
         player.subtitles
     }
-    Column(modifier.imePadding()) {
+    Column(modifier.animateContentSize(tween(170))) {
+        if (captions.searching) {
+            SubtitlePicker(captions) {}
+            return@Column
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (kind in listOf(false, true)) {
@@ -625,19 +667,21 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                     }
                 }
             }
+            if (!sound && tracks.isNotEmpty()) {
+                val label = stringResource(R.string.sub_toggle)
+                Switch(
+                    checked = player.subtitlesEnabled,
+                    onCheckedChange = { player.toggleSubtitles() },
+                    modifier = Modifier.padding(end = 8.dp).testTag("subtitle-toggle")
+                        .semantics { contentDescription = label },
+                )
+            }
             if (dismiss != null) {
                 RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
             }
         }
         val choices: @Composable () -> Unit = {
             LazyColumn(Modifier.padding(top = 8.dp)) {
-                if (!sound) {
-                    item {
-                        TrackRow(stringResource(R.string.sub_off), "", tracks.none { it.selected }) {
-                            player.selectTrack(false, null)
-                        }
-                    }
-                }
                 if (sound && tracks.isEmpty()) {
                     item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
                 }

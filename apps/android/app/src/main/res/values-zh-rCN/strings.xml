@@ -34,7 +34,11 @@
     <string name="tracks">字幕与音轨</string>
     <string name="audio">音轨</string>
     <string name="subtitles">字幕</string>
-    <string name="sub_off">关闭字幕</string>
+    <string name="sub_off">字幕已关闭</string>
+    <string name="sub_on">字幕已开启</string>
+    <string name="sub_toggle">显示字幕</string>
+    <string name="sub_hide">隐藏字幕</string>
+    <string name="caption_edit">修改片名</string>
     <string name="no_audio">没有音轨</string>
     <string name="forward">快进 10 秒</string>
     <string name="rewind">后退 10 秒</string>
@@ -193,8 +197,8 @@
     <string name="resolution">分辨率</string>
     <string name="file_size">文件大小</string>
     <string name="caption_search">搜索字幕</string>
-    <string name="caption_results">查看结果</string>
-    <string name="caption_hide">收起结果</string>
+    <string name="caption_results">查看搜索结果</string>
+    <string name="caption_hide">返回字幕列表</string>
     <string name="caption_all">全部</string>
     <string name="caption_simple">简体</string>
     <string name="caption_traditional">繁体</string>

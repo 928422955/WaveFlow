@@ -333,13 +333,13 @@ class FnDownloadTest {
             screen.onNodeWithTag("series-tracks").performScrollTo().performClick()
             if (InstrumentationRegistry.getArguments().getString("fixture") == "true") {
                 click(context.getString(R.string.play_and_choose_tracks))
-                val off = context.getString(R.string.sub_off)
-                screen.waitUntil(15_000) { screen.onAllNodesWithText(off).fetchSemanticsNodes().isNotEmpty() }
+                screen.waitUntil(15_000) { screen.onAllNodesWithTag("subtitle-action").fetchSemanticsNodes().isNotEmpty() }
                 screen.onNodeWithText(context.getString(R.string.caption_search)).assertExists()
-                screen.onNode(hasSetTextAction()).performClick()
+                screen.onNodeWithTag("subtitle-edit").performClick()
                 screen.onNodeWithContentDescription(context.getString(R.string.clear)).performClick()
-                screen.onNodeWithText(context.getString(R.string.caption_search)).assertIsNotEnabled()
-                screen.onNodeWithText(off).assertExists()
+                screen.onNodeWithText(context.getString(R.string.search)).assertIsNotEnabled()
+                screen.onNodeWithContentDescription(context.getString(R.string.cancel)).performClick()
+                screen.onNodeWithTag("subtitle-action").assertExists()
                 screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
                 screen.onNodeWithContentDescription(context.getString(R.string.player_speed)).performClick()
                 screen.onNodeWithTag("inline-rates").assertExists()

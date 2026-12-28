@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,16 +28,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -48,82 +50,129 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** 片名和搜索按钮始终在字幕页，点击片名编辑，点击搜索直接出结果。 */
+/** 搜索入口直接使用当前片名，铅笔单独进入编辑，不把输入表单常驻在轨道列表上方。 */
 @Composable
 internal fun SubtitlePicker(session: SubtitleSession, tracks: @Composable () -> Unit) {
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    val requester = remember { FocusRequester() }
-    var editing by remember { mutableStateOf(false) }
-    val submit = {
-        focus.clearFocus()
-        session.search()
+    if (session.searching) {
+        SubtitleSearchBar(session)
+        if (!session.editing) {
+            SubtitleResults(session)
+        }
+        return
     }
-    val term = stringResource(R.string.caption_term)
-    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Ink).heightIn(min = 46.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.ic_search), null, Modifier.padding(start = 12.dp).size(17.dp), Muted)
-            BasicTextField(
-                value = session.query, onValueChange = session::edit, singleLine = true,
-                modifier = Modifier.weight(1f).focusRequester(requester).onFocusChanged { editing = it.isFocused }
-                    .semantics { contentDescription = term }.testTag("subtitle-query").padding(horizontal = 9.dp, vertical = 13.dp),
-                textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                cursorBrush = SolidColor(Orange),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { submit() }),
-                decorationBox = { field ->
-                    Box {
-                        if (session.query.isEmpty()) {
-                            Text(term, color = Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        field()
-                    }
-                },
-            )
-            if (editing && session.query.isNotEmpty()) {
-                IconButton(onClick = {
-                    session.edit("")
-                    requester.requestFocus()
-                    keyboard?.show()
-                }) {
-                    Icon(painterResource(R.drawable.ic_close), stringResource(R.string.clear), Modifier.size(16.dp), Muted)
+    val label = if (session.results.isNullOrEmpty()) { R.string.caption_search } else { R.string.caption_results }
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(16.dp)).background(Ink.copy(alpha = 0.66f)),
+        verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).testTag("subtitle-action").clickable(role = Role.Button) { session.search() }
+            .heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(painterResource(R.drawable.ic_search), null, Modifier.size(21.dp), Orange)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(stringResource(label), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                if (session.query.isNotBlank()) {
+                    Text(session.query, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        val action = when {
-            session.pending != null -> R.string.cancel
-            session.browsing -> R.string.caption_hide
-            !session.results.isNullOrEmpty() -> R.string.caption_results
-            else -> R.string.caption_search
-        }
-        TextButton(
-            onClick = {
-                if (session.browsing) {
-                    focus.clearFocus()
-                    session.leave()
-                } else {
-                    submit()
-                }
-            },
-            enabled = session.browsing || session.query.isNotBlank(),
-            modifier = Modifier.testTag("subtitle-action"),
-        ) {
-            Text(stringResource(action), color = if (session.query.isBlank()) { Muted } else { Orange },
-                maxLines = 1, fontWeight = FontWeight.SemiBold)
+        if (session.query.isNotBlank()) {
+            IconButton(onClick = session::beginEdit, modifier = Modifier.testTag("subtitle-edit")) {
+                Icon(painterResource(R.drawable.ic_edit_title), stringResource(R.string.caption_edit), Modifier.size(19.dp), Muted)
+            }
         }
     }
-    if (session.browsing) {
-        SubtitleResults(session)
-    } else {
-        tracks()
+    tracks()
+}
+
+/** 结果顶部保留当前关键词，点片名再修改；取消编辑恢复原结果和滚动位置。 */
+@Composable
+private fun SubtitleSearchBar(session: SubtitleSession) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (session.editing) {
+            CaptionEditor(session)
+            return@Row
+        }
+        IconButton(onClick = session::back) {
+            val action = if (session.pending == null) { R.string.caption_hide } else { R.string.cancel }
+            Icon(painterResource(R.drawable.ic_back), stringResource(action), Modifier.size(22.dp), Color.White)
+        }
+        Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Ink)
+            .clickable(enabled = session.pending == null, role = Role.Button, onClickLabel = stringResource(R.string.caption_edit)) {
+                session.beginEdit()
+            }.heightIn(min = 46.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(session.query, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis)
+            if (session.pending == null) {
+                Icon(painterResource(R.drawable.ic_edit_title), null, Modifier.size(18.dp), Muted)
+            }
+        }
+    }
+}
+
+/** 编辑时直接选中旧词，清空不收键盘，键盘与按钮共用同一个明确的提交动作。 */
+@Composable
+private fun RowScope.CaptionEditor(session: SubtitleSession) {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val requester = remember { FocusRequester() }
+    var draft by rememberSaveable(session.query, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(session.query, TextRange(0, session.query.length)))
+    }
+    val submit = {
+        if (draft.text.isNotBlank()) {
+            focus.clearFocus()
+            session.submit(draft.text)
+        }
+    }
+    LaunchedEffect(requester) {
+        requester.requestFocus()
+        keyboard?.show()
+    }
+    IconButton(onClick = { focus.clearFocus(); session.back() }) {
+        Icon(painterResource(R.drawable.ic_back), stringResource(R.string.cancel), Modifier.size(22.dp), Color.White)
+    }
+    val term = stringResource(R.string.caption_term)
+    Row(Modifier.weight(1f).testTag("subtitle-editor").clip(RoundedCornerShape(14.dp)).background(Ink).heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        BasicTextField(
+            value = draft,
+            onValueChange = { if (it.text.length <= 160) { draft = it } },
+            singleLine = true,
+            modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = term }
+                .testTag("subtitle-query").padding(start = 12.dp, top = 13.dp, bottom = 13.dp),
+            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+            cursorBrush = SolidColor(Orange),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { submit() }),
+            decorationBox = { field ->
+                Box {
+                    if (draft.text.isEmpty()) {
+                        Text(term, color = Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    field()
+                }
+            },
+        )
+        if (draft.text.isNotEmpty()) {
+            IconButton(onClick = {
+                draft = TextFieldValue()
+                requester.requestFocus()
+                keyboard?.show()
+            }) {
+                Icon(painterResource(R.drawable.ic_close), stringResource(R.string.clear), Modifier.size(16.dp), Muted)
+            }
+        }
+    }
+    TextButton(onClick = submit, enabled = draft.text.isNotBlank()) {
+        Text(stringResource(R.string.search), color = if (draft.text.isBlank()) { Muted } else { Orange })
     }
 }
 
@@ -153,6 +202,8 @@ private fun SubtitleResults(session: SubtitleSession) {
                     Text(stringResource(message), color = Muted)
                     if (error != null) {
                         TextButton(onClick = { session.search(refresh = true) }) { Text(stringResource(R.string.retry)) }
+                    } else {
+                        TextButton(onClick = session::beginEdit) { Text(stringResource(R.string.caption_edit)) }
                     }
                 }
             }

@@ -34,7 +34,11 @@
     <string name="tracks">Subtitles and audio</string>
     <string name="audio">Audio</string>
     <string name="subtitles">Subtitles</string>
-    <string name="sub_off">Off</string>
+    <string name="sub_off">Subtitles off</string>
+    <string name="sub_on">Subtitles on</string>
+    <string name="sub_toggle">Show subtitles</string>
+    <string name="sub_hide">Hide subtitles</string>
+    <string name="caption_edit">Edit title</string>
     <string name="no_audio">No audio tracks</string>
     <string name="forward">Forward 10 seconds</string>
     <string name="rewind">Back 10 seconds</string>
@@ -193,8 +197,8 @@
     <string name="resolution">Resolution</string>
     <string name="file_size">Size</string>
     <string name="caption_search">Find subtitles</string>
-    <string name="caption_results">Results</string>
-    <string name="caption_hide">Hide results</string>
+    <string name="caption_results">View results</string>
+    <string name="caption_hide">Back to subtitles</string>
     <string name="caption_all">All</string>
     <string name="caption_simple">Simplified</string>
     <string name="caption_traditional">Traditional</string>

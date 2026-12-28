@@ -190,7 +190,7 @@ internal fun rankedSubtitles(rows: List<SubtitleMatch>, term: String, seconds: I
 
 /** 缓存仅属于本次播放。回到选轨保留列表和位置，换词、收起面板或退出时取消在途请求。 */
 internal class SubtitleSession(
-    private val initial: String,
+    initial: String,
     private val scope: CoroutineScope,
     private val lookup: suspend (String) -> List<SubtitleMatch>,
     private val apply: suspend (SubtitleMatch) -> Unit,
@@ -199,6 +199,9 @@ internal class SubtitleSession(
         private set
     var browsing by mutableStateOf(false)
         private set
+    var editing by mutableStateOf(false)
+        private set
+    val searching get() = browsing || editing
     var results by mutableStateOf<List<SubtitleMatch>?>(null)
         private set
     var pending by mutableStateOf<Job?>(null)
@@ -220,16 +223,35 @@ internal class SubtitleSession(
         }
     }
 
-    /** 改词时不自动搜索，避免输入法每次组词都发出请求。 */
-    fun edit(text: String) {
-        if (text == query) {
+    /** 编辑草稿不影响上次搜索，返回时可继续选原先的字幕。 */
+    fun beginEdit() {
+        if (pending == null) {
+            editing = true
+        }
+    }
+
+    /** 仅提交时更换关键词；输入法组词和清空都不会发出请求。 */
+    fun submit(text: String) {
+        val term = text.trim().take(160)
+        if (term.isEmpty() || pending != null) {
             return
         }
-        leave()
-        query = text.take(160)
-        results = null
-        filter = null
-        scroll = LazyListState()
+        editing = false
+        query = term
+        search(refresh = true)
+    }
+
+    /** 返回优先丢弃草稿，取消加载只回到结果，退出搜索才恢复选轨。 */
+    fun back() {
+        when {
+            editing -> editing = false
+            applying != null && pending != null -> {
+                pending?.cancel()
+                pending = null
+                applying = null
+            }
+            else -> leave()
+        }
     }
 
     /** 退回当前影片的轨道，已经返回的结果可再次展开。 */
@@ -239,14 +261,16 @@ internal class SubtitleSession(
         applying = null
         error = null
         browsing = false
-        if (query.isBlank()) {
-            query = initial
-        }
+        editing = false
     }
 
     /** 同一关键词再次打开时复用命中列表；明确重试才重新发起请求。 */
     fun search(refresh: Boolean = false) {
-        if (pending != null || query.isBlank()) {
+        if (pending != null) {
+            return
+        }
+        if (query.isBlank()) {
+            beginEdit()
             return
         }
         browsing = true
