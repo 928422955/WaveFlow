@@ -8,6 +8,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -18,6 +19,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -25,10 +27,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -57,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -113,18 +118,27 @@ internal fun Playback(
     }
     AutoHide(player, controls, panel != null)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
+        val videoSize = if (!player.cropped && player.aspect in 0.1f..10f) {
+            Modifier.aspectRatio(player.aspect)
+        } else {
+            Modifier.fillMaxSize()
+        }
         AndroidView(
             factory = { context -> SurfaceView(context).apply { holder.addCallback(player) } },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.align(Alignment.Center).then(videoSize),
         )
         PlayerGestures(player, controls, window)
         val loading = !player.ready && !player.failed && !player.completed
-        AnimatedVisibility(
-            visible = loading, modifier = Modifier.align(Alignment.Center),
-            enter = fadeIn(tween(120, delayMillis = 200)), exit = fadeOut(tween(100)),
-        ) {
+        var waiting by remember { mutableStateOf(false) }
+        LaunchedEffect(loading) {
+            if (loading) {
+                delay(250)
+            }
+            waiting = loading
+        }
+        if (waiting && loading) {
             val label = stringResource(R.string.player_loading)
-            CircularProgressIndicator(Modifier.size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
+            CircularProgressIndicator(Modifier.align(Alignment.Center).size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
         }
         if (player.failed) {
             Text(stringResource(R.string.cannot_open), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
@@ -142,7 +156,10 @@ internal fun Playback(
             if (portrait) {
                 Box(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(maxHeight * 0.33f)
-                        .graphicsLayer { alpha = progress.value }.background(Brush.verticalGradient(
+                        .graphicsLayer {
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                            alpha = progress.value
+                        }.background(Brush.verticalGradient(
                             listOf(Color.Transparent, Color(0xBB16171F), Color(0xFF101118)),
                         )),
                 )
@@ -156,8 +173,13 @@ internal fun Playback(
                         .padding(bottom = if (portrait) { maxHeight * 0.19f } else { 0.dp })
                         .chrome(progress, placed, 0),
                 ) {
-                    if (!loading) {
-                        Transport(player, controls)
+                    AnimatedVisibility(
+                        visible = !controls.scrubbing,
+                        enter = fadeIn(tween(150)), exit = fadeOut(tween(90)),
+                    ) {
+                        if (!loading) {
+                            Transport(player, controls)
+                        }
                     }
                 }
                 Box(Modifier.align(Alignment.BottomCenter).chrome(progress, placed, 1)) {
@@ -170,6 +192,17 @@ internal fun Playback(
                 }
             }
             GestureHint(controls, Modifier.align(Alignment.Center))
+            val topGap = if (portrait && !player.cropped && player.aspect > 0f) {
+                (maxHeight - maxWidth / player.aspect) / 2
+            } else {
+                0.dp
+            }
+            val previewOffset = when {
+                topGap >= 260.dp -> (topGap - maxHeight) / 2 + 34.dp
+                landscape -> (-18).dp
+                else -> 0.dp
+            }
+            SeekPreview(player, controls, Modifier.align(Alignment.Center).offset(y = previewOffset))
             val sheet = panel
             if (sheet != null) {
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.3f)).clickable(onClick = dismiss))
@@ -206,6 +239,7 @@ private fun Modifier.chrome(progress: State<Float>, placed: State<Boolean>, edge
     layout(content.width, content.height) {
         if (placed.value) {
             content.placeWithLayer(0, 0) {
+                compositingStrategy = CompositingStrategy.ModulateAlpha
                 alpha = progress.value
                 val hidden = 1f - alpha
                 if (edge == 0) {
@@ -223,7 +257,7 @@ private fun Modifier.chrome(progress: State<Float>, placed: State<Boolean>, edge
 @Composable
 private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolean) {
     val running = player.ready && !player.paused && !player.completed && !player.failed
-    val idle = controls.visible && !menu && !controls.dragging && !controls.holding && controls.preview == null
+    val idle = controls.visible && !menu && !controls.dragging && !controls.holding && !controls.scrubbing
     LaunchedEffect(running, idle, controls.interaction) {
         if (running && idle) {
             delay(3600)
@@ -287,7 +321,7 @@ private fun SkipButton(player: LocalPlayer, forward: Boolean, controls: PlayerCo
         }.background(Color.Black.copy(alpha = 0.32f), CircleShape),
         onClick = {
             val distance = if (forward) { 10 } else { -10 }
-            player.seek(player.seconds + distance)
+            player.seek(player.displaySeconds + distance)
             controls.interaction++
         },
     ) {
@@ -333,24 +367,43 @@ private fun Transport(player: LocalPlayer, controls: PlayerControls) {
 @Composable
 private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
     val preview = controls.preview
-    val time = preview ?: player.seconds
+    val time = preview ?: player.displaySeconds
     val duration = player.duration.coerceAtLeast(1)
     val label = stringResource(R.string.player_time)
-    val expanded = preview != null
+    val thumbSize by animateDpAsState(if (controls.scrubbing) { 18.dp } else { 12.dp }, tween(120), label = "thumb")
+    val thickness by animateDpAsState(if (controls.scrubbing) { 7.dp } else { 4.dp }, tween(120), label = "track")
+    val touches = remember { MutableInteractionSource() }
+    var sliding by remember { mutableStateOf(false) }
+    LaunchedEffect(touches) {
+        touches.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> sliding = true
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    sliding = false
+                    controls.finish(player, interaction is DragInteraction.Stop)
+                }
+            }
+        }
+    }
     Slider(
+        interactionSource = touches,
         modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
         value = time.toFloat(),
         valueRange = 0f..duration.toFloat(),
         enabled = player.duration > 0 && !player.completed,
-        onValueChange = { controls.preview = it.roundToInt() },
-        onValueChangeFinished = { controls.finish(player, true) },
+        onValueChange = { controls.previewAt(player, it.roundToInt()) },
+        onValueChangeFinished = {
+            if (!sliding && controls.scrubbing) {
+                controls.finish(player, true)
+            }
+        },
         thumb = {
-            Box(Modifier.size(if (expanded) { 18.dp } else { 12.dp }).background(Color.White, CircleShape))
+            Box(Modifier.size(thumbSize).background(Color.White, CircleShape))
         },
         track = {
             val fraction = (time.toFloat() / duration).coerceIn(0f, 1f)
-            Box(Modifier.fillMaxWidth().height(if (expanded) { 7.dp } else { 4.dp }).background(Color.White.copy(alpha = 0.3f), CircleShape)) {
-                Box(Modifier.fillMaxWidth(fraction).height(if (expanded) { 7.dp } else { 4.dp }).background(Orange, CircleShape))
+            Box(Modifier.fillMaxWidth().height(thickness).background(Color.White.copy(alpha = 0.3f), CircleShape)) {
+                Box(Modifier.fillMaxWidth(fraction).height(thickness).background(Orange, CircleShape))
             }
         },
     )
@@ -360,7 +413,7 @@ private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
 @Composable
 private fun TimeLabel(player: LocalPlayer, controls: PlayerControls, modifier: Modifier) {
     Text(
-        "${clock(controls.preview ?: player.seconds)} / ${clock(player.duration)}",
+        "${clock(controls.preview ?: player.displaySeconds)} / ${clock(player.duration)}",
         modifier, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1,
     )
 }

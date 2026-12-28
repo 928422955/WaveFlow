@@ -7,9 +7,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -47,7 +49,7 @@ class PlaybackTracksTest {
     }
 
     /** 暂停后双击、横滑都应只改变时钟，不自动恢复播放；切换倍速不丢失选轨入口。 */
-    private fun verifyGestures() {
+    private fun verifyGestures(id: String) {
         screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performClick()
         screen.onNodeWithContentDescription(app.getString(R.string.pause)).performClick()
         val surface = screen.onNodeWithContentDescription(app.getString(R.string.toggle_controls))
@@ -57,9 +59,44 @@ class PlaybackTracksTest {
         screen.waitUntil(5000) {
             timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= initial + 9f
         }
+        screen.waitUntil(5000) {
+            app.library.videos().single { it.uri.lastPathSegment == id }.position >= initial + 9f
+        }
+        val before = app.library.videos().single { it.uri.lastPathSegment == id }.position
+        val label = app.getString(R.string.seek_frame)
+        for (area in listOf(surface, timeline)) {
+            area.performTouchInput {
+                down(Offset(width * 0.4f, centerY))
+                moveTo(Offset(width * 0.7f, centerY), 250)
+            }
+            screen.waitUntil(5000) {
+                screen.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty()
+            }
+            area.performTouchInput { cancel() }
+            screen.waitForIdle()
+            screen.onNodeWithContentDescription(label).assertDoesNotExist()
+            assertTrue(timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current == before.toFloat())
+            assertTrue(app.library.videos().single { it.uri.lastPathSegment == id }.position == before)
+        }
         surface.performTouchInput { swipe(Offset(width * 0.4f, centerY), Offset(width * 0.65f, centerY), 350) }
         screen.waitUntil(5000) {
-            timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= initial + 20f
+            app.library.videos().single { it.uri.lastPathSegment == id }.position >= initial + 20f
+        }
+        timeline.performTouchInput { swipe(center, Offset(width * 0.75f, centerY), 350) }
+        screen.waitUntil(5000) {
+            app.library.videos().single { it.uri.lastPathSegment == id }.position in 42..48
+        }
+        timeline.performTouchInput { swipe(center, Offset(1f, centerY), 350) }
+        screen.waitUntil(5000) {
+            app.library.videos().single { it.uri.lastPathSegment == id }.position == 0
+        }
+        screen.onNodeWithContentDescription(app.getString(R.string.forward)).performTouchInput { doubleClick() }
+        screen.waitUntil(5000) {
+            app.library.videos().single { it.uri.lastPathSegment == id }.position == 20
+        }
+        timeline.performTouchInput { click(Offset(width * 0.3f, centerY)) }
+        screen.waitUntil(5000) {
+            app.library.videos().single { it.uri.lastPathSegment == id }.position in 15..19
         }
         screen.onNodeWithContentDescription(app.getString(R.string.play)).assertExists()
         screen.onNodeWithContentDescription(app.getString(R.string.player_speed)).performClick()
@@ -97,7 +134,7 @@ class PlaybackTracksTest {
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(title).performClick()
             openTracks()
-            verifyGestures()
+            verifyGestures(id)
             screen.onNodeWithText("Chinese", substring = true).performClick().assertIsSelected()
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").performClick().assertIsSelected()

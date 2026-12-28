@@ -372,6 +372,11 @@ class FnDownloadTest {
                 }
                 assertTrue("Playback clocks after seek: $positions", positions.any { it.startsWith("00:2") })
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+                screen.waitUntil(5_000) {
+                    screen.onAllNodesWithText(titles.getValue(1)).fetchSemanticsNodes().isNotEmpty()
+                }
+                val saved = library.videos().single { it.title == titles[1] }.position
+                assertTrue("Position saved on exit: $saved", saved in 19..29)
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
                 assertEquals(totalRequests, service.requestCount)
                 otherDevice.set(45)

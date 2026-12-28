@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -56,7 +57,20 @@ class WaveFlowApp : Application(), Configuration.Provider {
         }
     }
 
-    /** 统一同步下载、导入、播放和移除后的本机索引。 */
+    /** 播放结束只替换对应记录，已经移除的副本不重新入库。 */
+    internal fun refreshPlayback(uri: Uri) {
+        val index = videos.indexOfFirst { it.uri == uri }
+        if (index < 0) {
+            return
+        }
+        val old = videos[index]
+        val updated = library.playbackSnapshot(old)
+        if (old != updated) {
+            videos = videos.toMutableList().apply { set(index, updated) }
+        }
+    }
+
+    /** 统一同步下载、导入和移除后的本机索引。 */
     internal fun refresh() {
         videos = library.videos()
     }

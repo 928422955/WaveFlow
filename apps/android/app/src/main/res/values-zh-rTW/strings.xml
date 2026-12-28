@@ -152,4 +152,5 @@
     <string name="player_brightness">亮度</string>
     <string name="player_time">播放進度</string>
     <string name="player_loading">正在載入影片</string>
+    <string name="seek_frame">進度預覽</string>
 </resources>

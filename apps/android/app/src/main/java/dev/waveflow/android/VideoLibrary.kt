@@ -107,6 +107,16 @@ internal class VideoLibrary(context: Context) {
         }.sortedByDescending { it.added }
     }
 
+    /** 退出播放只取本片时钟，保留片库已经更新的封面、收藏与下载信息。 */
+    fun playbackSnapshot(video: Video): Video {
+        val key = video.uri.toString()
+        return video.copy(
+            played = history.getLong("played:$key", video.played),
+            duration = history.getInt("duration:$key", video.duration),
+            position = history.getInt(key, video.position),
+        )
+    }
+
     /** 以稳定本地文件名保存封面，不使用片名构造路径。 */
     private fun cover(key: String): File = File(covers, "${UUID.nameUUIDFromBytes(key.toByteArray())}.jpg")
 
@@ -260,6 +270,7 @@ internal class VideoLibrary(context: Context) {
                     720,
                     480,
                 ) ?: return@withContext
+                history.edit { putFloat("aspect:$key", frame.width.toFloat() / frame.height) }
                 covers.mkdirs()
                 file.outputStream().use { output ->
                     if (!frame.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
@@ -315,7 +326,7 @@ internal class VideoLibrary(context: Context) {
             if (!downloaded) {
                 remove(key)
             }
-            for (field in listOf("name", "added", "played", "duration", "favorite", "length", "aid", "sid")) {
+            for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "aid", "sid")) {
                 remove("$field:$key")
             }
             for (field in listOf("item", "version", "baseline", "revision", "synced", "finished")) {

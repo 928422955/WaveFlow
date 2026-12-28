@@ -234,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 return@release
             }
             player = null
-            app.refresh()
+            app.refreshPlayback(current.uri)
             if (next != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 open(next)
                 return@release

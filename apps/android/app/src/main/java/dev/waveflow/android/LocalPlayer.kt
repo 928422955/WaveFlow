@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor
 import android.view.SurfaceHolder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,6 +18,7 @@ import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.math.abs
 
 internal data class PlaybackTrack(
     val id: Int,
@@ -42,10 +44,13 @@ internal class LocalPlayer(
     var closing by mutableStateOf(false)
         private set
     private var closed = false
+    private var deferredRelease: Runnable? = null
     private var loaded = false
     private var confirmed = false
     private var softwareOnly = false
     private var seekTarget = history.getInt(uri.toString(), 0)
+    private var pendingSeek by mutableStateOf<Int?>(null)
+    val displaySeconds get() = pendingSeek ?: seconds
     private val seekTimeout = Runnable { recoverSeek() }
     var speed by mutableDoubleStateOf(1.0)
         private set
@@ -62,6 +67,10 @@ internal class LocalPlayer(
     var seconds by mutableIntStateOf(0)
         private set
     var duration by mutableIntStateOf(0)
+        private set
+    private var videoWidth = 0
+    private var videoHeight = 0
+    var aspect by mutableFloatStateOf(history.getFloat("aspect:$uri", 0f))
         private set
     var cropped by mutableStateOf(false)
         private set
@@ -83,6 +92,8 @@ internal class LocalPlayer(
         engine.setOptionString("start", seekTarget.toString())
         engine.init()
         engine.addObserver(this)
+        engine.observeProperty("dwidth", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        engine.observeProperty("dheight", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_INT64)
     }
@@ -272,7 +283,7 @@ internal class LocalPlayer(
                 restoreTracks()
                 return@post
             }
-            if (!loaded) {
+            if (!loaded || (pendingSeek != null && engine.getPropertyBoolean("seeking") == true)) {
                 return@post
             }
             main.removeCallbacks(seekTimeout)
@@ -286,10 +297,11 @@ internal class LocalPlayer(
             }
             confirmed = true
             ready = true
-            if (paused) {
+            if (paused || pendingSeek != null) {
                 updateClock()
                 savePosition()
             }
+            deferredRelease?.run()
         }
     }
 
@@ -301,6 +313,7 @@ internal class LocalPlayer(
                 val verified = loaded && confirmed && duration > 0
                 loaded = false
                 confirmed = false
+                pendingSeek = null
                 when (reason) {
                     MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF -> {
                         completed = true
@@ -311,11 +324,24 @@ internal class LocalPlayer(
                     }
                     MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR -> failed = true
                 }
+                deferredRelease?.run()
             }
         }
     }
 
-    /** 由内核推送整秒变化，暂停或隐藏控制层时不需要界面定时查询。 */
+    /** 使用解码器报告的显示尺寸修正封面估值，忽略取帧时的像素舍入差。 */
+    private fun updateAspect() {
+        if (videoWidth <= 0 || videoHeight <= 0) {
+            return
+        }
+        val ratio = videoWidth.toFloat() / videoHeight
+        if (ratio in 0.1f..10f && abs(ratio - aspect) > 0.005f) {
+            aspect = ratio
+            history.edit { putFloat("aspect:$uri", ratio) }
+        }
+    }
+
+    /** 内核推送整秒与显示尺寸，不需要界面定时查询。 */
     override fun eventProperty(property: String, value: Long) {
         if (value !in 0..Int.MAX_VALUE.toLong()) {
             return
@@ -324,14 +350,29 @@ internal class LocalPlayer(
             if (closed) {
                 return@post
             }
-            if (property == "duration" && value > 0) {
-                duration = value.toInt()
-                if (ready) {
-                    history.edit { putInt("duration:$uri", duration) }
+            val number = value.toInt()
+            when (property) {
+                "dwidth" -> {
+                    videoWidth = number
+                    updateAspect()
                 }
-            }
-            if (property == "time-pos" && loaded && confirmed) {
-                acceptPosition(value.toInt())
+                "dheight" -> {
+                    videoHeight = number
+                    updateAspect()
+                }
+                "duration" -> {
+                    if (number > 0) {
+                        duration = number
+                        if (ready) {
+                            history.edit { putInt("duration:$uri", duration) }
+                        }
+                    }
+                }
+                "time-pos" -> {
+                    if (loaded && confirmed) {
+                        acceptPosition(number)
+                    }
+                }
             }
         }
     }
@@ -344,9 +385,17 @@ internal class LocalPlayer(
         engine.getPropertyInt("time-pos")?.let(::acceptPosition)
     }
 
-    /** 控制层只读取变化后的秒数，持久化仍按五秒间隔。 */
+    /** 仅明确回到片头并收到零秒确认时清除断点，普通播放每五秒保存。 */
     private fun acceptPosition(position: Int) {
-        if (position < 0 || position == seconds) {
+        if (position < 0) {
+            return
+        }
+        val rewound = pendingSeek == 0 && position == 0
+        pendingSeek = null
+        if (rewound) {
+            record(0, finished = false)
+        }
+        if (position == seconds) {
             return
         }
         seconds = position
@@ -411,9 +460,10 @@ internal class LocalPlayer(
 
     /** 只在文件就绪后提交绝对秒数跳转。 */
     fun seek(target: Int) {
-        if (!closed && loaded && duration > 0) {
+        if (!closing && loaded && duration > 0) {
             main.removeCallbacks(seekTimeout)
             seekTarget = target.coerceIn(0, duration)
+            pendingSeek = seekTarget
             confirmed = false
             engine.command(arrayOf("seek", seekTarget.toString(), "absolute+exact"))
             main.postDelayed(seekTimeout, 2500)
@@ -422,27 +472,44 @@ internal class LocalPlayer(
 
     /** 硬解冲刷后长期不出帧时，当前影片只回退一次软解，不把未确认的跳转目标写进历史。 */
     private fun recoverSeek() {
-        if (closed || !loaded || confirmed || engine.getPropertyBoolean("seeking") != true) {
+        if (closed || !loaded || confirmed) {
             return
         }
-        if (softwareOnly || engine.getPropertyString("hwdec-current") == "no") {
+        if (softwareOnly || engine.getPropertyBoolean("seeking") != true || engine.getPropertyString("hwdec-current") == "no") {
+            pendingSeek = null
             return
         }
         softwareOnly = true
         engine.setPropertyString("hwdec", "no")
         engine.command(arrayOf("seek", seekTarget.toString(), "absolute+exact"))
+        main.postDelayed(seekTimeout, 2500)
     }
 
     /** 先停观察和解码再关文件，迟到的事件不再访问原生对象。 */
     override fun close() {
-        release {}
+        if (!closed) {
+            releaseNow {}
+        }
     }
 
-    /** 停用交互后在工作线程等待视频输出释放，系统同步销毁 Surface 时仍等待解绑完成。 */
+    /** 跳转后立即返回时，最多留一段转场时间给解码器确认；超时沿用旧断点。 */
     fun release(detached: () -> Unit) {
-        if (closed) {
+        if (closing) {
             return
         }
+        closing = true
+        if (pendingSeek != null) {
+            val finish = Runnable { releaseNow(detached) }
+            deferredRelease = finish
+            main.postDelayed(finish, 250)
+            return
+        }
+        releaseNow(detached)
+    }
+
+    /** 销毁页面时不等待跳转；移除所有待执行回调后再异步解绑输出。 */
+    private fun releaseNow(detached: () -> Unit) {
+        deferredRelease = null
         savePosition()
         closed = true
         closing = true

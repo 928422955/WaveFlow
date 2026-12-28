@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +36,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -52,14 +55,22 @@ private enum class Axis { TIME, LIGHT, SOUND }
 internal class PlayerControls {
     var visible by mutableStateOf(true)
     var interaction by mutableIntStateOf(0)
-    var preview by mutableStateOf<Int?>(null)
+    var scrubbing by mutableStateOf(false)
+        private set
+    var origin by mutableIntStateOf(0)
+        private set
+    var target by mutableIntStateOf(0)
+        private set
+    val preview get() = if (scrubbing) { target } else { null }
     var holding by mutableStateOf(false)
     var dragging by mutableStateOf(false)
     var hint by mutableStateOf("")
+    var mirrored by mutableStateOf(false)
     var symbol by mutableIntStateOf(R.drawable.ic_play)
 
     /** 反馈只延续到本次交互结束，不会永久阻挡字幕。 */
-    fun feedback(icon: Int, message: String) {
+    fun feedback(icon: Int, message: String, forward: Boolean = false) {
+        mirrored = forward
         symbol = icon
         hint = message
         if (!dragging) {
@@ -67,12 +78,22 @@ internal class PlayerControls {
         }
     }
 
+    /** 暂存一次拖动的起点和目标，松手后仅保留数值供卡片淡出。 */
+    fun previewAt(player: LocalPlayer, second: Int) {
+        if (!scrubbing) {
+            origin = player.displaySeconds
+            scrubbing = true
+            hint = ""
+        }
+        target = second
+    }
+
     /** 手指松开才发出单次精确定位，系统取消手势时丢弃预览。 */
     fun finish(player: LocalPlayer, commit: Boolean) {
         if (commit) {
             preview?.let(player::seek)
         }
-        preview = null
+        scrubbing = false
         dragging = false
         hint = ""
         interaction++
@@ -82,6 +103,20 @@ internal class PlayerControls {
 /** 双击两侧跳转，中间切换暂停；长按仅临时加速，松手和取消都恢复原速。 */
 @Composable
 internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, window: Window) {
+    val system = LocalViewConfiguration.current
+    val touch = remember(system) {
+        object : ViewConfiguration by system {
+            override val doubleTapTimeoutMillis = system.doubleTapTimeoutMillis.coerceAtMost(210L)
+        }
+    }
+    CompositionLocalProvider(LocalViewConfiguration provides touch) {
+        GestureSurface(player, controls, window)
+    }
+}
+
+/** 仅在视频触控区使用较短的单击判定窗口，面板和控件沿用系统手势。 */
+@Composable
+private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window: Window) {
     val toggle = stringResource(R.string.toggle_controls)
     val vibration = LocalHapticFeedback.current
     val initial = remember(window) { window.attributes.screenBrightness }
@@ -116,9 +151,9 @@ internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, windo
                         return@detectTapGestures
                     }
                     if (player.ready && !player.completed && player.duration > 0) {
-                        val target = (player.seconds + skip).coerceIn(0, player.duration)
+                        val target = (player.displaySeconds + skip).coerceIn(0, player.duration)
                         player.seek(target)
-                        controls.feedback(R.drawable.ic_replay10, clock(target))
+                        controls.feedback(R.drawable.ic_replay10, clock(target), forward = skip > 0)
                     }
                 },
                 onLongPress = {
@@ -167,7 +202,7 @@ internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, windo
                     start = when (axis) {
                         Axis.LIGHT -> brightness(window)
                         Axis.SOUND -> player.volume
-                        else -> player.seconds
+                        else -> player.displaySeconds
                     }
                 }
                 change.consume()
@@ -176,8 +211,7 @@ internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, windo
                     distance += delta.x
                     val span = player.duration.coerceAtMost(120)
                     val target = (start + (distance * span / size.width).roundToInt()).coerceIn(0, player.duration)
-                    controls.preview = target
-                    controls.feedback(R.drawable.ic_arrow_down_up, "${clock(target)} / ${clock(player.duration)}")
+                    controls.previewAt(player, target)
                     return@detectDragGestures
                 }
                 distance -= delta.y
@@ -237,11 +271,10 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
                 R.drawable.ic_next -> R.string.player_speed
                 else -> R.string.player_time
             }
-            Icon(painterResource(controls.symbol), stringResource(label), Modifier.size(22.dp).graphicsLayer {
-                if (controls.symbol == R.drawable.ic_arrow_down_up) {
-                    rotationZ = 90f
-                }
-            }, Orange)
+            Icon(
+                painterResource(controls.symbol), stringResource(label),
+                Modifier.size(22.dp).graphicsLayer { scaleX = if (controls.mirrored) { -1f } else { 1f } }, Orange,
+            )
             Text(message.ifEmpty { last }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
         }
     }

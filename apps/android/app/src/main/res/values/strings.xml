@@ -152,4 +152,5 @@
     <string name="player_brightness">Brightness</string>
     <string name="player_time">Playback position</string>
     <string name="player_loading">Loading video</string>
+    <string name="seek_frame">Seek preview</string>
 </resources>
