@@ -1,43 +1,124 @@
-<h1 align="center">
-  <img src="apps/desktop/src-tauri/icons/icon.ico" alt="" width="64" valign="middle" /> WaveFlow
-</h1>
+<div align="center">
 
-<p align="center">
-  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-363639?style=flat" />
-  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-363639?style=flat" />
-  <img alt="libmpv" src="https://img.shields.io/badge/playback-libmpv-363639?style=flat" />
-  <img alt="Developer preview" src="https://img.shields.io/badge/status-preview-FFB16F?style=flat" />
-</p>
+<img src=".github/readme/waveflow.png" alt="" width="80" height="80" />
 
-<h2 align="center">片库留在 NAS，原片交给电脑播放。</h2>
+# WaveFlow
 
-<p align="center">从海报墙选片，接着手机上的进度看。缺字幕时，播放器已经替你填好了片名和集数。</p>
+**在 Windows 上浏览 NAS 片库，用本机显卡播放原片。**
 
-<h3 align="center">
-  <a href="#快速开始">在 Windows 上运行</a> &nbsp;·&nbsp;
-  <a href="CHANGELOG.md">更新日志</a> &nbsp;·&nbsp;
-  <a href="https://github.com/928422955/WaveFlow/actions/workflows/windows.yml">Windows 构建</a>
-</h3>
+飞牛影视 · Emby · Jellyfin · WebDAV · 本地目录
 
-## 从选片到播放
+[![Windows x64 下载](https://img.shields.io/github/v/release/928422955/WaveFlow?label=Windows%20x64&color=fa914d&style=flat-square)](https://github.com/928422955/WaveFlow/releases/latest)
+[![Windows 构建与升级测试](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml)
 
-| 想做什么 | 怎么用 |
-| --- | --- |
-| 接入已有片库 | 连接飞牛 NAS、Emby、Jellyfin、WebDAV 或本地目录。优先读取 NFO，也可按来源开启 TMDB。 |
-| 接着看 | 从首页选择「继续观看」。飞牛、Emby 和 Jellyfin 默认同步进度，本地与 WebDAV 记录在这台电脑上。 |
-| 找到这一集的字幕 | 按 `S` 搜索，自动带入片名和季集，按语言筛选。也可以拖入字幕文件。 |
-| 临时放一部电影 | 直接把视频拖进窗口，不需要导入整个目录。 |
+### [下载 Windows 最新版 ↓](https://github.com/928422955/WaveFlow/releases/latest) &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [反馈问题](https://github.com/928422955/WaveFlow/issues)
 
-### 原画播放，读得懂的播放信息
+<a href=".github/readme/home.png"><img src=".github/readme/home.png" width="100%" alt="WaveFlow 首页：从上次暂停的电影继续播放，或浏览收藏和未观看的影片" /></a>
 
-画面由本机 **libmpv** 解码，支持在兼容的 Windows 设备上使用 D3D11VA 硬解。按 `I` 看简要信息，按 `Shift + I` 看详细参数。
+<sub>Windows x64 开发预览版 · 简体中文 / 繁體中文 / English · 界面使用演示片库</sub>
 
-- **拉取速度**看每秒读到了多少数据；**缓冲速度**看每秒多读了几秒影片。缓存已满时，拉取速度可以降到零。
-- **影片版本**指片库里已有的不同文件。飞牛原画播放可用，WaveFlow 的飞牛服务端转码切档还没接通。
+</div>
 
-## 快速开始
+## 第一次播放
 
-目前从源码运行。需要 Windows x64、Visual Studio C++ 构建工具及 Windows SDK、WebView2、Rust MSVC、Node.js 24 和 pnpm 10.12.4。
+下载并运行 [WaveFlow v0.1.0 · Windows x64 安装包](https://github.com/928422955/WaveFlow/releases/download/v0.1.0/WaveFlow_0.1.0_x64-setup.exe)（53 MB）。安装包已包含 libmpv，无需另装播放器或解码包。
+
+- **已有媒体服务器**：点左下角 **＋**，选择飞牛影视、Emby 或 Jellyfin，填写服务地址并登录。飞牛请使用影视兼容服务地址，通常是 `8005` 端口。
+- **影片放在文件夹里**：选择本地目录或 WebDAV。已有的 NFO 可以直接读取，也可以按来源开启 TMDB 刮削。
+- **只想看一个文件**：把视频拖进窗口即可播放。一次拖入多个文件，会按顺序加入临时队列。
+
+## 从片库到播放器
+
+<table>
+<tr>
+<td width="42%" valign="middle">
+
+### 从海报挑一部电影
+
+按类型、评分或观看状态浏览。橙色进度条标出看了一半的影片，海报下方可以直接看到年份、片长和评分。
+
+想找特定影片？按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索已浏览或已索引的内容。
+
+</td>
+<td width="58%">
+<a href=".github/readme/movies.png"><img src=".github/readme/movies.png" width="100%" alt="电影海报墙，显示评分、片长、类型和播放进度" /></a>
+</td>
+</tr>
+<tr>
+<td valign="middle">
+
+### 接着上次那一集
+
+打开剧集就能看到上次停在哪一集、还剩多久。点 **继续播放** 回到暂停处，或展开季列表换一集。
+
+飞牛影视、Emby 和 Jellyfin 默认同步播放进度。本地目录和 WebDAV 的进度保存在这台电脑上。
+
+</td>
+<td>
+<a href=".github/readme/series.png"><img src=".github/readme/series.png" width="100%" alt="剧集详情：第一季第三集暂停在 22:18，底部可按缩略图选集" /></a>
+</td>
+</tr>
+</table>
+
+### 字幕跟着影片找
+
+播放时按 <kbd>S</kbd> 打开 **音轨与字幕**。搜索会自动带入片名、季和集，再按语言筛选；只有识别有误时才需要改词。已有字幕文件也可以直接拖入。
+
+希望缺字幕时自动查找？在 **样式与同步** 中开启 **自动匹配在线字幕**。这项功能默认关闭。
+
+### 原片在本机解码
+
+WaveFlow 通过 libmpv 播放原片，在兼容设备上使用 D3D11VA 硬件解码。按 <kbd>Shift</kbd> + <kbd>I</kbd> 查看解码器、帧率、码率、音画偏差和缓冲情况。
+
+遇到卡顿时，可以对照看两个数：**拉取速度**是每秒读入的数据量，**缓冲速度**是每秒读入的影片时长。缓存已满时，拉取速度降到零是正常的。
+
+> **当前限制** · 飞牛支持原画直放和切换片库中已有的文件版本，暂不支持请求服务器实时转码切换码率。当前仅提供 Windows x64 安装包。
+
+## 使用指南
+
+<details>
+<summary><strong>常用快捷键</strong></summary>
+
+| 操作 | 快捷键 |
+| :--- | :--- |
+| 播放 / 暂停 | `Space` |
+| 后退 / 前进 10 秒 | `←` / `→` |
+| 调整音量 / 静音 | `↑` `↓` / `M` |
+| 上一章 / 下一章 | `Page Up` / `Page Down` |
+| 减速 / 加速 | `[` / `]` |
+| 音轨与字幕 / 显示或隐藏字幕 | `S` / `V` |
+| 画面设置 / 播放信息 | `Q` / `I` |
+| 置顶小窗 / 全屏 | `P` / `F` |
+| 取消拖动、收起面板或退出当前模式 | `Esc` |
+
+</details>
+
+<details>
+<summary><strong>如何检查更新？</strong></summary>
+
+点击片库右上角的 WaveFlow 图标即可手动检查、查看更新日志或关闭自动更新。
+
+安装版连接或恢复媒体源后，每 6 小时检查一次。新版会在后台下载并验证签名。右上角出现 **有更新** 后，点击才会重启安装。播放时不会弹窗或自动重启。
+
+</details>
+
+<details>
+<summary><strong>哪些数据会离开这台电脑？</strong></summary>
+
+- 飞牛影视、Emby 和 Jellyfin 会收到对应影片的播放进度。来源凭据保存在系统凭据库中。
+- 在线字幕搜索会向字幕服务发送片名或影视编号、季集号。只使用内嵌或本地字幕时，无需在线搜索。
+- 开启 TMDB 刮削会查询影片信息。检查更新时会访问 GitHub Releases。
+
+</details>
+
+## 参与开发
+
+桌面端使用 Tauri 2、Vue 和 Rust，播放核心位于 [waveflow-core](crates/waveflow-core)。前端任务由 Turborepo 管理。
+
+<details>
+<summary><strong>在 Windows 上从源码运行</strong></summary>
+
+需要 Visual Studio C++ 构建工具、Windows SDK、WebView2、Rust MSVC、Node.js 24 和 pnpm 10.12.4。
 
 ```powershell
 git clone https://github.com/928422955/WaveFlow.git
@@ -47,46 +128,24 @@ pnpm setup:mpv
 pnpm dev
 ```
 
-`setup:mpv` 使用系统的 `curl.exe` 和支持 7z 的 `tar.exe`，下载并校验固定版本的 libmpv，放在本地 `.local` 目录。启动后直接进入片库，点 **添加来源**，或拖入视频临时播放。
-
-<details>
-<summary><strong>快捷键</strong></summary>
-
-| 操作 | 按键 |
-| --- | --- |
-| 搜索已浏览或已索引的内容 | `Ctrl + K` |
-| 返回 / 前进 | `Alt + ←` / `Alt + →` |
-| 播放 / 暂停 | `Space` |
-| 音轨与字幕 / 切换字幕显示 | `S` / `V` |
-| 画面设置 / 播放信息 | `Q` / `I` |
-| 置顶小窗 / 全屏 | `P` / `F` |
-| 取消拖动、收起面板或退出当前模式 | `Esc` |
+`setup:mpv` 通过系统的 `curl.exe` 和支持 7z 的 `tar.exe` 下载并校验固定版本的 libmpv，输出到 `.local`。
 
 </details>
 
 <details>
-<summary><strong>哪些信息会发给外部服务？</strong></summary>
+<summary><strong>测试、签名与发布</strong></summary>
 
-在线搜索会把片名或影视编号、季集号发给字幕服务，不需要单独填写令牌。自动匹配默认关闭，在「字幕 → 样式与同步」中按需开启。也可以只加载本地字幕。
+| 命令 | 用途 |
+| :--- | :--- |
+| `pnpm check` / `pnpm test` | 类型检查、前端与 Rust 单元测试 |
+| `pnpm e2e` | 桌面端回归测试。需要 FFmpeg 和空闲的 1420 端口 |
+| `pnpm test:update` | 使用临时密钥构建两版独立安装包，验证错误签名、缓存损坏、静默下载、重启及配置保留 |
+| `pnpm package:windows` | 使用与内置公钥匹配的 `TAURI_SIGNING_PRIVATE_KEY` 生成安装包、签名、SHA-256 和更新清单 |
 
-飞牛、Emby 和 Jellyfin 向对应服务器报告当前播放进度，不批量上传本机历史。来源凭据保存在系统凭据库。
+[Windows 工作流](.github/workflows/windows.yml) 在推送到 main 时执行完整升级测试。发版前同步 Tauri 和 Rust 版本，补充 [更新日志](CHANGELOG.md)，再推送对应的 `vX.Y.Z` 标签。核对草稿中的四个附件后，将其公开为 Latest，客户端才能获取更新。
+
+更新包签名用于客户端验签，不等同于 Windows Authenticode 签名。请勿提交私钥。
 
 </details>
 
-## 版本与更新
-
-安装版在连接或恢复媒体源后自动检查更新，之后每 6 小时检查一次。发现新版本后在后台下载、校验签名。**右上角出现「有更新」后，点击就会重启安装。** 播放时不弹窗，也不会自动重启。
-
-点击右上角的 WaveFlow 图标可手动检查、查看更新日志或关闭自动下载，无需连接 NAS。安装包和更新清单只从 [正式发布页](https://github.com/928422955/WaveFlow/releases) 获取。尚未发布正式版本时不会提供在线更新。
-
-## 参与开发
-
-Turborepo 管理前端任务，Tauri 2 连接 Vue 和 Rust，播放内核位于 `crates/waveflow-core`。本地运行 `pnpm check` 和 `pnpm test`。桌面端到端测试另需 FFmpeg，运行 `pnpm e2e` 前先退出占用 1420 端口的开发实例。
-
-### Windows 打包与升级测试
-
-- `pnpm test:update`：使用一次性密钥和本机回环服务构建两个测试版本，安装独立的 Windows 测试应用，检查错误签名、后台下载、重启升级、来源保留和手动检查。结束后卸载测试应用。
-- `pnpm package:windows`：使用环境变量 `TAURI_SIGNING_PRIVATE_KEY` 生成安装包、签名、SHA-256 和 `latest.json`，输出到 `.local/release`。密钥必须与应用内公钥对应，不能提交到仓库。
-- GitHub Actions 在推送到 main 或手动触发时执行完整升级测试；PR 只跑检查和单测。发布前同步 Tauri 版本、Rust 版本和 [更新日志](CHANGELOG.md)。推送对应的 `vX.Y.Z` 标签生成 GitHub Release 草稿，核对附件后再公开。更新签名不等于 Windows Authenticode 签名。
-
-Windows x64 优先，macOS 和 Linux 尚未提供安装包。
+遇到问题时，请在 [Issues](https://github.com/928422955/WaveFlow/issues) 附上应用版本、Windows 版本、媒体源类型和复现步骤。请移除服务器地址、账号、令牌及私人文件路径。
