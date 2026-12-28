@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Network
 import android.util.LruCache
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -14,9 +15,13 @@ import okhttp3.Request
 import uniffi.waveflow_mobile.MediaException
 import uniffi.waveflow_mobile.MediaLibrary
 
+private const val DISK_LIMIT = 64L * 1024 * 1024
 private const val MAX_POSTER_BYTES = 4L * 1024 * 1024
 
-internal class PosterCache(private val transport: WifiTransfer) {
+internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) {
+    private val directory = File(cacheDir, "shelf-art")
+    private val diskLock = Any()
+    @Volatile private var generation = 0L
     private val slots = List(3) { Mutex() }
     private val images = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         /** 按真实像素占用淘汰，限制在大目录内滚动时的内存。 */
@@ -24,6 +29,60 @@ internal class PosterCache(private val transport: WifiTransfer) {
     }
 
     val allocatedBytes get() = images.size().toLong()
+
+    /** 仅统计首页在线图片，不包含下载副本的封面与视频。 */
+    fun diskBytes(): Long = directory.listFiles().orEmpty().sumOf { it.length() }
+
+    /** 图片版本参与键值；旧图按写入时间淘汰，不缓存原片地址或授权信息。 */
+    private fun persist(file: File, data: ByteArray, started: Long) {
+        synchronized(diskLock) {
+            if (started != generation) {
+                return
+            }
+            try {
+                directory.mkdirs()
+                val part = File.createTempFile("cover-", ".tmp", directory)
+                try {
+                    part.writeBytes(data)
+                    if (!part.renameTo(file)) {
+                        return
+                    }
+                } finally {
+                    part.delete()
+                }
+                val files = directory.listFiles().orEmpty()
+                var size = files.sumOf { it.length() }
+                if (size > DISK_LIMIT) {
+                    for (old in files.sortedBy { it.lastModified() }) {
+                        val bytes = old.length()
+                        if (old.delete()) {
+                            size -= bytes
+                        }
+                        if (size <= DISK_LIMIT * 3 / 4) {
+                            break
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                return
+            }
+        }
+    }
+
+    /** 删除账号或清理缓存时只移除对应的在线图片。 */
+    fun removeAccount(account: String? = null): Long = synchronized(diskLock) {
+        generation++
+        var removed = 0L
+        for (file in directory.listFiles().orEmpty()) {
+            if (account == null || file.name.startsWith("$account-")) {
+                val size = file.length()
+                if (file.delete()) {
+                    removed += size
+                }
+            }
+        }
+        removed
+    }
 
     /** 复用同一账号、条目和图片版本；同键串行，切换来源后不可命中旧图。 */
     suspend fun get(
@@ -33,14 +92,30 @@ internal class PosterCache(private val transport: WifiTransfer) {
         tag: String,
         required: Network? = null,
         wide: Boolean = false,
+        account: String? = null,
     ): Bitmap? {
         if (tag.isBlank()) {
             return null
         }
+        val started = generation
         val key = downloadId(owner, item, if (wide) { "wide:$tag" } else { tag })
         images.get(key)?.let { return it }
         return slots[Math.floorMod(key.hashCode(), slots.size)].withLock {
             images.get(key)?.let { return@withLock it }
+            val file = account?.let { File(directory, "$it-$key") }
+            if (file != null) {
+                val cached = withContext(Dispatchers.IO) {
+                    try {
+                        if (file.length() in 1..MAX_POSTER_BYTES) { decode(file.readBytes(), wide) } else { null }
+                    } catch (_: IOException) {
+                        null
+                    }
+                }
+                if (cached != null) {
+                    images.put(key, cached)
+                    return@withLock cached
+                }
+            }
             val request = try {
                 connection.poster(item, tag, wide)
             } catch (_: MediaException) {
@@ -63,7 +138,12 @@ internal class PosterCache(private val transport: WifiTransfer) {
                             ) {
                                 return@execute null
                             }
-                            decode(body.bytes(), wide)
+                            val bytes = body.bytes()
+                            val bitmap = decode(bytes, wide)
+                            if (file != null && bitmap != null) {
+                                persist(file, bytes, started)
+                            }
+                            bitmap
                         }
                     } catch (_: IOException) {
                         null

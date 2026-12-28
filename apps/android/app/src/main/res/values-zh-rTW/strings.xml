@@ -165,7 +165,7 @@
     <string name="storage_cache">快取</string>
     <string name="storage_other">其他</string>
     <string name="cache_group">可清理</string>
-    <string name="cache_posters">圖片快取 · 記憶體</string>
+    <string name="cache_posters">圖片快取</string>
     <string name="cache_updates">更新安裝檔</string>
     <string name="cache_clear">清除快取 · %1$s</string>
     <string name="cache_empty">暫無快取</string>
@@ -184,6 +184,7 @@
     <string name="remove_server_hint">移除登入資訊，保留已下載的影片。</string>
     <string name="server_expired">請重新登入</string>
     <string name="save_login_failed">已連線，登入狀態未能儲存</string>
+    <string name="home_unavailable">暫時無法連接媒體庫</string>
     <string name="home_movies">最新電影</string>
     <string name="home_shows">最新影集</string>
     <string name="profile">我的</string>
@@ -198,7 +199,8 @@
     <string name="caption_error">字幕載入失敗</string>
     <string name="caption_applied">已載入字幕</string>
     <string name="caption_no_match">找不到相符字幕</string>
-    <string name="caption_notice">搜尋時僅向迅雷傳送上方關鍵字。</string>
+    <string name="caption_searching">正在搜尋字幕…</string>
+    <string name="caption_search_failed">搜尋失敗</string>
     <string name="source_library">來自 %1$s</string>
     <string name="media_duration">片長</string>
     <string name="decode_type">解碼方式</string>

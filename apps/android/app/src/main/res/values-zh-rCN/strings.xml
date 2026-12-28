@@ -165,7 +165,7 @@
     <string name="storage_cache">缓存</string>
     <string name="storage_other">其他</string>
     <string name="cache_group">可清理</string>
-    <string name="cache_posters">图片缓存 · 内存</string>
+    <string name="cache_posters">图片缓存</string>
     <string name="cache_updates">更新安装包</string>
     <string name="cache_clear">清理缓存 · %1$s</string>
     <string name="cache_empty">暂无缓存</string>
@@ -184,6 +184,7 @@
     <string name="remove_server_hint">移除登录信息，保留已下载的影片。</string>
     <string name="server_expired">请重新登录</string>
     <string name="save_login_failed">已连接，登录状态未能保存</string>
+    <string name="home_unavailable">暂时无法连接媒体库</string>
     <string name="home_movies">最新电影</string>
     <string name="home_shows">最新剧集</string>
     <string name="profile">我的</string>
@@ -198,7 +199,8 @@
     <string name="caption_error">字幕加载失败</string>
     <string name="caption_applied">已加载字幕</string>
     <string name="caption_no_match">没有找到匹配的字幕</string>
-    <string name="caption_notice">搜索时仅向迅雷发送上方关键词。</string>
+    <string name="caption_searching">正在搜索字幕…</string>
+    <string name="caption_search_failed">搜索失败</string>
     <string name="source_library">来自 %1$s</string>
     <string name="media_duration">时长</string>
     <string name="decode_type">解码方式</string>

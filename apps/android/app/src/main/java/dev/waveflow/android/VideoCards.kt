@@ -156,7 +156,6 @@ internal fun Home(
     source: MediaSource,
     openTitle: (HomeTitle) -> Unit,
     playTitle: (HomeTitle) -> Unit,
-    servers: (@Composable () -> Unit)?,
 ) {
     val featured = remember(videos) {
         videos.filter(LibraryGroup.STARTED::includes).sortedByDescending { it.played }
@@ -168,7 +167,7 @@ internal fun Home(
         contentPadding = PaddingValues(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        if (featured.isNotEmpty() && (localResume || source.catalog.feeds.isEmpty())) {
+        if (featured.isNotEmpty() && (localResume || (!source.listingServers && source.catalog.feeds.isEmpty()))) {
             item("local-feature") { LocalFeature(featured, onPlay, show) }
         }
         onlineShelves(source, localResume, openTitle, playTitle)
@@ -177,9 +176,6 @@ internal fun Home(
         }
         if (favorites.isNotEmpty()) {
             item { VideoShelf(favorites, R.string.favorites, show, quick) { browse(LibraryGroup.FAVORITES) } }
-        }
-        if (servers != null) {
-            item { servers() }
         }
     }
 }

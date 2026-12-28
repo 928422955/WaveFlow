@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.test.filters.SdkSuppress
@@ -50,7 +51,7 @@ class PlaybackTracksTest {
 
     /** 暂停后双击、横滑都应只改变时钟，不自动恢复播放；切换倍速不丢失选轨入口。 */
     private fun verifyGestures(id: String) {
-        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performClick()
+        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
         screen.onNodeWithContentDescription(app.getString(R.string.pause)).performClick()
         val surface = screen.onNodeWithContentDescription(app.getString(R.string.toggle_controls))
         val timeline = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
@@ -107,7 +108,7 @@ class PlaybackTracksTest {
 
     /** 关闭轨道面板再退出播放，回到同一份临时副本的详情页。 */
     private fun leavePlayer() {
-        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performClick()
+        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
         screen.onNodeWithContentDescription(app.getString(R.string.back)).performClick()
     }
 

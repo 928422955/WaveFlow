@@ -107,8 +107,11 @@ internal class MediaSource(
         private set
     val activeServer get() = selectedServer?.takeIf { session != null }
     private val downloader = OriginalDownload(app, library)
-    val posters = PosterCache(downloader.transport)
-    val catalog = HomeCatalog(scope, accounts, posters)
+    private val homeCache = HomeCache(app)
+    var listingServers by mutableStateOf(true)
+        private set
+    val posters = PosterCache(downloader.transport, app.cacheDir)
+    val catalog = HomeCatalog(scope, accounts, posters, homeCache)
     var addedServer by mutableLongStateOf(0L)
         private set
     private var homeDepth = 0
@@ -166,6 +169,7 @@ internal class MediaSource(
             val saved = accounts.list()
             servers = (servers + saved).distinctBy { it.id }
             refreshHome()
+            listingServers = false
         }
         scope.launch {
             try {
@@ -283,6 +287,10 @@ internal class MediaSource(
         accounts.remove(server)
         servers = servers.filterNot { it.id == server.id }
         refreshHome()
+        scope.launch {
+            homeCache.replace(server.id, emptyMap())
+            withContext(Dispatchers.IO) { posters.removeAccount(server.id) }
+        }
         if (recentAddress(server.type) == server.address) {
             forgetAddress(server.type)
         }

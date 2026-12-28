@@ -1,6 +1,5 @@
 package dev.waveflow.android
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,6 +31,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -109,17 +110,13 @@ internal fun ServerDiscoverySheet(type: Provider, known: HttpUrl?, dismiss: () -
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(
-            Modifier.fillMaxWidth().animateContentSize().verticalScroll(rememberScrollState())
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(start = 22.dp, end = 22.dp, bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val title = if (searching) { R.string.finding_servers } else { R.string.find_server }
-                Text(stringResource(title), Modifier.weight(1f), Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-                RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
-            }
-            AnimatedVisibility(searching) {
-                LinearProgressIndicator(Modifier.fillMaxWidth(), color = type.tint, trackColor = Panel)
+            if (searching) {
+                val label = stringResource(R.string.finding_servers)
+                LinearProgressIndicator(Modifier.fillMaxWidth().semantics { paneTitle = label }, color = type.tint, trackColor = Panel)
             }
             for (server in results) {
                 SourceRow(server.name, server.address, type.icon, true) { choose(server.address) }

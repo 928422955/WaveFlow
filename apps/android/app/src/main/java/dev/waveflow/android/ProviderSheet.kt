@@ -7,10 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -57,7 +54,7 @@ internal enum class Provider(
     HTTP("http", R.string.provider_http, R.drawable.ic_link, Color(0xFFFFC778)),
 }
 
-/** 首页与来源面板使用相同的账号标识，避免同一服务器上的多个用户混淆。 */
+/** 来源面板显示账号标识，避免同一服务器上的多个用户混淆。 */
 @Composable
 private fun ServerIdentity(server: SavedServer, active: Boolean, modifier: Modifier = Modifier) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -71,32 +68,6 @@ private fun ServerIdentity(server: SavedServer, active: Boolean, modifier: Modif
         }
         if (active) {
             Box(Modifier.size(7.dp).background(Orange, CircleShape))
-        }
-    }
-}
-
-/** 有本机内容时位于续播下方，没有影片时也可直接进入已保存的片库。 */
-@Composable
-internal fun ServerShelf(source: MediaSource, manage: () -> Unit, open: (SavedServer) -> Unit) {
-    Column {
-        Row(
-            Modifier.fillMaxWidth().clickable(onClick = manage).padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(stringResource(R.string.my_servers), Modifier.weight(1f), Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(16.dp), Muted)
-        }
-        LazyRow(contentPadding = PaddingValues(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(source.servers, key = { it.id }) { server ->
-                val active = server == source.activeServer
-                ServerIdentity(
-                    server, active,
-                    Modifier.animateItem().fillParentMaxWidth(0.82f).clip(RoundedCornerShape(18.dp))
-                        .background(Panel).clickable(enabled = active || (!source.running && !source.loading)) {
-                            open(server)
-                        }.padding(16.dp),
-                )
-            }
         }
     }
 }
@@ -161,7 +132,6 @@ internal fun ProviderSheet(source: MediaSource, dismiss: () -> Unit, open: (Save
             if (saved) {
                 ServerList(source, open)
             }
-            Text(stringResource(R.string.source_add), Modifier.padding(top = if (saved) { 22.dp } else { 0.dp }), color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             for (servers in listOf(true, false)) {
                 val rows = Provider.entries.filter { it.mediaServer == servers && (!source.offline || it == Provider.LOCAL) }
                 if (rows.isEmpty()) {

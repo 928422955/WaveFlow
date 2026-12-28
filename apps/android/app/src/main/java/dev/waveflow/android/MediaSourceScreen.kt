@@ -126,7 +126,7 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
 @Composable
 internal fun MediaSourceScreen(
     source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
-    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit,
+    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, dismissNotice: () -> Unit,
 ) {
     val type = source.provider ?: return
     val folder = source.folder
@@ -136,7 +136,7 @@ internal fun MediaSourceScreen(
     if (folder != null && (folder.show != null || folder.episodes.isNotEmpty()) &&
         editions == null && source.openingTitle == null
     ) {
-        SeriesScreen(source, folder, back, downloads, queued, play, stream)
+        SeriesScreen(source, folder, back, downloads, queued, play, stream, dismissNotice)
         return
     }
     val title = source.openingTitle?.entry?.name ?: editions?.video?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
@@ -326,9 +326,8 @@ private fun DownloadOptions(source: MediaSource, editions: Editions, dismiss: ()
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Ink,
     ) {
-        LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Text(stringResource(R.string.originals), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
                 if (source.loading) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }

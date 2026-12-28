@@ -301,7 +301,7 @@ class FnDownloadTest {
             screen.onNodeWithTag("episode-option-2").performClick().assertIsSelected()
             val playThird = context.getString(R.string.play) + " · " + context.getString(R.string.series_number, 3)
             screen.onNode(hasTestTag("preview-play") and hasText(playThird)).assertExists()
-            screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+            screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
             screen.onNode(hasTestTag("series-play") and hasText(playFirst)).assertExists()
             assertTrue(requests.isEmpty())
             screen.onNodeWithContentDescription(context.getString(R.string.series_download)).performClick()
@@ -335,12 +335,24 @@ class FnDownloadTest {
                 click(context.getString(R.string.play_and_choose_tracks))
                 val off = context.getString(R.string.sub_off)
                 screen.waitUntil(15_000) { screen.onAllNodesWithText(off).fetchSemanticsNodes().isNotEmpty() }
-                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+                click(context.getString(R.string.caption_search))
+                screen.onNode(hasSetTextAction()).assertExists()
+                screen.onNodeWithContentDescription(context.getString(R.string.clear)).performClick()
+                screen.onNodeWithText(context.getString(R.string.search)).assertIsNotEnabled()
+                screen.runOnIdle { screen.activity.onBackPressedDispatcher.onBackPressed() }
+                screen.onNodeWithText(off).assertExists()
+                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
+                screen.onNodeWithContentDescription(context.getString(R.string.player_speed)).performClick()
+                screen.onNodeWithTag("inline-rates").assertExists()
+                screen.onNodeWithTag("gesture-sheet").assertDoesNotExist()
+                click("1.5×")
+                screen.onNodeWithTag("inline-rates").assertDoesNotExist()
+                screen.onNodeWithText("1.5×").assertExists()
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
                 screen.waitUntil(8_000) { screen.onAllNodesWithTag("series-detail").fetchSemanticsNodes().isNotEmpty() }
             } else {
                 screen.onNodeWithText(context.getString(R.string.play_and_choose_tracks)).assertExists()
-                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
             }
             assertEquals(3, requests.size)
             repeat(2) { screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick() }
@@ -382,7 +394,7 @@ class FnDownloadTest {
                 screen.onNodeWithContentDescription(context.getString(R.string.tracks)).performClick()
                 click("eng")
                 screen.onNodeWithText("eng").assertIsSelected()
-                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+                screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
                 screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
                     .performSemanticsAction(SemanticsActions.SetProgress) { it(58f) }
                 val stopped = context.getString(R.string.missing_episode)

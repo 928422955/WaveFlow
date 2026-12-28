@@ -165,7 +165,7 @@
     <string name="storage_cache">Cache</string>
     <string name="storage_other">Other</string>
     <string name="cache_group">Temporary files</string>
-    <string name="cache_posters">Images in memory</string>
+    <string name="cache_posters">Image cache</string>
     <string name="cache_updates">Update packages</string>
     <string name="cache_clear">Clear cache · %1$s</string>
     <string name="cache_empty">Cache is empty</string>
@@ -184,6 +184,7 @@
     <string name="remove_server_hint">Removes the saved sign-in. Downloads stay on this device.</string>
     <string name="server_expired">Sign in again to continue.</string>
     <string name="save_login_failed">Connected, but could not save sign-in.</string>
+    <string name="home_unavailable">Can’t reach your library</string>
     <string name="home_movies">Recently added movies</string>
     <string name="home_shows">Recently added series</string>
     <string name="profile">Me</string>
@@ -198,7 +199,8 @@
     <string name="caption_error">Could not load subtitles</string>
     <string name="caption_applied">Subtitles loaded</string>
     <string name="caption_no_match">No matching subtitles</string>
-    <string name="caption_notice">Search sends only the text above to Xunlei.</string>
+    <string name="caption_searching">Searching…</string>
+    <string name="caption_search_failed">Search failed</string>
     <string name="source_library">From %1$s</string>
     <string name="media_duration">Duration</string>
     <string name="decode_type">Decoder</string>

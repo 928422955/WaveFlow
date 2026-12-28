@@ -207,8 +207,6 @@ internal fun LibraryScreen(
             onPlay(copy)
         }
     }
-    val showServers = !source.offline && source.servers.isNotEmpty()
-    val shelf: @Composable () -> Unit = { ServerShelf(source, addMedia, openServer) }
     val openDownloads = {
         snack.currentSnackbarData?.dismiss()
         downloads = true
@@ -262,7 +260,7 @@ internal fun LibraryScreen(
                     MediaSourceScreen(source, {
                         reconnecting = false
                         browsing = false
-                    }, openDownloads, queued, playVideo, onStream)
+                    }, openDownloads, queued, playVideo, onStream) { snack.currentSnackbarData?.dismiss() }
                 }
                 Page.DETAIL -> {
                     val entering = remember { detail }
@@ -307,10 +305,16 @@ internal fun LibraryScreen(
                                 Column(Modifier.fillMaxSize()) {
                                     when (section) {
                                         Tab.HOME -> {
+                                            val feeds = source.catalog.feeds
                                             when {
-                                                videos.isNotEmpty() || showServers || source.catalog.feeds.isNotEmpty() ->
-                                                    Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle, shelf.takeIf { showServers })
-                                                else -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
+                                                videos.isNotEmpty() || source.listingServers || feeds.any { it.loading || it.sections.isNotEmpty() } ->
+                                                    Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle)
+                                                feeds.isEmpty() -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
+                                                feeds.any { it.expired } -> EmptyCollection(R.drawable.wave_mark, R.string.server_expired, R.string.connect, addMedia)
+                                                feeds.any { it.unavailable } -> EmptyCollection(R.drawable.wave_mark, R.string.home_unavailable, R.string.retry) {
+                                                    source.refreshHome(reload = true)
+                                                }
+                                                else -> EmptyCollection(R.drawable.wave_mark, R.string.library_blank, R.string.source_add, addMedia)
                                             }
                                         }
                                         Tab.LIBRARY -> {

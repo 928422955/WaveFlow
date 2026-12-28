@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -115,7 +116,7 @@ internal fun EpisodePlay(episode: EpisodeState, source: MediaSource, modifier: M
 @Composable
 internal fun SeriesScreen(
     source: MediaSource, folder: Folder, back: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
-    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit,
+    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, dismissNotice: () -> Unit,
 ) {
     val show = folder.show
     val details by produceState<SeriesDetails?>(null, show?.key, source.provider) {
@@ -138,12 +139,15 @@ internal fun SeriesScreen(
     val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }
     val watch = rememberTransferAction(playing = true)
     var panel by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
+    var cached by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
     var focused by remember(folder) { mutableStateOf(current) }
     var expanded by rememberSaveable(show?.key) { mutableStateOf(false) }
     var hidden by rememberSaveable { mutableStateOf(false) }
     val compact by remember(folder) { derivedStateOf { folder.listState.firstVisibleItemIndex > 0 } }
     val open: (SeriesPanel, Int) -> Unit = { target, index ->
+        dismissNotice()
         focused = index
+        cached = null
         panel = target
     }
     val start: (EpisodeState, Boolean) -> Unit = { episode, tracks ->
@@ -161,7 +165,9 @@ internal fun SeriesScreen(
         }
     }
     BackHandler(onBack = back)
-    Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail")) {
+    val target = panel
+    val behind = if (target == null) { Modifier } else { Modifier.clearAndSetSemantics {} }
+    Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail").then(behind)) {
         LazyColumn(state = folder.listState, contentPadding = PaddingValues(bottom = 28.dp)) {
             item {
                 val artwork = listOfNotNull(entry, show, season).firstOrNull {
@@ -293,10 +299,11 @@ internal fun SeriesScreen(
             Text(stringResource(it), Modifier.align(Alignment.BottomCenter).background(Panel).padding(12.dp), Orange)
         }
     }
-    val target = panel
-    if (target != null) {
-        EpisodeSheet(source, episodes, current, focused, target, hidden, { hidden = !hidden }, { panel = null },
-            downloads, queued, start)
+    val sheet = target ?: cached
+    if (sheet != null) {
+        EpisodeSheet(source, episodes, current, focused, sheet, target != null, hidden, { hidden = !hidden },
+            close = { panel = null }, retain = { cached = sheet; panel = null },
+            downloads = downloads, queued = queued, play = start)
     }
 }
 

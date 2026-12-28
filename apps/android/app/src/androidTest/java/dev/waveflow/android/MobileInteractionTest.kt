@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -21,8 +22,11 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
@@ -55,10 +59,12 @@ class MobileInteractionTest {
     fun liveSeriesDetail() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("liveSeries") == "true")
-        val app = activity().application as WaveFlowApp
+        val activity = activity()
+        val app = activity.application as WaveFlowApp
         screen.waitUntil(16_000) {
             app.source.catalog.section("Series").isNotEmpty() && app.source.catalog.feeds.none { it.loading }
         }
+        screen.onNodeWithText(app.getString(R.string.my_servers)).assertDoesNotExist()
         val show = app.source.catalog.section("Series").first()
         screen.onNode(hasText(show.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
         screen.waitUntil(15_000) {
@@ -68,10 +74,19 @@ class MobileInteractionTest {
         check(folder.show?.key == show.entry.key)
         check(folder.episodes.isNotEmpty())
         screen.onNodeWithTag("series-play").assertIsDisplayed()
-        screen.onNodeWithTag("series-all").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithTag("series-all").performScrollTo()
+        screen.onNodeWithTag("series-all").performSemanticsAction(SemanticsActions.OnClick)
         screen.onNodeWithTag("preview-play").assertIsDisplayed()
-        screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
-        screen.onNodeWithTag("series-detail").assertIsDisplayed()
+        screen.onNodeWithText(app.getString(R.string.series_choose)).assertDoesNotExist()
+        screen.onNodeWithTag("gesture-sheet").performTouchInput { swipeDown() }
+        screen.onNodeWithTag("series-play").assertIsDisplayed()
+        screen.onNodeWithTag("series-all").performTouchInput { click() }
+        screen.onNodeWithTag("preview-play").assertIsDisplayed()
+        screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(center.x, 12f)) }
+        screen.onNodeWithContentDescription(app.getString(R.string.series_download)).performTouchInput { click() }
+        screen.onNodeWithText(app.getString(R.string.series_all_available)).assertIsDisplayed()
+        screen.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+        screen.onNodeWithTag("series-play").assertIsDisplayed()
     }
 
     /** 窄屏长名称和不同长度的编码切换选中态，左右边界与行高都应保持稳定。 */

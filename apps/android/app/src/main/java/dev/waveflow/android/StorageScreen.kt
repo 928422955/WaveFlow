@@ -68,12 +68,12 @@ internal fun updateFiles(directory: File): List<File> = directory.listFiles().or
 private suspend fun usage(context: Context, source: MediaSource): Usage = withContext(Dispatchers.IO) {
     val storage = StatFs(context.filesDir.path)
     val packages = updateFiles(File(context.cacheDir, "updates")).sumOf { it.length() }
-    Usage(storage.totalBytes, storage.availableBytes, source.posters.allocatedBytes, packages)
+    Usage(storage.totalBytes, storage.availableBytes, source.posters.allocatedBytes + source.posters.diskBytes(), packages)
 }
 
 /** 仅对成功删除的安装包和已淘汰的位图计数，不处理下载中的视频。 */
 private suspend fun clearCache(context: Context, source: MediaSource): Long = withContext(Dispatchers.IO) {
-    var removed = source.posters.allocatedBytes
+    var removed = source.posters.allocatedBytes + source.posters.removeAccount()
     source.posters.clear()
     for (file in updateFiles(File(context.cacheDir, "updates"))) {
         val bytes = file.length()

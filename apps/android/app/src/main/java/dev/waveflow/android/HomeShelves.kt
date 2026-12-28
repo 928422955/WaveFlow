@@ -1,7 +1,5 @@
 package dev.waveflow.android
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,6 +25,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,16 +48,15 @@ import androidx.compose.ui.unit.sp
 /** 首页只拉取可见条目的图片，图片按服务器账号隔离。 */
 @Composable
 private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = false) {
-    val poster by produceState<ImageBitmap?>(null, title.feed, title.entry.key, title.entry.coverTag) {
-        value = title.feed.poster(title.entry, wide)?.asImageBitmap()
+    val poster by key(title.feed, title.entry.key, wide) {
+        produceState<ImageBitmap?>(null, title.entry.coverTag, title.entry.backdropTag) {
+            title.feed.poster(title.entry, wide)?.let { value = it.asImageBitmap() }
+        }
     }
     val bitmap = poster
-    val opacity by animateFloatAsState(if (bitmap == null) { 0f } else { 1f }, tween(180), label = "home-poster")
     Box(modifier.background(Panel), contentAlignment = Alignment.Center) {
         if (bitmap != null) {
-            Image(bitmap, null, Modifier.fillMaxSize().testTag("home-cover"), contentScale = ContentScale.Crop, alpha = opacity)
-        } else {
-            Icon(painterResource(R.drawable.ic_clapperboard), null, Modifier.size(28.dp), Muted)
+            Image(bitmap, null, Modifier.fillMaxSize().testTag("home-cover"), contentScale = ContentScale.Crop)
         }
     }
 }
@@ -153,7 +151,7 @@ internal fun LazyListScope.onlineShelves(
     val movies = catalog.section("Movie")
     val shows = catalog.section("Series")
     val featured = resume.ifEmpty { (movies + shows).sortedByDescending { it.item.date } }.take(6)
-    if (featured.isEmpty() && !localResume && catalog.feeds.any { it.loading }) {
+    if (featured.isEmpty() && !localResume && (source.listingServers || catalog.feeds.any { it.loading })) {
         item("catalog-loading") {
             Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).aspectRatio(1.12f).clip(RoundedCornerShape(24.dp)).background(Panel))
         }

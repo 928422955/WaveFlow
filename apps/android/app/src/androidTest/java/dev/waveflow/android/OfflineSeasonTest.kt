@@ -74,7 +74,7 @@ class OfflineSeasonTest {
         screen.onNodeWithText("eng").assertIsSelected()
         screen.onNodeWithText(context.getString(R.string.sub_off)).performClick()
         screen.onNodeWithText(context.getString(R.string.sub_off)).assertIsSelected()
-        screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performClick()
+        screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
         screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
             .performSemanticsAction(SemanticsActions.SetProgress) { it(58f) }
         val missing = context.getString(R.string.missing_episode)
