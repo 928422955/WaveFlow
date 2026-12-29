@@ -63,6 +63,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -86,6 +87,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -602,7 +605,7 @@ internal fun SearchBar(query: String, @StringRes hint: Int = R.string.search_hin
     }
 }
 
-/** 切栏不同时布局两棵海报树；偏移和渐显只更新新页图层。 */
+/** 已访问栏目保留组合与滚动位置，隐藏页不测量内容、不绘制也不接收触摸。 */
 @Composable
 private fun TabPane(tab: Tab, content: @Composable (Tab) -> Unit) {
     var last by remember { mutableStateOf(tab) }
@@ -612,8 +615,26 @@ private fun TabPane(tab: Tab, content: @Composable (Tab) -> Unit) {
         last = tab
         progress.animateTo(1f, tween(165))
     }
-    Box(Modifier.fillMaxSize().graphicsLayer {
-        alpha = progress.value
-        translationX = direction * (1f - alpha) * 42.dp.toPx()
-    }) { content(tab) }
+    Box(Modifier.fillMaxSize()) {
+        for (section in Tab.entries) {
+            key(section) {
+                val active = section == tab
+                var visited by remember { mutableStateOf(false) }
+                if (active && !visited) {
+                    SideEffect { visited = true }
+                }
+                if (active || visited) {
+                    val layer = if (active) {
+                        Modifier.graphicsLayer {
+                            translationX = direction * (1f - progress.value) * 42.dp.toPx()
+                        }
+                    } else {
+                        Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
+                    }
+                    Box(layer) { content(section) }
+                }
+            }
+        }
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = 1f - progress.value }.background(Ink))
+    }
 }
