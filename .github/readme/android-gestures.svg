@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 386" width="1080" height="386" role="img" aria-labelledby="title desc">
+  <title id="title">WaveFlow 安卓播放手势</title>
+  <desc id="desc">左侧上下滑调亮度，右侧调音量。双击左侧后退十秒，中间暂停或播放，右侧前进十秒。横滑定位，长按临时两倍速，双指缩放。</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#131526"/>
+      <stop offset=".55" stop-color="#684554"/>
+      <stop offset="1" stop-color="#f29256"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#ffbd72" stop-opacity=".88"/>
+      <stop offset="1" stop-color="#ff874a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="land" x2="0" y2="1">
+      <stop stop-color="#171725"/>
+      <stop offset="1" stop-color="#101117"/>
+    </linearGradient>
+    <clipPath id="bounds"><rect width="1080" height="386" rx="30"/></clipPath>
+    <style>
+      text{font-family:system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#fff;text-anchor:middle;font-size:27px;font-weight:550}
+      .key{font-size:22px;fill:#ffb67b;font-weight:650}
+      .bar{font-size:24px}
+      .icon{stroke:#ffac70;stroke-width:3;stroke-linejoin:round;stroke-linecap:round;fill:none}
+    </style>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1080" height="386" fill="#101117"/>
+    <path fill="url(#sky)" d="M0 0h1080v250H0z"/>
+    <ellipse cx="653" cy="210" rx="370" ry="174" fill="url(#light)"/>
+    <circle cx="653" cy="204" r="38" fill="#ffe1a5"/>
+    <path fill="#663e49" d="M0 194 127 152 264 202 373 182 467 215 563 197 643 220 776 164 832 181 947 147 1080 194V280H0Z"/>
+    <path fill="#372839" d="M0 153 73 178 124 173 237 228 342 209 417 222 504 245 611 227 674 233 743 205 833 196 965 217 1080 165V290H0Z"/>
+    <path fill="url(#land)" d="M0 182 121 220 182 211 303 241 430 234 573 259 695 244 796 212 892 234 1005 192 1080 184V317H0Z"/>
+    <g opacity=".24" stroke="#fff" stroke-dasharray="3 7" stroke-width="1.5">
+      <path d="M378 32v239M702 32v239"/>
+    </g>
+    <g class="icon" transform="translate(189 62)">
+      <circle r="10"/><path d="M0-21v4M0 17v4M-21 0h4M17 0h4M-15-15l3 3M12 12l3 3M-15 15l3-3M12-12l3-3"/>
+    </g>
+    <g class="icon" transform="translate(540 62)"><path d="M-20 0h40m-31-9-9 9 9 9m22-18 9 9-9 9"/></g>
+    <g class="icon" transform="translate(891 62)"><path d="M-20-7h9L1-17v34l-12-10h-9zM9-8q7 8 0 16m7-22q13 14 0 28"/></g>
+    <text x="189" y="122">上下滑调亮度</text>
+    <text x="540" y="122">横滑找进度</text>
+    <text x="891" y="122">上下滑调音量</text>
+    <g fill="#101117" fill-opacity=".84">
+      <rect x="52" y="187" width="274" height="66" rx="33"/>
+      <rect x="403" y="187" width="274" height="66" rx="33"/>
+      <rect x="754" y="187" width="274" height="66" rx="33"/>
+    </g>
+    <text x="189" y="229"><tspan class="key">双击</tspan><tspan dx="14">后退 10 秒</tspan></text>
+    <text x="540" y="229"><tspan class="key">双击</tspan><tspan dx="14">暂停 / 播放</tspan></text>
+    <text x="891" y="229"><tspan class="key">双击</tspan><tspan dx="14">前进 10 秒</tspan></text>
+    <path stroke="#ffffff" stroke-opacity=".17" d="M48 296h984"/>
+    <text class="bar" x="189" y="350"><tspan class="key">长按</tspan><tspan dx="14">临时 2 倍速</tspan></text>
+    <text class="bar" x="540" y="350"><tspan class="key">双指</tspan><tspan dx="14">缩放画面</tspan></text>
+    <text class="bar" x="891" y="350"><tspan class="key">长按 CC</tspan><tspan dx="14">开关字幕</tspan></text>
+  </g>
+</svg>

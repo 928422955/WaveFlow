@@ -4,27 +4,69 @@
 
 # WaveFlow
 
-支持 Windows 和 Android 的视频播放器，可连接本地片库和网络媒体服务。
+在 Windows 和 Android 上浏览自己的电影和剧集，直接播放电脑、手机或 NAS 里的原片。
 
-[![Windows x64 下载](https://img.shields.io/github/v/release/928422955/WaveFlow?label=Windows%20x64&color=fa914d&style=flat-square)](https://github.com/928422955/WaveFlow/releases/latest)
+[![最新正式版](https://img.shields.io/github/v/release/928422955/WaveFlow?label=Release&color=fa914d&style=flat-square)](https://github.com/928422955/WaveFlow/releases/latest)
 [![Windows 构建与升级测试](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml)
+[![Android 构建与签名](https://github.com/928422955/WaveFlow/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/android.yml)
 
-**[下载 Windows / Android 版](https://github.com/928422955/WaveFlow/releases/latest)** &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [反馈问题](https://github.com/928422955/WaveFlow/issues)
+**[下载 Windows x64 安装包](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_x64-setup.exe)** &nbsp; · &nbsp; **[下载 Android APK](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_android.apk)**
 
-<a href=".github/readme/home.png"><img src=".github/readme/home.png" width="100%" alt="WaveFlow 首页：从上次暂停的电影继续播放，或浏览收藏和未观看的影片" /></a>
+[安卓使用指南](#android) &nbsp; · &nbsp; [桌面端功能](#windows) &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [反馈问题](https://github.com/928422955/WaveFlow/issues)
 
-[支持平台](#支持平台) &nbsp; · &nbsp; [核心功能](#核心功能) &nbsp; · &nbsp; [路线图](#路线图)
+<a href=".github/readme/home.png"><img src=".github/readme/home.png" width="100%" alt="WaveFlow Windows 首页：继续观看、收藏和未观看的影片" /></a>
 
 </div>
 
 ## 支持平台
 
-| 平台 | 安装包 | 主要功能 |
+| 平台 | 系统与安装 | 适合的使用场景 |
 | :--- | :--- | :--- |
-| Windows x64 | [安装程序](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_x64-setup.exe) | 统一片库、硬件解码、双字幕、时间书签、跨端续播 |
-| Android 10 及以上 | [APK](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_android.apk) | 局域网发现、离线下载、双字幕、手势播放、画中画 |
+| [Android](#android) | Android 10 及以上 · [APK](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_android.apk) | 在家连接 NAS，出门前下载几集，在路上离线观看 |
+| [Windows](#windows) | Windows x64 · [EXE](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_x64-setup.exe) | 整理多个来源的电影和剧集，在大屏上播放原片 |
 
-两端均支持简体中文、繁體中文和 English。以下媒体源与功能说明以 Windows 版为准。
+两个安装包来自[同一个正式版](https://github.com/928422955/WaveFlow/releases/latest)，均支持简体中文、繁體中文和 English。WaveFlow 不提供影片资源，需要添加自己的文件或媒体服务器。
+
+## Android
+
+手机上可以直接播放飞牛影视、Emby 和 Jellyfin 里的原片，也可以打开本机视频、WebDAV 目录和 HTTP(S) 视频直链。连接多个媒体服务器后，首页会汇总各个片库的电影、剧集和续播记录。
+
+### 连接片库
+
+1. 手机和 NAS 连上同一个 Wi-Fi。点首页右上角 **＋**，选择媒体服务，再点 **查找局域网设备**。Android 17 首次访问内网时，请允许本地网络权限。
+2. 选中设备并登录。找不到设备时，可直接填内网 IP 或 `IP:端口`，应用会补全协议。飞牛需先开启影视兼容服务，默认端口为 `8005`；Emby 和 Jellyfin 默认为 `8096`。公网连接请使用 HTTPS。
+3. 回到首页，点海报查看详情，或从续播卡片继续播放。在底栏上滑可搜索影片，资料库支持按年份、类型和来源组合筛选。
+
+### 出门前下载几集
+
+打开剧集详情，点下载图标，选 **接下来 3 集**，也可以只勾选想看的几集。电影有多个版本时，可先选原片再下载。支持锁屏下载，进度和暂停操作在 **我的 → 下载管理**。
+
+- **在路上**　直接从首页或资料库播放已下载的影片，不需要连接 NAS。下一集没下载时会停下，不会自动改用流量在线播放。
+- **看字幕**　下载时可一并保存外挂文字字幕。漏了字幕，重新连上原来的服务器，在详情页点 **补下载字幕**，不用重下整部影片。
+- **回到家**　在媒体源根目录点 **同步观看进度**，或在 **我的** 开启 **自动同步观看进度**。同步成功后，电脑连接同一账号、打开同一版本的影片就可以接着看。
+
+只下载你选中的内容，不自动补集或删除已看剧集。删除手机上的下载副本不会删除 NAS 原片。
+
+### 播放与字幕
+
+<a href=".github/readme/android-gestures.svg"><img src=".github/readme/android-gestures.svg" width="100%" alt="安卓播放手势：左侧上下滑调亮度，右侧调音量，横滑定位。双击左、中、右分别后退 10 秒、暂停或播放、前进 10 秒。长按临时两倍速，双指缩放，长按 CC 开关字幕。" /></a>
+
+- **画面**　横滑时可预览附近画面，松手才跳转。双指放大后双击复位，也可以开启智能裁黑边。设备支持画中画时，播放中回到桌面即可小窗观看。
+- **双字幕**　点 **CC** 切换音轨或字幕。有两条以上字幕时，可同时显示主、副字幕，分别调整字号和位置。长按 **CC** 可隐藏字幕，再次长按恢复。
+- **搜索字幕**　点 **CC → 搜索字幕**，按片名查找并按语言筛选。点结果直接使用。也可在 **我的 → 字幕偏好** 开启自动查找，默认关闭。
+
+<details>
+<summary><strong>开发版新增功能（不含在 v0.3.0 中）</strong></summary>
+
+- 用拼音、首字母、原名或演员查找影片，双指缩放海报墙。同一部电影可以切换来源和版本。
+- 播放中选集、跳章节、调音频延迟，或设置播完本集后停止。
+- 先预览字幕对白再使用，或导入手机里的 SRT、ASS、VTT 文件。选一句对白校准时间，越往后偏差越大时，再选第二句校准。
+
+详见 [Android 端说明](apps/android/README.md) 和 [Android 构建记录](https://github.com/928422955/WaveFlow/actions/workflows/android.yml)。
+
+</details>
+
+## Windows
 
 | 媒体源 | 支持范围 | 播放进度 |
 | :--- | :--- | :--- |
@@ -32,8 +74,6 @@
 | 本地目录、Windows 共享文件夹 | 增量索引、同名 NFO、TMDB 刮削 | 保存在本机 |
 | WebDAV | 匿名或 Basic 认证、目录索引、TMDB 刮削 | 保存在本机 |
 | HTTP / HTTPS | 单个视频文件直链 | 无服务器同步 |
-
-## 核心功能
 
 <table>
 <tr>
@@ -106,7 +146,7 @@
 
 ### 播放与媒体库
 
-- [ ] 独立画中画窗口
+- [ ] Windows 独立画中画窗口
 - [ ] 服务端实时转码与码率切换
 - [ ] 接入更多媒体服务器的原生字幕搜索接口
 - [ ] 根据文件指纹、帧率和发布组匹配字幕版本
@@ -114,14 +154,15 @@
 
 ### 平台与兼容性
 
+- [ ] Android：优化首次切换栏目与打开字幕面板的流畅度，验证不同手机的硬解、HDR 和锁屏下载
 - [ ] Windows：多屏缩放、HDR 显示器及多声道输出验证
 - [ ] macOS：原生播放窗口、VideoToolbox 硬件解码与应用打包
 - [ ] Linux：X11 与 Wayland 支持、VA-API 与 NVDEC 硬件解码
 
----
+## 安装与使用
 
 <details>
-<summary><strong>安装与媒体源配置</strong></summary>
+<summary><strong>Windows 安装与媒体源配置</strong></summary>
 
 从 [Releases](https://github.com/928422955/WaveFlow/releases/latest) 下载并运行 `x64-setup.exe` 安装包，内含 libmpv。点击片库左下角的 **＋** 添加媒体源，或直接拖入视频文件。
 
@@ -133,14 +174,14 @@
 </details>
 
 <details>
-<summary><strong>字幕设置与来源</strong></summary>
+<summary><strong>Windows 字幕设置与来源</strong></summary>
 
 按 <kbd>S</kbd> 打开音轨与字幕面板。自动匹配默认关闭，可在 **样式与同步** 中开启。字幕库、FIX 字幕侠和人人影视等标记表示文件发布来源，相关文件由迅雷分发。
 
 </details>
 
 <details>
-<summary><strong>常用快捷键</strong></summary>
+<summary><strong>Windows 常用快捷键</strong></summary>
 
 | 操作 | 快捷键 |
 | :--- | :--- |
@@ -157,7 +198,7 @@
 </details>
 
 <details>
-<summary><strong>播放信息与卡顿排查</strong></summary>
+<summary><strong>Windows 播放信息与卡顿排查</strong></summary>
 
 按 <kbd>Shift</kbd> + <kbd>I</kbd> 查看播放信息。**拉取速度**是每秒读入的数据量，**缓冲速度**是每秒读入的影片时长。缓存已满时，拉取速度降到零是正常的。如果预读充足但画面仍不流畅，可继续查看硬解状态和丢帧数。
 
@@ -166,7 +207,9 @@
 <details>
 <summary><strong>版本更新</strong></summary>
 
-点击片库右上角的 WaveFlow 图标即可手动检查、查看更新日志或关闭自动更新。
+**Android**　在「我的」里点「检查更新」，下载完成后确认安装。也可以从同一版 Releases 下载 APK。
+
+**Windows**　点击片库右上角的 WaveFlow 图标即可手动检查、查看更新日志或关闭自动更新。
 
 安装版连接或恢复媒体源后，每 6 小时检查一次。新版会在后台下载并验证签名。右上角出现 **有更新** 后，点击才会重启安装。播放时不会弹窗或自动重启。
 
@@ -175,14 +218,18 @@
 <details>
 <summary><strong>网络请求与隐私</strong></summary>
 
-- 播放进度仅同步到影片所属的媒体服务器。来源凭据保存在系统凭据库中。
+- 播放进度仅同步到影片所属的媒体服务器。Windows 使用系统凭据库。Android 选择保持登录后，使用 Android Keystore 中的密钥加密服务器会话，不保存密码。
 - 在线字幕搜索会向字幕服务发送片名或影视编号、季集号。只使用内嵌或本地字幕时，无需在线搜索。
-- 开启 TMDB 刮削会查询影片信息。启用 IntroDB 社区标记后，在服务器缺少标记时会查询对应影片的片段信息。检查更新时会访问 GitHub Releases。
+- Windows 开启 TMDB 刮削会查询影片信息。启用 IntroDB 社区标记后，在服务器缺少标记时会查询对应影片的片段信息。检查更新时会访问 GitHub Releases。
 
 </details>
 
+## 开发与发布
+
+Android 使用 Kotlin、Jetpack Compose 和 libmpv，通过 UniFFI 调用 Rust。参见 [Android 工程](apps/android) 和 [构建与签名工作流](.github/workflows/android.yml)。
+
 <details>
-<summary><strong>开发环境与本地构建</strong></summary>
+<summary><strong>Windows 开发环境与本地构建</strong></summary>
 
 桌面端使用 Tauri 2、Vue 和 Rust，播放核心位于 [waveflow-core](crates/waveflow-core)。前端任务由 Turborepo 管理。
 
@@ -211,7 +258,7 @@ pnpm dev
 | `pnpm test:update` | 使用临时密钥构建两版独立安装包，验证错误签名、缓存损坏、静默下载、重启及配置保留 |
 | `pnpm package:windows` | 使用与内置公钥匹配的 `TAURI_SIGNING_PRIVATE_KEY` 生成安装包、签名、SHA-256 和更新清单 |
 
-[Windows 工作流](.github/workflows/windows.yml) 在推送到 main 时执行完整升级测试。发版前同步 Tauri 和 Rust 版本，补充 [更新日志](CHANGELOG.md)，再推送对应的 `vX.Y.Z` 标签。核对草稿中的四个附件后，将其公开为 Latest，客户端才能获取更新。
+[Windows 工作流](.github/workflows/windows.yml) 在推送到 main 时执行完整升级测试。发版前同步 Tauri 和 Rust 版本，补充 [更新日志](CHANGELOG.md)，再推送对应的 `vX.Y.Z` 标签。标签构建会同时生成 Windows 安装包和 Android APK。两个平台的安装包、更新清单、Windows 签名和校验文件一起发布到同一个 Release。
 
 更新包签名用于客户端验签，不等同于 Windows Authenticode 签名。请勿提交私钥。
 
