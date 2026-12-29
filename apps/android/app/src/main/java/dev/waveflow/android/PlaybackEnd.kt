@@ -18,6 +18,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,6 +88,7 @@ internal fun playbackAdvance(
 ): NextAction? {
     val host = LocalActivity.current as MainActivity
     val lifecycle = host.lifecycle
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val settings = (host.application as WaveFlowApp).preferences
     SleepDeadline(player, sleep, lifecycle)
     if (!player.completed) {
@@ -96,7 +98,7 @@ internal fun playbackAdvance(
     val stopAtEnd = sleep.minutes < 0
     val allowed = visible && next != null && player.verifiedEnd && !player.closing &&
         !player.failed && settings.autoplay && !stopAtEnd && sleep.until == deadline &&
-        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     var cancelled by remember(player) { mutableStateOf(!allowed) }
     if (!allowed) {
         LaunchedEffect(player, stopAtEnd) {
@@ -123,7 +125,7 @@ internal fun playbackAdvance(
         if (!cancelled) {
             cancelled = true
             if (player.completed && !player.closing && !host.miniature && settings.autoplay &&
-                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
                 (deadline == 0L || SystemClock.elapsedRealtime() < deadline)
             ) {
                 next?.invoke()
