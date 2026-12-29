@@ -3,21 +3,21 @@
     "打开 CC 不再逐条读取音轨和字幕，反复展开时复用面板",
     "字幕开启后可调字号、高度和同步时间，切换字幕会清除时间偏移",
     "播放时点锁形图标防误触，连续快进或快退会显示累计时间",
-    "耳机断开即将外放或其他应用抢占音频时暂停播放",
+    "在线播放中断后可原位重试，恢复到上次播放位置。耳机断开即将外放时自动暂停",
     "本机片库在后台加载，收藏、搜索和海报更新时减少重复读取"
   ],
   "zh-Hant": [
     "開啟 CC 不再逐條讀取音軌和字幕，重複展開時沿用面板",
     "開啟字幕後可調字級、高度和同步時間，切換字幕會清除時間偏移",
     "播放時點鎖頭防誤觸，連續快轉或倒轉會顯示累計時間",
-    "耳機斷開即將外放或其他應用程式取得音訊焦點時暫停播放",
+    "線上播放中斷後可原地重試，恢復到上次播放位置。耳機斷開即將外放時自動暫停",
     "本機媒體庫在背景載入，收藏、搜尋和海報更新時減少重複讀取"
   ],
   "en": [
     "CC now opens from the current track list without querying every track again.",
     "Adjust subtitle size, height and timing. Switching tracks resets the timing offset.",
     "Lock controls during playback. Repeated skips show the total time skipped.",
-    "Playback pauses when headphones disconnect before speaker output or another app takes audio focus.",
+    "Retry interrupted streams from the player. Playback pauses when headphones disconnect before speaker output.",
     "Local titles load in the background. Favorites, searches and posters reuse cached data."
   ]
 }

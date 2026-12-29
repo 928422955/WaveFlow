@@ -1,6 +1,7 @@
 package dev.waveflow.android
 
 import android.content.pm.ActivityInfo
+import android.net.Network
 import android.view.SurfaceView
 import android.view.Window
 import androidx.activity.compose.BackHandler
@@ -64,6 +65,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -91,10 +93,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 private enum class PlayerPanel { TRACKS, INFO }
 
@@ -110,6 +114,7 @@ internal fun Playback(
     next: Video?,
     play: (Video) -> Unit,
     initialTracks: Boolean,
+    retry: (suspend (Network?) -> Unit)? = null,
 ) {
     val controls = remember { PlayerControls() }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
@@ -174,22 +179,21 @@ internal fun Playback(
             factory = { context -> SurfaceView(context).apply { holder.addCallback(player) } },
             modifier = Modifier.align(Alignment.Center).then(videoSize),
         )
-        PlayerGestures(player, controls, window)
+        if (!player.failed) {
+            PlayerGestures(player, controls, window)
+        }
         val loading = !player.ready && !player.failed && !player.completed
+        val buffering = player.buffering && !player.paused && player.ready && !controls.scrubbing
         var waiting by remember { mutableStateOf(false) }
-        LaunchedEffect(loading) {
-            if (loading) {
+        LaunchedEffect(loading, buffering) {
+            if (loading || buffering) {
                 delay(250)
             }
-            waiting = loading
+            waiting = loading || buffering
         }
-        if (waiting && loading) {
-            val label = stringResource(R.string.player_loading)
+        if (waiting && (loading || buffering)) {
+            val label = stringResource(if (loading) { R.string.player_loading } else { R.string.player_buffering })
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
-        }
-        if (player.failed) {
-            val message = if (player.online) { R.string.stream_stopped } else { R.string.cannot_open }
-            Text(stringResource(message), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
         }
         val shown = !controls.locked && panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -259,7 +263,7 @@ internal fun Playback(
                     Modifier.align(Alignment.Center).offset(y = transportOffset).chrome(progress, placed, 0),
                 ) {
                     AnimatedVisibility(
-                        visible = !controls.scrubbing,
+                        visible = !controls.scrubbing && !(waiting && buffering),
                         enter = fadeIn(tween(150)), exit = fadeOut(tween(90)),
                     ) {
                         if (!loading) {
@@ -273,6 +277,9 @@ internal fun Playback(
                         PlayerFooter(player, controls, episode, next, play, landscape, compact, shown, openPanel)
                     }
                 }
+            }
+            if (player.failed) {
+                PlaybackFailure(player, Modifier.align(Alignment.Center), retry)
             }
             GestureHint(controls, Modifier.align(Alignment.Center))
             val previewOffset = when {
@@ -333,6 +340,46 @@ internal fun Playback(
                         PlayerPanel.TRACKS -> TrackPicker(player, Modifier.imePadding().then(frame), dismiss, captions)
                         PlayerPanel.INFO -> MediaInfo(player, frame, dismiss)
                     }
+                }
+            }
+        }
+    }
+}
+
+/** 网络错误留在播放页；重试仍需确认蜂窝流量，不为本地文件提供联网入口。 */
+@Composable
+private fun PlaybackFailure(player: LocalPlayer, modifier: Modifier, retry: (suspend (Network?) -> Unit)?) {
+    var message by remember(player) {
+        mutableStateOf(if (player.interrupted) { R.string.stream_stopped } else { R.string.cannot_open })
+    }
+    Column(modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(stringResource(message), color = Color.White)
+        if (player.interrupted && player.origin != null && retry != null) {
+            val scope = rememberCoroutineScope()
+            val confirm = rememberTransferAction(playing = true)
+            var busy by remember { mutableStateOf(false) }
+            TextButton(enabled = !busy && !player.closing, onClick = {
+                confirm { network ->
+                    busy = true
+                    scope.launch {
+                        try {
+                            retry(network)
+                        } catch (failure: DownloadError) {
+                            message = failure.label
+                        } catch (_: IOException) {
+                            message = R.string.network_failed
+                        } catch (_: SecurityException) {
+                            message = R.string.local_permission
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            }) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Text(stringResource(R.string.retry))
                 }
             }
         }

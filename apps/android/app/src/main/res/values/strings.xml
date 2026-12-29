@@ -192,7 +192,8 @@
     <string name="cache_safe">Keeps downloaded videos, artwork and subtitles</string>
     <string name="play_edition">Playback version</string>
     <string name="cellular_play">Play using mobile data?</string>
-    <string name="stream_stopped">Playback interrupted. Go back and retry.</string>
+    <string name="stream_stopped">Playback interrupted</string>
+    <string name="player_buffering">Buffering</string>
     <string name="stream_unavailable">This server cannot stream the original. Download it to play.</string>
     <string name="remember_login">Stay signed in</string>
     <string name="my_servers">My servers</string>

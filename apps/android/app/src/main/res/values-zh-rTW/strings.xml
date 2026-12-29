@@ -192,7 +192,8 @@
     <string name="cache_safe">不會刪除已下載的影片、封面和字幕</string>
     <string name="play_edition">播放版本</string>
     <string name="cellular_play">使用行動數據播放？</string>
-    <string name="stream_stopped">播放中斷，請返回重試</string>
+    <string name="stream_stopped">播放中斷</string>
+    <string name="player_buffering">正在緩衝</string>
     <string name="stream_unavailable">這個來源不支援原檔串流，請下載後播放</string>
     <string name="remember_login">保持登入</string>
     <string name="my_servers">我的伺服器</string>

@@ -35,9 +35,9 @@ internal data class PlaybackTrack(
 internal class LocalPlayer(
     context: Context,
     val uri: Uri,
-    private val descriptor: ParcelFileDescriptor,
-    private val captions: List<File>,
-    private val stream: OnlineFile? = null,
+    private var descriptor: ParcelFileDescriptor,
+    private var captions: List<File>,
+    private var stream: OnlineFile? = null,
     resumeAt: Int = 0,
 ) : SurfaceHolder.Callback, MPVLib.EventObserver, Closeable {
     private val main = Handler(Looper.getMainLooper())
@@ -55,6 +55,10 @@ internal class LocalPlayer(
     private var confirmed = false
     private var softwareOnly = false
     val online get() = stream != null
+    val origin get() = stream?.origin
+    val interrupted get() = stream?.interrupted == true
+    var buffering by mutableStateOf(false)
+        private set
     private var seekTarget = history.getInt(uri.toString(), resumeAt.coerceAtLeast(0))
     private var pendingSeek by mutableStateOf<Int?>(null)
     val displaySeconds get() = pendingSeek ?: seconds
@@ -108,8 +112,18 @@ internal class LocalPlayer(
         engine.setOptionString("sub-scale", (subtitleSize / 100.0).toString())
         engine.setOptionString("sub-pos", (100 - subtitleRaise).toString())
         engine.setOptionString("start", seekTarget.toString())
+        if (online) {
+            engine.setOptionString("cache", "yes")
+            engine.setOptionString("cache-on-disk", "no")
+            engine.setOptionString("cache-secs", "4")
+            engine.setOptionString("demuxer-max-bytes", "24MiB")
+            engine.setOptionString("demuxer-max-back-bytes", "4MiB")
+        }
         engine.init()
         engine.addObserver(this)
+        if (online) {
+            engine.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        }
         engine.observeProperty("dwidth", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("dheight", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
@@ -132,6 +146,32 @@ internal class LocalPlayer(
     /** 仅向解码器传入当前持有的文件描述符，退出时再关闭。 */
     private fun loadFile() {
         engine.command(arrayOf("loadfile", "fd://${descriptor.fd}", "replace"))
+    }
+
+    /** 原片读取中断后仅替换输入，复用画面和播放器；定位到最后确认过的秒数。 */
+    fun resumeStream(input: OnlineFile, file: ParcelFileDescriptor): Boolean {
+        val previous = stream ?: return false
+        if (closed || closing || !failed || !previous.interrupted || !attached) {
+            return false
+        }
+        if (!input.matches(previous)) {
+            throw DownloadError(R.string.wrong_version)
+        }
+        val old = descriptor
+        descriptor = file
+        stream = input
+        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+            previous.close()
+            old.close()
+        }
+        seekTarget = history.getInt(uri.toString(), origin?.version?.resumeAt ?: 0).coerceAtLeast(0)
+        seconds = seekTarget
+        engine.setPropertyString("start", seekTarget.toString())
+        failed = false
+        paused = !playbackAudio.acquire()
+        engine.setPropertyBoolean("pause", paused)
+        loadFile()
+        return true
     }
 
     /** 旋转后按实际输出尺寸更新视频比例。 */
@@ -255,6 +295,7 @@ internal class LocalPlayer(
             refreshTracks()
         }
         onlineTrack = added.id
+        captions = captions.filterNot { it.name.startsWith("9.online.") } + file
         adjustSubtitles(offset = 0)
         history.edit {
             putString("online-label:$uri", label)
@@ -429,6 +470,7 @@ internal class LocalPlayer(
             }
             if (eventId == MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED) {
                 loaded = true
+                onlineTrack = null
                 if (seekTarget > 0) {
                     main.postDelayed(seekTimeout, 2500)
                 }
@@ -475,15 +517,17 @@ internal class LocalPlayer(
         main.post {
             if (!closed) {
                 playbackAudio.release()
+                buffering = false
                 main.removeCallbacks(seekTimeout)
                 val verified = loaded && confirmed && duration > 0
-                if (stream?.interrupted == true) {
+                if (interrupted || reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
                     savePosition()
                 }
                 loaded = false
                 confirmed = false
                 pendingSeek = null
-                if (stream?.interrupted == true) {
+                if (interrupted) {
+                    ready = false
                     failed = true
                     deferredRelease?.run()
                     return@post
@@ -512,6 +556,17 @@ internal class LocalPlayer(
         if (ratio in 0.1f..10f && abs(ratio - aspect) > 0.005f) {
             aspect = ratio
             history.edit { putFloat("aspect:$uri", ratio) }
+        }
+    }
+
+    /** 仅由内核报告网络缓冲，不把手动暂停、拖动或正常预读当作卡顿。 */
+    override fun eventProperty(property: String, value: Boolean) {
+        if (property == "paused-for-cache") {
+            main.post {
+                if (!closed && !failed && !completed) {
+                    buffering = value
+                }
+            }
         }
     }
 

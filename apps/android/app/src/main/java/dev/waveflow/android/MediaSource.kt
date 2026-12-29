@@ -573,7 +573,26 @@ internal class MediaSource(
         }
         val id = downloadId(identity, item.key, version.id)
         library.noteVersion(identity, item.key, version.id)
-        return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream)
+        return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream,
+            PlaybackOrigin(identity, item, version))
+    }
+
+    /** 重试必须重新取得原账号、原版本的播放请求，不能复用过期地址或自动换源。 */
+    suspend fun reconnect(origin: PlaybackOrigin, approved: Network?): OnlineMovie {
+        if (offline) {
+            throw DownloadError(R.string.update_no_network)
+        }
+        val connection = session?.takeIf { owner == origin.owner }
+            ?: catalog.feeds.firstOrNull { it.owner == origin.owner }?.connection
+            ?: throw DownloadError(R.string.server_expired)
+        try {
+            return resolveMovie(connection, origin.owner, origin.entry, origin.version, approved)
+        } catch (failure: MediaException) {
+            throw DownloadError(failure.label())
+        } catch (_: IllegalStateException) {
+            currentCoroutineContext().ensureActive()
+            throw DownloadError(R.string.server_expired)
+        }
     }
 
     /** 用户明确查询时才请求缺少大小的原片；整季只查询已勾选的版本。 */

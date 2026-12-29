@@ -3,8 +3,10 @@ package dev.waveflow.android
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Network
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -109,7 +111,9 @@ class MainActivity : ComponentActivity() {
                     val episode = videos.find { it.uri == active.uri }?.episode
                     val next = episode?.next(videos)
                     key(active) {
-                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback, openTracks)
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback, openTracks) {
+                            retryStream(active, it)
+                        }
                     }
                 }
                 var waiting by remember { mutableStateOf(false) }
@@ -206,6 +210,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 原片首段校验通过后才移交新输入；失败或取消时保留原页面，并释放未接管的文件。 */
+    private suspend fun retryStream(current: LocalPlayer, approved: Network?) {
+        val origin = current.origin ?: return
+        val movie = source.reconnect(origin, approved)
+        currentCoroutineContext().ensureActive()
+        if (current !== player || current.closing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            return
+        }
+        val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
+        startingStream = input
+        var pending: ParcelFileDescriptor? = null
+        try {
+            withContext(Dispatchers.IO) { pending = input.open(applicationContext) }
+            if (current === player && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                current.resumeStream(input, checkNotNull(pending))
+            ) {
+                pending = null
+                startingStream = null
+            }
+        } finally {
+            if (startingStream === input) {
+                startingStream = null
+                input.close()
+            }
+            pending?.close()
+        }
+    }
+
     /** 用户返回或离开应用时取消首段读取，不在过期的页面启动播放。 */
     private fun cancelStart() {
         startup?.cancel()
@@ -294,6 +326,7 @@ class MainActivity : ComponentActivity() {
     /** 退出播放后读取最新断点，恢复系统息屏策略。 */
     private fun leavePlayback(next: Video? = null) {
         val current = player ?: return
+        startingStream?.close()
         current.release {
             if (isDestroyed || player !== current) {
                 return@release

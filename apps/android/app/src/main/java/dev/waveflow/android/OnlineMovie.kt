@@ -15,7 +15,11 @@ import dev.waveflow.offline.playbackRange
 import java.io.Closeable
 import java.io.IOException
 import okhttp3.Response
+import uniffi.waveflow_mobile.LibraryEntry
+import uniffi.waveflow_mobile.Original
 import uniffi.waveflow_mobile.TransferRequest
+
+internal data class PlaybackOrigin(val owner: String, val entry: LibraryEntry, val version: Original)
 
 internal class OnlineMovie(
     val uri: Uri,
@@ -23,6 +27,7 @@ internal class OnlineMovie(
     val resumeAt: Int,
     val network: Network,
     val request: TransferRequest,
+    val origin: PlaybackOrigin? = null,
 )
 
 /** 将原片的字节区间映射为只读文件，不把实际 URL、授权头或临时视频交给播放器。 */
@@ -35,8 +40,14 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     private var tag: String? = null
     private var cursor = 0L
     private var limit = 0L
+    val origin get() = movie.origin
     @Volatile var interrupted = false
         private set
+
+    /** 只接受同一原片；长度变化或原有强版本标记不匹配时不沿用旧断点。 */
+    fun matches(previous: OnlineFile): Boolean =
+        movie.uri == previous.movie.uri && total != null && total == previous.total &&
+            (previous.tag == null || previous.tag == tag)
 
     /** 首段必须支持随机读取；不支持区间的服务不回退到下载整片。 */
     fun open(context: Context): ParcelFileDescriptor {
@@ -62,6 +73,9 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
         tag?.let { builder.header("If-Range", it) }
         val next = session.openRange(builder.build())
         try {
+            if (!next.isSuccessful) {
+                throw IOException()
+            }
             val body = next.body ?: throw IOException()
             val mime = body.contentType()
             if (mime?.type == "text" || mime?.subtype == "json") {
