@@ -94,9 +94,14 @@ internal fun SourcePosters(source: MediaSource, folder: Folder) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(entries, key = { it.key }) { entry ->
-            Column(Modifier.clickable(enabled = !source.loading) { source.open(entry) }) {
+            val motion = LocalPosterMotion.current
+            val anchor = "source:${entry.key}"
+            Column(Modifier.clickable(enabled = !source.loading) {
+                motion?.selection?.origin = anchor
+                source.open(entry)
+            }) {
                 Box {
-                    SourceImage(source, entry, Modifier.fillMaxWidth().aspectRatio(2f / 3))
+                    SourceImage(source, entry, Modifier.fillMaxWidth().aspectRatio(2f / 3).posterBounds(anchor))
                     if (entry.key in downloaded) {
                         DownloadMark(Modifier.align(Alignment.TopStart).padding(7.dp))
                     }

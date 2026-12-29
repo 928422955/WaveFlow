@@ -1,8 +1,8 @@
 package dev.waveflow.android
 
 import android.content.ContentResolver
+import android.os.ParcelFileDescriptor
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -55,28 +55,40 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** 拖动期间只打开本地文件的独立描述符；不改变播放器读指针，不回源或写入磁盘。 */
+/** 拖动时独立取帧，在线只允许原网络内限量预览；读取失败保留时间提示。 */
 private suspend fun readFrames(
     resolver: ContentResolver,
-    uri: Uri,
+    player: LocalPlayer, app: WaveFlowApp,
     controls: PlayerControls,
     display: (ImageBitmap) -> Unit,
 ) {
-    if (uri.scheme != ContentResolver.SCHEME_FILE && uri.scheme != ContentResolver.SCHEME_CONTENT) {
-        return
-    }
+    val source = player.streamForPreview
+    var preview: OnlineFile? = null
+    var descriptor: ParcelFileDescriptor? = null
     try {
         val reader = MediaMetadataRetriever()
         try {
-            resolver.openFileDescriptor(uri, "r")?.use { reader.setDataSource(it.fileDescriptor) } ?: return
+            descriptor = if (source == null) {
+                resolver.openFileDescriptor(player.uri, "r")
+            } else {
+                val remote = source.previewFile(app) ?: return
+                preview = remote
+                remote.open(app)
+            }
+            if (descriptor == null || (source != null && preview?.matches(source) != true)) {
+                return
+            }
+            reader.setDataSource(descriptor.fileDescriptor)
             snapshotFlow { controls.preview }.filterNotNull().conflate().collect { second ->
                 currentCoroutineContext().ensureActive()
                 val frame = reader.getScaledFrameAtTime(
                     second * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 384, 216,
                 ) ?: return@collect
                 currentCoroutineContext().ensureActive()
-                display(frame.asImageBitmap())
-                delay(100)
+                if (controls.preview == second) {
+                    display(frame.asImageBitmap())
+                }
+                delay(if (source == null) { 90L } else { 320L })
             }
         } finally {
             reader.release()
@@ -87,13 +99,16 @@ private suspend fun readFrames(
         return
     } catch (_: RuntimeException) {
         return
+    } finally {
+        preview?.close()
+        runCatching { descriptor?.close() }
     }
 }
 
 /** 持续拖动才取缩略帧，快点或不支持取帧的格式只显示目标时间。 */
 @Composable
 internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier: Modifier) {
-    val resolver = LocalContext.current.contentResolver
+    val app = LocalContext.current.applicationContext as WaveFlowApp
     val readerLock = remember(player) { Mutex() }
     val active = controls.scrubbing
     AnimatedVisibility(
@@ -102,13 +117,13 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
         exit = fadeOut(tween(90)),
     ) {
         var frame by remember(player) { mutableStateOf<ImageBitmap?>(null) }
-        if (active && !player.online) {
+        if (active) {
             LaunchedEffect(player) {
                 frame = null
-                delay(130)
+                delay(if (player.online) { 430L } else { 105L })
                 withContext(Dispatchers.IO) {
                     readerLock.withLock {
-                        readFrames(resolver, player.uri, controls) { frame = it }
+                        readFrames(app.contentResolver, player, app, controls) { frame = it }
                     }
                 }
             }

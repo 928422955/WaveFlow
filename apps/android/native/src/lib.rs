@@ -90,9 +90,44 @@ pub struct MovieDetails {
     pub media: std::collections::HashMap<String, EpisodeMedia>,
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct PlaybackChapter {
+    pub second: i32,
+    pub title: String,
+}
+
+/// 只解析服务端给出的有效章节时间，不从简介或总时长猜片头。
+fn playback_chapters(body: &serde_json::Value) -> Vec<PlaybackChapter> {
+    body["Chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(256)
+        .filter_map(|chapter| {
+            let ticks = chapter["StartPositionTicks"].as_u64()?;
+            let second = i32::try_from(ticks / 10_000_000).ok()?;
+            let title = chapter["MarkerType"]
+                .as_str()
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "IntroStart" | "IntroEnd" | "CreditsStart" | "CreditsEnd"
+                    )
+                })
+                .or_else(|| chapter["Name"].as_str())
+                .unwrap_or_default()
+                .chars()
+                .take(96)
+                .collect();
+            Some(PlaybackChapter { second, title })
+        })
+        .collect()
+}
+
 /// 版本与续播位置统一由同一份原片响应推导，不能跨版本套用进度。
 fn original_versions(body: &serde_json::Value) -> Result<Vec<Original>, MediaError> {
     let (progress, versions) = sources::originals(body)?;
+    let chapters = playback_chapters(body);
     Ok(versions
         .into_iter()
         .map(|(entry, bytes)| {
@@ -108,6 +143,7 @@ fn original_versions(body: &serde_json::Value) -> Result<Vec<Original>, MediaErr
                 baseline,
                 resume_at,
                 bytes,
+                chapters: chapters.clone(),
             }
         })
         .collect())
@@ -162,6 +198,7 @@ pub struct Original {
     pub baseline: Option<String>,
     pub resume_at: i32,
     pub bytes: Option<i64>,
+    pub chapters: Vec<PlaybackChapter>,
 }
 
 #[derive(uniffi::Record)]
@@ -435,6 +472,7 @@ impl MediaLibrary {
                 baseline: None,
                 resume_at: 0,
                 bytes: None,
+                chapters: Vec::new(),
             }]);
         }
         let id = key.strip_prefix("video:").ok_or(MediaError::Invalid)?;
@@ -625,6 +663,23 @@ mod tests {
         ] {
             assert!(check_destination(base, &Url::parse(address).unwrap()).is_err());
         }
+    }
+
+    /// 服务端标记优先于展示名，时间无效的章节不得生成跳转按钮。
+    #[test]
+    fn chapter_marker_boundaries() {
+        let body = serde_json::json!({
+            "Chapters": [
+                {"Name": "Chapter 1", "StartPositionTicks": 0, "MarkerType": "IntroStart"},
+                {"Name": "IntroEnd", "StartPositionTicks": 125000000},
+                {"Name": "Credits", "StartPositionTicks": -1},
+                {"Name": "IntroStart"}
+            ]
+        });
+        let chapters = playback_chapters(&body);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "IntroStart");
+        assert_eq!(chapters[1].second, 12);
     }
 
     /// 详情按版本标识关联音轨，不因缺失条目串到其他原片。

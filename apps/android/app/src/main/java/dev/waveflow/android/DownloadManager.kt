@@ -58,6 +58,10 @@ internal fun videoSize(copies: List<Video>): String {
 /** 我的只显示入口和任务数量，不在设置列表中展开队列。 */
 @Composable
 internal fun SettingsScreen(source: MediaSource, connect: () -> Unit, downloads: () -> Unit, storage: () -> Unit) {
+    var shelves by remember { mutableStateOf(false) }
+    if (shelves) {
+        ShelfSettings(source.collection) { shelves = false }
+    }
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -76,6 +80,7 @@ internal fun SettingsScreen(source: MediaSource, connect: () -> Unit, downloads:
                 val count = source.downloads.size.takeIf { it > 0 }
                 SettingsRow(R.drawable.ic_download, R.string.manage_copies, count?.toString(), click = downloads)
                 SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
+                SettingsRow(R.drawable.ic_house, R.string.shelves, null) { shelves = true }
             }
         }
         item { PlaybackSettings() }

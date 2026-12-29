@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.work.Configuration
@@ -83,7 +84,7 @@ class WaveFlowApp : Application(), Configuration.Provider {
         }
     }
 
-    internal var playbackRevision by mutableStateOf(0)
+    internal var playbackRevision by mutableIntStateOf(0)
         private set
 
     /** 只替换仍在片库里的单条记录，不让旧详情覆盖后来的更改。 */

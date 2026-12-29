@@ -5,6 +5,7 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -71,6 +72,7 @@ internal fun MoviePage(
     duration: Int, position: Int, finished: Boolean, back: () -> Unit,
     play: () -> Unit, artwork: @Composable (Modifier) -> Unit,
     modifier: Modifier = Modifier,
+    tone: Color = Ink,
     logo: ImageBitmap? = null, hasArt: Boolean = true, busy: Boolean = false, retry: Boolean = false,
     format: @Composable () -> Unit = {},
     actions: @Composable RowScope.() -> Unit,
@@ -81,22 +83,24 @@ internal fun MoviePage(
     var heroHeight by remember { mutableIntStateOf(Int.MAX_VALUE) }
     var barHeight by remember { mutableIntStateOf(0) }
     val collapsed by remember(scroll) { derivedStateOf { scroll.value >= heroHeight - barHeight } }
-    Box(modifier.fillMaxSize().background(Ink).navigationBarsPadding()) {
+    Box(modifier.fillMaxSize().background(Brush.verticalGradient(listOf(tone, Ink))).navigationBarsPadding()) {
         Column(Modifier.fillMaxSize().testTag("movie-detail").verticalScroll(scroll).padding(bottom = 32.dp)) {
             val size = if (hasArt) { Modifier.heightIn(max = 420.dp).aspectRatio(1.18f) } else { Modifier.height(218.dp) }
             Box(Modifier.fillMaxWidth().then(size).onSizeChanged { heroHeight = it.height }.clipToBounds().background(Panel)) {
-                artwork(Modifier.matchParentSize().graphicsLayer { translationY = scroll.value * 0.24f })
+                artwork(Modifier.matchParentSize().posterBounds().graphicsLayer { translationY = scroll.value * 0.24f })
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                     0f to Color.Black.copy(alpha = 0.46f), 0.32f to Color.Transparent,
-                    0.58f to Ink.copy(alpha = 0.18f), 0.88f to Ink.copy(alpha = 0.86f), 1f to Ink,
+                    0.58f to tone.copy(alpha = 0.18f), 0.88f to tone.copy(alpha = 0.86f), 1f to tone,
                 )))
                 val heading = Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 10.dp)
-                if (logo != null) {
-                    Image(logo, title, heading.fillMaxWidth(0.84f).heightIn(max = 96.dp).testTag("movie-logo"),
-                        alignment = Alignment.BottomStart, contentScale = ContentScale.Fit)
-                } else {
-                    Text(title, heading, Color.White, fontSize = 34.sp, lineHeight = 39.sp, fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.8).sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Crossfade(logo, modifier = heading, label = "film-wordmark") { wordmark ->
+                    if (wordmark != null) {
+                        Image(wordmark, title, Modifier.fillMaxWidth(0.84f).heightIn(max = 96.dp).testTag("movie-logo"),
+                            alignment = Alignment.BottomStart, contentScale = ContentScale.Fit)
+                    } else {
+                        Text(title, color = Color.White, fontSize = 34.sp, lineHeight = 39.sp, fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.8).sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {

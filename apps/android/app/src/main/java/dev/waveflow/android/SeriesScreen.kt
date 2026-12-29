@@ -5,6 +5,8 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +36,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -139,7 +144,7 @@ internal fun SeriesScreen(
     val watch = rememberTransferAction(playing = true)
     var panel by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
     var cached by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
-    var focused by remember(folder) { mutableStateOf(current) }
+    var focused by remember(folder) { mutableIntStateOf(current) }
     var expanded by rememberSaveable(show?.key) { mutableStateOf(false) }
     var hidden by rememberSaveable { mutableStateOf(false) }
     val compact by remember(folder) { derivedStateOf { folder.listState.firstVisibleItemIndex > 0 } }
@@ -343,7 +348,7 @@ private fun SeriesHero(
     val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heightIn(max = 360.dp).aspectRatio(1.25f) }
     Box(Modifier.fillMaxWidth().then(size).background(Panel)) {
         image?.let {
-            Image(it, null, Modifier.matchParentSize().testTag("series-art"), contentScale = ContentScale.Crop, alpha = alpha)
+            Image(it, null, Modifier.matchParentSize().posterBounds().testTag("series-art"), contentScale = ContentScale.Crop, alpha = alpha)
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
             0f to Color.Black.copy(alpha = 0.45f), 0.36f to Color.Transparent,
@@ -421,14 +426,16 @@ internal fun EpisodeImage(source: MediaSource, episode: EpisodeState, modifier: 
 }
 
 /** 只展示服务器实际提供的演员和导演，头像缺失时使用姓名首字。 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
-    val actors = people.sortedByDescending { it.director }
+    val actors = remember(people) { people.sortedByDescending { it.director } }
+    var focused by remember(actors) { mutableStateOf<Int?>(null) }
     if (actors.isNotEmpty()) {
         Text(stringResource(R.string.series_cast), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 14.dp),
             Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(actors) { actor ->
+            itemsIndexed(actors) { index, actor ->
                 val image by produceState<ImageBitmap?>(null, actor) {
                     val id = actor.id
                     val tag = actor.tag
@@ -436,7 +443,8 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                         value = source.artwork("person:$id", tag)?.asImageBitmap()
                     }
                 }
-                Column(Modifier.width(82.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.width(88.dp).clip(RoundedCornerShape(14.dp)).clickable { focused = index },
+                    horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(68.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
                         val photo = image
                         if (photo != null) {
@@ -449,6 +457,37 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                     val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
                     if (role.isNotBlank()) {
                         Text(role, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+    focused?.let { index ->
+        ModalBottomSheet(onDismissRequest = { focused = null }, containerColor = Panel) {
+            val pager = rememberPagerState(initialPage = index) { actors.size }
+            HorizontalPager(pager, contentPadding = PaddingValues(horizontal = 28.dp), pageSpacing = 14.dp) { page ->
+                val actor = actors[page]
+                val photo by produceState<ImageBitmap?>(null, actor) {
+                    val id = actor.id
+                    val tag = actor.tag
+                    if (id != null && tag != null) {
+                        value = source.artwork("person:$id", tag)?.asImageBitmap()
+                    }
+                }
+                Column(Modifier.fillMaxWidth().padding(bottom = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(128.dp).clip(CircleShape).background(Ink), contentAlignment = Alignment.Center) {
+                        val portrait = photo
+                        if (portrait != null) {
+                            Image(portrait, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+                        } else {
+                            Text(actor.name.take(1), color = Muted, fontSize = 34.sp)
+                        }
+                    }
+                    Text(actor.name, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
+                    if (role.isNotBlank()) {
+                        Text(role, color = Muted)
                     }
                 }
             }

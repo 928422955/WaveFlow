@@ -10,11 +10,18 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -162,10 +170,42 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                 true
             }
         }.pointerInput(player) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                var pinching = false
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.changes.count { it.pressed } > 1 && player.ready && !controls.holding) {
+                        val factor = event.calculateZoom()
+                        if (!pinching) {
+                            controls.finish(player, false)
+                            player.frame(temporary = true)
+                            pinching = true
+                        }
+                        controls.dragging = true
+                        player.scale(player.zoom * factor)
+                        controls.feedback(R.drawable.ic_aspect, "${(player.zoom * 100).roundToInt()}%")
+                    }
+                    if (pinching) {
+                        event.changes.forEach { it.consume() }
+                    }
+                } while (event.changes.any { it.pressed })
+                if (pinching) {
+                    controls.dragging = false
+                    controls.interaction++
+                }
+            }
+        }.pointerInput(player) {
             var previous = player.speed
             detectTapGestures(
                 onTap = { controls.visible = !controls.visible },
                 onDoubleTap = { point ->
+                    if (player.zoom != 1f || player.cropped || player.smartFrame) {
+                        player.frame(temporary = true)
+                        player.scale(1f)
+                        controls.feedback(R.drawable.ic_aspect, "100%")
+                        return@detectTapGestures
+                    }
                     val fraction = point.x / size.width
                     val skip = when {
                         fraction < 0.35f -> -10
@@ -182,7 +222,7 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                 onLongPress = {
                     if (player.ready && !player.paused && !player.completed) {
                         previous = player.speed
-                        player.setRate(2.0)
+                        player.setRate(2.0, temporary = true)
                         controls.holding = true
                         controls.feedback(R.drawable.ic_next, "2×")
                         vibration.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -193,7 +233,7 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                         tryAwaitRelease()
                     } finally {
                         if (controls.holding) {
-                            player.setRate(previous)
+                            player.setRate(previous, temporary = true)
                             controls.holding = false
                             controls.hint = ""
                             controls.interaction++
@@ -289,6 +329,7 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val label = when (controls.symbol) {
+                R.drawable.ic_aspect -> R.string.framing
                 R.drawable.ic_volume -> R.string.player_volume
                 R.drawable.ic_sun -> R.string.player_brightness
                 R.drawable.ic_next -> R.string.player_speed
@@ -299,7 +340,17 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
                 painterResource(controls.symbol), stringResource(label),
                 Modifier.size(22.dp).graphicsLayer { scaleX = if (controls.mirrored) { -1f } else { 1f } }, Orange,
             )
-            Text(message.ifEmpty { last }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+            val value = message.ifEmpty { last }
+            val meter = controls.symbol == R.drawable.ic_volume || controls.symbol == R.drawable.ic_sun
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(value, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                if (meter) {
+                    val fraction = value.removeSuffix("%").toFloatOrNull()?.div(100f) ?: 0f
+                    Box(Modifier.width(92.dp).height(3.dp).background(Color.White.copy(alpha = 0.2f), CircleShape)) {
+                        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(3.dp).background(Orange, CircleShape))
+                    }
+                }
+            }
         }
     }
 }

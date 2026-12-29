@@ -269,6 +269,7 @@ internal class VideoLibrary(context: Context) {
             if (task != null) {
                 putLong("length:$key", bytes)
                 putInfo(key, task.info)
+                putChapters(key, task.version.chapters)
             }
             if (task?.episode != null) {
                 putEpisode(key, task.episode)
@@ -449,7 +450,7 @@ internal class VideoLibrary(context: Context) {
             for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
                 remove("$field:$key")
             }
-            for (field in listOf("item", "version", "baseline", "revision", "synced", "finished", "online-label", "last-sid")) {
+            for (field in listOf("item", "version", "baseline", "revision", "synced", "chapters", "finished", "online-label", "last-sid", "second", "framing")) {
                 remove("$field:$key")
             }
             if (history.getString("uri", null) == key) {

@@ -6,6 +6,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,7 +87,7 @@ private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = fals
 
 /** 没有本机续播时用跨来源续播或新入库作品作首屏，保留海报上部主体。 */
 @Composable
-private fun FeaturedTitles(
+internal fun FeaturedTitles(
     titles: List<HomeTitle>, source: MediaSource, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
 ) {
     val pager = rememberPagerState { titles.size }
@@ -94,13 +96,18 @@ private fun FeaturedTitles(
         key = { titles[it].key },
     ) { index ->
         val title = titles[index]
+        val motion = LocalPosterMotion.current
+        val anchor = "feature:${title.key}"
         val progress = title.item.progress
         val action = stringResource(if (progress > 0) { R.string.resume } else { R.string.play })
         Box(
             Modifier.fillMaxWidth().aspectRatio(1.12f).clip(RoundedCornerShape(24.dp))
-                .testTag("home-feature").clickable { open(title) },
+                .testTag("home-feature").combinedClickable(onLongClick = { motion?.menu?.invoke(title) }) {
+                    motion?.selection?.origin = anchor
+                    open(title)
+                },
         ) {
-            HomeImage(title, Modifier.fillMaxSize(), wide = true)
+            HomeImage(title, Modifier.fillMaxSize().posterBounds(anchor), wide = true)
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f)))))
             Row(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(20.dp),
@@ -148,14 +155,20 @@ private fun FeaturedTitles(
 
 /** 片架和搜索结果点击直达对应来源的详情，不依赖当前浏览器目录。 */
 @Composable
-internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) -> Unit) {
+internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) -> Unit, row: String = "grid") {
+    val motion = LocalPosterMotion.current
+    val anchor = "$row:${title.key}"
     val touches = remember { MutableInteractionSource() }
     val pressed by touches.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) { 0.95f } else { 1f }, label = "online-press")
     Column(modifier.graphicsLayer { scaleX = scale; scaleY = scale }
-        .clickable(interactionSource = touches, indication = null) { open(title) }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        .combinedClickable(interactionSource = touches, indication = null,
+            onLongClick = motion?.let { { it.menu(title) } }) {
+            motion?.selection?.origin = anchor
+            open(title)
+        }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Box {
-            HomeImage(title, Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp)))
+            HomeImage(title, Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp)).posterBounds(anchor))
             if (title.item.progress > 0) {
                 LinearProgressIndicator(
                     progress = { title.item.progress / 100f }, modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth(),
@@ -168,34 +181,49 @@ internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) 
     }
 }
 
-/** 按内容分类混排多台服务器；没有结果的片架不占空间。 */
-internal fun LazyListScope.onlineShelves(
-    source: MediaSource, localResume: Boolean, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
+/** 多来源片架按用户顺序插入，空栏目不占高度。 */
+internal fun LazyListScope.onlineShelf(shelf: Shelf, titles: List<HomeTitle>, open: (HomeTitle) -> Unit) {
+    if (titles.isEmpty()) {
+        return
+    }
+    item(shelf.name) {
+        Text(stringResource(shelf.label), Modifier.padding(start = 20.dp, bottom = 12.dp), color = Color.White,
+            fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(titles, key = { it.key }) { title ->
+                HomePoster(title, Modifier.fillParentMaxWidth(0.31f).animateItem(), open, shelf.name)
+            }
+        }
+    }
+}
+
+/** 长按只操作当前海报所属账号，不用切换浏览会话。 */
+@Composable
+internal fun OnlineActions(
+    source: MediaSource, title: HomeTitle, close: () -> Unit, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
 ) {
-    val catalog = source.catalog
-    val resume = catalog.section("Resume")
-    val movies = catalog.section("Movie")
-    val shows = catalog.section("Series")
-    val featured = resume.ifEmpty { (movies + shows).sortedByDescending { it.item.date } }.take(6)
-    if (featured.isEmpty() && !localResume && (source.restoring || source.listingServers || catalog.feeds.any { it.loading })) {
-        item("catalog-loading") {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).aspectRatio(1.12f).clip(RoundedCornerShape(24.dp)).background(Panel))
-        }
-    }
-    if (!localResume && featured.isNotEmpty()) {
-        item("remote-feature") { FeaturedTitles(featured, source, open, play) }
-    }
-    val rows = listOf(R.string.resume to resume, R.string.home_movies to movies, R.string.home_shows to shows)
-    for ((label, titles) in rows) {
-        if (titles.isEmpty() || (label == R.string.resume && !localResume && titles.size <= featured.size)) {
-            continue
-        }
-        item(label) {
-            Text(stringResource(label), Modifier.padding(start = 20.dp, bottom = 12.dp), color = Color.White,
-                fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(titles, key = { it.key }) { title ->
-                    HomePoster(title, Modifier.fillParentMaxWidth(0.31f).animateItem(), open)
+    val liked = source.favoriteTitle(title.entry.key, title.feed.id)
+    GestureSheet(stringResource(R.string.quick_actions), dismiss = close, background = Panel) {
+        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                HomeImage(title, Modifier.size(58.dp, 86.dp).clip(RoundedCornerShape(10.dp)))
+                Column(Modifier.weight(1f)) {
+                    Text(title.entry.name, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(title.item.library.ifBlank { title.feed.server?.label.orEmpty() }, fontSize = 13.sp, color = Muted, maxLines = 1)
+                }
+                if (!title.entry.folder) {
+                    RoundIcon(R.drawable.ic_play, R.string.play) { close(); play(title) }
+                }
+                RoundIcon(if (liked) { R.drawable.ic_starred } else { R.drawable.ic_heart },
+                    if (liked) { R.string.unfavorite } else { R.string.favorite }) {
+                    source.toggleTitle(title.entry.key, title.feed.id)
+                    close()
+                }
+                RoundIcon(R.drawable.ic_info, R.string.detail) { close(); open(title) }
+            }
+            if (title.item.progress > 0 && source.collection.visible(title.key, title.item.date)) {
+                TextButton(onClick = { source.collection.dismiss(title.key, title.item.date); close() }) {
+                    Text(stringResource(R.string.hide_resume))
                 }
             }
         }

@@ -2,14 +2,12 @@ package dev.waveflow.android
 
 import android.content.pm.ActivityInfo
 import android.net.Network
-import android.view.SurfaceView
 import android.view.Window
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -29,7 +27,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
@@ -64,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
@@ -92,7 +90,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -114,6 +111,7 @@ internal fun Playback(
     next: Video?,
     play: (Video) -> Unit,
     initialTracks: Boolean,
+    onlineNext: (() -> Unit)? = null,
     retry: (suspend (Network?) -> Unit)? = null,
 ) {
     val controls = remember { PlayerControls() }
@@ -171,15 +169,11 @@ internal fun Playback(
     }
     AutoHide(player, controls, panel != null)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        val videoSize = if (!player.cropped && player.aspect in 0.1f..10f) {
-            Modifier.aspectRatio(player.aspect)
-        } else {
-            Modifier.fillMaxSize()
+        val miniature = (LocalActivity.current as? MainActivity)?.miniature == true
+        VideoSurface(player, miniature, panel == null)
+        if (miniature) {
+            return@Box
         }
-        AndroidView(
-            factory = { context -> SurfaceView(context).apply { holder.addCallback(player) } },
-            modifier = Modifier.align(Alignment.Center).then(videoSize),
-        )
         if (!player.failed) {
             PlayerGestures(player, controls, window)
         }
@@ -222,17 +216,21 @@ internal fun Playback(
                 tween(if (shown) { 190 } else { 145 }), label = "playerChrome",
             )
             val placed = remember(progress) { derivedStateOf { progress.value > 0f } }
-            val required = if (next == null) { 280 } else { 394 }
+            val advance: (() -> Unit)? = if (next == null) { onlineNext } else { { play(next) } }
+            val required = if (advance == null) { 280 } else { 394 }
             val compact = (maxWidth - side * 2).value / density.fontScale < required
             val topGap = if (portrait && !player.cropped && player.aspect > 0f) {
-                (maxHeight - maxWidth / player.aspect) / 2
+                ((maxHeight - maxWidth / player.aspect * player.zoom) / 2).coerceAtLeast(0.dp)
             } else {
                 0.dp
             }
             val footerHeight = bottom + if (compact) { 118.dp } else { 96.dp }
             val belowVideo = topGap >= footerHeight + 96.dp
             val transportOffset = if (belowVideo) { (maxHeight - topGap - footerHeight) / 2 } else { 0.dp }
-            Box(Modifier.fillMaxSize().testTag("player-shade").drawWithCache {
+            Box(Modifier.fillMaxSize().testTag("player-shade").graphicsLayer {
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+                alpha = progress.value
+            }.drawWithCache {
                 val shade = if (belowVideo) {
                     val edge = topGap.toPx() / size.height
                     Brush.verticalGradient(
@@ -249,11 +247,7 @@ internal fun Playback(
                         1f to Color.Black.copy(alpha = 0.86f),
                     )
                 }
-                onDrawBehind {
-                    if (progress.value > 0f) {
-                        drawRect(shade, alpha = progress.value)
-                    }
-                }
+                onDrawBehind { drawRect(shade) }
             })
             Box(Modifier.align(Alignment.TopCenter).padding(horizontal = side - 12.dp)
                 .padding(top = top).chrome(progress, placed, -1)) {
@@ -275,12 +269,16 @@ internal fun Playback(
                 Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = side - 12.dp)
                     .padding(bottom = bottom).chrome(progress, placed, 1)) {
                     if (!loading) {
-                        PlayerFooter(player, controls, episode, next, play, landscape, compact, shown, openPanel)
+                        PlayerFooter(player, controls, episode, advance, landscape, compact, shown, openPanel)
                     }
                 }
             }
             if (player.failed) {
                 PlaybackFailure(player, Modifier.align(Alignment.Center), retry)
+            }
+            if (player.ready && !player.failed && !controls.locked && !controls.dragging && panel == null) {
+                ChapterAction(player, Modifier.align(Alignment.BottomEnd).padding(end = side,
+                    bottom = if (shown) { footerHeight + 10.dp } else { bottom + 12.dp }))
             }
             GestureHint(controls, Modifier.align(Alignment.Center))
             val previewOffset = when {
@@ -351,7 +349,7 @@ internal fun Playback(
 @Composable
 private fun PlaybackFailure(player: LocalPlayer, modifier: Modifier, retry: (suspend (Network?) -> Unit)?) {
     var message by remember(player) {
-        mutableStateOf(if (player.interrupted) { R.string.stream_stopped } else { R.string.cannot_open })
+        mutableIntStateOf(if (player.interrupted) { R.string.stream_stopped } else { R.string.cannot_open })
     }
     Column(modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(stringResource(message), color = Color.White)
@@ -425,7 +423,26 @@ private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolea
 private fun PlayerHeader(
     player: LocalPlayer, title: String, back: () -> Unit, open: (PlayerPanel) -> Unit, controls: PlayerControls,
 ) {
+    var framing by remember(controls.visible) { mutableStateOf(false) }
+    BackHandler(enabled = framing) { framing = false }
     Row(Modifier.fillMaxWidth().testTag("player-header"), verticalAlignment = Alignment.CenterVertically) {
+        if (framing) {
+            for (label in listOf(R.string.fit, R.string.smart_frame, R.string.fill)) {
+                val selected = when (label) {
+                    R.string.smart_frame -> player.smartFrame
+                    R.string.fill -> player.cropped
+                    else -> !player.cropped && !player.smartFrame && player.zoom == 1f
+                }
+                TextButton(onClick = {
+                    player.frame(label == R.string.fill, label == R.string.smart_frame)
+                    controls.interaction++
+                    framing = false
+                }, modifier = Modifier.weight(1f).testTag("frame-$label")) {
+                    Text(stringResource(label), fontSize = 13.sp, color = if (selected) { Orange } else { Color.White }, maxLines = 1)
+                }
+            }
+            return@Row
+        }
         IconButton(onClick = back) {
             Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(26.dp), Color.White)
         }
@@ -441,10 +458,10 @@ private fun PlayerHeader(
                 Icon(painterResource(R.drawable.ic_unlocked), stringResource(R.string.lock_controls), Modifier.size(22.dp), Color.White)
             }
         }
-        IconButton(onClick = { player.toggleCrop(); controls.interaction++ }, enabled = player.ready) {
-            val fit = if (player.cropped) { R.string.fit } else { R.string.fill }
+        IconButton(onClick = { framing = true; controls.interaction++ }, enabled = player.ready) {
+            val fit = R.string.framing
             Icon(painterResource(R.drawable.ic_aspect), stringResource(fit), Modifier.size(24.dp),
-                if (player.cropped) { Orange } else { Color.White })
+                if (player.cropped || player.smartFrame || player.zoom != 1f) { Orange } else { Color.White })
         }
         IconButton(onClick = { open(PlayerPanel.INFO) }, enabled = player.ready) {
             Icon(painterResource(R.drawable.ic_info), stringResource(R.string.media_info), Modifier.size(23.dp), Color.White)
@@ -571,8 +588,7 @@ private fun PlayerFooter(
     player: LocalPlayer,
     controls: PlayerControls,
     episode: Episode?,
-    next: Video?,
-    play: (Video) -> Unit,
+    next: (() -> Unit)?,
     landscape: Boolean,
     compact: Boolean,
     shown: Boolean,
@@ -602,7 +618,7 @@ private fun PlayerFooter(
                     TimeLabel(player, controls, Modifier.weight(1f).padding(start = 12.dp))
                 }
                 if (next != null) {
-                    TextButton(onClick = { play(next) }) {
+                    TextButton(onClick = next) {
                         Icon(painterResource(R.drawable.ic_next), null, Modifier.size(18.dp), Color.White)
                         Text(stringResource(R.string.next_episode), Modifier.padding(start = 5.dp),
                             color = Color.White, fontSize = 14.sp, maxLines = 1)
@@ -722,14 +738,15 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 @Composable
 private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession, visible: Boolean = true) {
     var sound by remember(visible) { mutableStateOf(false) }
+    var secondary by remember(visible, player.subtitlesEnabled) { mutableStateOf(false) }
     val tracks = if (sound) {
         player.audio
     } else {
         player.subtitles
     }
-    Column(modifier.animateContentSize(tween(170))) {
+    Column(modifier) {
         if (captions.tuning) {
-            SubtitleTuning(player, captions::back)
+            SubtitleTuning(player, captions::back, secondary)
             return@Column
         }
         if (captions.searching) {
@@ -746,17 +763,19 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                     Box(Modifier.height(48.dp).clip(RoundedCornerShape(10.dp)).selectable(selected, role = Role.Tab) {
                         if (!selected) {
                             captions.leave()
+                            secondary = false
                             sound = kind
                         }
-                    }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                        Text(stringResource(label), color = tint, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                        Text(stringResource(label), color = tint, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Box(Modifier.align(Alignment.BottomCenter).width(22.dp).height(3.dp)
                             .graphicsLayer { scaleX = underline }.background(Orange, CircleShape))
                     }
                 }
             }
             if (!sound && tracks.isNotEmpty()) {
-                if (player.subtitlesEnabled) {
+                if (player.subtitlesEnabled && (!secondary || player.secondaryId != null)) {
                     IconButton(onClick = { captions.tuning = true }) {
                         Icon(painterResource(R.drawable.ic_tune), stringResource(R.string.caption_tune),
                             Modifier.size(21.dp), Color.White)
@@ -773,6 +792,29 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             if (dismiss != null) {
                 RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
             }
+        }
+        if (!sound && player.subtitlesEnabled && tracks.size > 1) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (second in listOf(false, true)) {
+                    val active = secondary == second
+                    val label = if (second) { R.string.secondary_caption } else { R.string.primary_caption }
+                    Box(Modifier.weight(1f).clip(CircleShape).background(if (active) { Ink } else { Color.Transparent })
+                        .selectable(active, role = Role.Tab) { secondary = second }.height(40.dp),
+                        contentAlignment = Alignment.Center) {
+                        Text(stringResource(label), color = if (active) { Orange } else { Muted }, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+        if (secondary) {
+            LazyColumn(Modifier.heightIn(max = 312.dp)) {
+                item { TrackRow(stringResource(R.string.no_secondary), "", player.secondaryId == null) { player.selectSecondary(null) } }
+                items(tracks.filterNot { it.selected }, key = { it.id }) { track ->
+                    TrackRow(track.name.ifBlank { stringResource(R.string.track_number, track.id) },
+                        track.codec, track.id == player.secondaryId) { player.selectSecondary(track.id) }
+                }
+            }
+            return@Column
         }
         val choices: @Composable () -> Unit = {
             LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp)) {
@@ -819,4 +861,21 @@ internal fun clock(seconds: Int): String {
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
     }
     return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/** 章节按钮仅在有效区间内出现，用户主动点击才跳转。 */
+@Composable
+private fun ChapterAction(player: LocalPlayer, modifier: Modifier) {
+    val ranges = remember(player.chapters, player.duration) { chapterSkips(player.chapters, player.duration) }
+    if (ranges.isEmpty()) {
+        return
+    }
+    val active by remember(player, ranges) {
+        derivedStateOf { ranges.firstOrNull { player.displaySeconds in it.start until it.end } }
+    }
+    val skip = active ?: return
+    TextButton(onClick = { player.seek(skip.end) }, modifier = modifier.clip(CircleShape).background(Panel.copy(alpha = 0.92f))) {
+        Text(stringResource(if (skip.credits) { R.string.skip_credits } else { R.string.skip_intro }),
+            Modifier.padding(horizontal = 10.dp), color = Color.White)
+    }
 }

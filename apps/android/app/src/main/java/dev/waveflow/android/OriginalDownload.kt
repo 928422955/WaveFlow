@@ -61,6 +61,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
                 .putString("title:$name", task.title)
                 .putString("version:$name", task.version.id)
                 .putString("edition:$name", task.version.title)
+                .putChapters(name, task.version.chapters)
                 .putString("baseline:$name", task.version.baseline)
                 .putInt("resume:$name", task.version.resumeAt)
                 .putBoolean("captions:$name", task.captions)
@@ -90,7 +91,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
             val edition = checkpoints.getString("edition:$name", null) ?: continue
             val original = Original(
                 version, edition, checkpoints.getString("baseline:$name", null), checkpoints.getInt("resume:$name", 0),
-                checkpoints.getLong("expected:$name", -1).takeIf { it > 0 },
+                checkpoints.getLong("expected:$name", -1).takeIf { it > 0 }, checkpoints.chapters(name),
             )
             val file = File(directory, name)
             val total = checkpoints.getLong("bytes:$name", 0)
@@ -158,7 +159,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
             remove("captions:$name")
             remove("synced:$name")
             remove("expected:$name")
-            for (field in listOf("item", "title", "version", "edition", "bytes", "etag", "order", "baseline", "resume")) {
+            for (field in listOf("item", "title", "version", "edition", "bytes", "etag", "order", "baseline", "resume", "chapters")) {
                 remove("$field:$name")
             }
         }

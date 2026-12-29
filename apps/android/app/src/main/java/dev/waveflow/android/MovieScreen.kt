@@ -1,6 +1,15 @@
 package dev.waveflow.android
 
+import android.graphics.Bitmap
+import androidx.core.graphics.scale
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.graphics.asAndroidBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -74,6 +84,12 @@ internal fun MovieScreen(
         }
     }
     val image = heroImage(source, entry, pending)
+    val tone = artworkTone(image)
+    val related by produceState(emptyList<HomeTitle>(), editions?.video?.key, source.canRecommend, source.catalog.searchable) {
+        if (editions != null && source.canRecommend) {
+            value = source.recommendations(entry)
+        }
+    }
     val summary = listOf(details?.classification.orEmpty(), details?.countries.orEmpty().joinToString(" / "), entry.info().summary)
         .filter { it.isNotBlank() }.joinToString("  ·  ")
     val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }
@@ -91,7 +107,7 @@ internal fun MovieScreen(
         title = entry.name, summary = summary, overview = entry.overview, library = library,
         duration = state?.duration ?: (entry.minutes * 60), position = state?.position ?: entry.position,
         finished = state?.finished ?: entry.finished, back = back, play = { start(false) },
-        logo = logo, hasArt = entry.backdropTag.isNotBlank() || entry.coverTag.isNotBlank(),
+        tone = tone, logo = logo, hasArt = entry.backdropTag.isNotBlank() || entry.coverTag.isNotBlank(),
         busy = source.loading, retry = version == null && !source.loading,
         artwork = { modifier ->
             val backdrop = image
@@ -141,6 +157,17 @@ internal fun MovieScreen(
                 TextButton(onClick = { start(true) }, enabled = !source.loading) {
                     Icon(painterResource(R.drawable.ic_cc), null, Modifier.size(18.dp))
                     Text(stringResource(R.string.play_and_choose_tracks), Modifier.padding(start = 8.dp))
+                }
+            }
+        }
+        if (related.isNotEmpty()) {
+            Text(stringResource(R.string.related), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 12.dp),
+                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+            LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(related, key = { it.key }) { title ->
+                    CompositionLocalProvider(LocalPosterMotion provides null) {
+                        HomePoster(title, Modifier.fillParentMaxWidth(0.31f), source::openRelated)
+                    }
                 }
             }
         }
@@ -233,4 +260,33 @@ private fun MovieDownload(source: MediaSource, editions: Editions, downloads: ()
         }
         else -> MovieAction(R.drawable.ic_download, R.string.originals, !source.loading && !source.removing, select)
     }
+}
+
+/** 从背景缩略图提取暗色调，失效图回退到片库底色，标题保持高对比度。 */
+@Composable
+internal fun artworkTone(image: ImageBitmap?): Color {
+    val sampled by produceState(Ink, image) {
+        if (image == null) {
+            value = Ink
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            val bitmap = image.asAndroidBitmap()
+            if (bitmap.isRecycled || bitmap.config == Bitmap.Config.HARDWARE) {
+                return@withContext Ink
+            }
+            val small = bitmap.scale(8, 8)
+            val pixels = IntArray(64)
+            small.getPixels(pixels, 0, 8, 0, 0, 8, 8)
+            if (small !== bitmap) {
+                small.recycle()
+            }
+            val red = pixels.sumOf { it shr 16 and 255 } / 64
+            val green = pixels.sumOf { it shr 8 and 255 } / 64
+            val blue = pixels.sumOf { it and 255 } / 64
+            Color(10 + red / 4, 11 + green / 4, 15 + blue / 4)
+        }
+    }
+    val color by animateColorAsState(sampled, label = "movie-tone")
+    return color
 }

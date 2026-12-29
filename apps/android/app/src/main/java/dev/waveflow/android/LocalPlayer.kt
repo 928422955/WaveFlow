@@ -22,12 +22,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.log2
+import uniffi.waveflow_mobile.PlaybackChapter
 
 internal data class PlaybackTrack(
     val id: Int,
     val name: String,
     val codec: String,
     val selected: Boolean,
+    val language: String = "",
 ) {
     val identity get() = "$id:$codec:$name"
 }
@@ -54,6 +57,21 @@ internal class LocalPlayer(
     private var loaded = false
     private var confirmed = false
     private var softwareOnly = false
+    val streamForPreview get() = stream
+    val season = stream?.origin?.season ?: history.episode(uri.toString())?.season
+    private val mode = history.getString("framing:${season ?: uri}", null)
+    var smartFrame by mutableStateOf(mode == "auto")
+        private set
+    var zoom by mutableFloatStateOf(1f)
+        private set
+    var chapters by mutableStateOf(emptyList<PlaybackChapter>())
+        private set
+    var secondaryId by mutableStateOf<Int?>(null)
+        private set
+    var secondarySize by mutableIntStateOf(history.getInt("second-size", 90))
+        private set
+    var secondaryPosition by mutableIntStateOf(history.getInt("second-position", 100))
+        private set
     val online get() = stream != null
     val origin get() = stream?.origin
     val interrupted get() = stream?.interrupted == true
@@ -62,8 +80,13 @@ internal class LocalPlayer(
     private var seekTarget = history.getInt(uri.toString(), resumeAt.coerceAtLeast(0))
     private var pendingSeek by mutableStateOf<Int?>(null)
     val displaySeconds get() = pendingSeek ?: seconds
+    private val redraw = Runnable {
+        if (attached && loaded && confirmed && paused && !closing && !closed) {
+            engine.command(arrayOf("seek", "0", "relative+exact"))
+        }
+    }
     private val seekTimeout = Runnable { recoverSeek() }
-    var speed by mutableDoubleStateOf(1.0)
+    var speed by mutableDoubleStateOf(season?.let { history.getFloat("speed:$it", 1f).toDouble() } ?: 1.0)
         private set
     var volume = 100
         private set
@@ -83,7 +106,7 @@ internal class LocalPlayer(
     private var videoHeight = 0
     var aspect by mutableFloatStateOf(history.getFloat("aspect:$uri", 0f))
         private set
-    var cropped by mutableStateOf(false)
+    var cropped by mutableStateOf(mode == "fill")
         private set
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
@@ -94,7 +117,8 @@ internal class LocalPlayer(
         .preferred(context.resources.configuration.locales[0])
     var captionLookupStarted = false
     val canMatchCaption get() = !closed && !closing && ready && !failed && !completed &&
-        !history.contains("sid:$uri") && subtitles.preferredCaption(preferredLanguage) == null
+        !history.contains("sid:$uri") && subtitles.preferredCaption(preferredLanguage) == null &&
+        subtitles.none { it.selected && season != null && it.language == history.getString("sid-language:$season", null) }
     val subtitlesEnabled get() = subtitles.any { it.selected }
     var subtitleSize by mutableIntStateOf(history.getInt("subtitle-size", 100).coerceIn(60, 180))
         private set
@@ -117,6 +141,10 @@ internal class LocalPlayer(
         engine.setOptionString("sub-auto", "no")
         engine.setOptionString("sub-scale", (subtitleSize / 100.0).toString())
         engine.setOptionString("sub-pos", (100 - subtitleRaise).toString())
+        engine.setOptionString("secondary-sub-scale", (secondarySize / 100.0).toString())
+        engine.setOptionString("secondary-sub-pos", secondaryPosition.toString())
+        engine.setOptionString("speed", speed.toString())
+        engine.setOptionString("panscan", if (cropped) { "1" } else { "0" })
         engine.setOptionString("start", seekTarget.toString())
         if (online) {
             engine.setOptionString("cache", "yes")
@@ -197,8 +225,9 @@ internal class LocalPlayer(
                 loadFile()
                 return
             }
+            main.removeCallbacks(redraw)
             if (loaded && confirmed && paused) {
-                engine.command(arrayOf("seek", "0", "relative+exact"))
+                main.postDelayed(redraw, 100L)
             }
         }
     }
@@ -228,6 +257,8 @@ internal class LocalPlayer(
         val textTracks = mutableListOf<PlaybackTrack>()
         val soundTracks = mutableListOf<PlaybackTrack>()
         trackCount = engine.getPropertyInt("track-list/count") ?: 0
+        val mainSubtitle = engine.getPropertyString("sid")?.toIntOrNull()
+        val second = engine.getPropertyString("secondary-sid")?.toIntOrNull()
         for (index in 0 until trackCount) {
             val path = "track-list/$index"
             val target = when (engine.getPropertyString("$path/type")) {
@@ -236,19 +267,22 @@ internal class LocalPlayer(
                 else -> continue
             }
             val id = engine.getPropertyInt("$path/id") ?: continue
+            val language = engine.getPropertyString("$path/lang").orEmpty().takeUnless { it == "und" }.orEmpty()
             val name = listOfNotNull(
                 engine.getPropertyString("$path/title"),
-                engine.getPropertyString("$path/lang"),
+                language,
             ).filter { it.isNotBlank() && it != "und" }.distinct().joinToString(" · ")
             target.add(
                 PlaybackTrack(
                     id,
                     name,
                     engine.getPropertyString("$path/codec").orEmpty().uppercase(),
-                    engine.getPropertyBoolean("$path/selected") == true,
+                    if (target === textTracks) { id == mainSubtitle } else { engine.getPropertyBoolean("$path/selected") == true },
+                    language,
                 ),
             )
         }
+        secondaryId = second?.takeIf { id -> textTracks.any { it.id == id && !it.selected } }
         subtitles = textTracks
         audio = soundTracks
     }
@@ -367,6 +401,9 @@ internal class LocalPlayer(
         if (id == null && isAudio) {
             return
         }
+        if (!isAudio && secondaryId != null && (id == null || secondaryId == id)) {
+            selectSecondary(null, persist = id != null)
+        }
         val previous = if (isAudio) { null } else { subtitles.firstOrNull { it.selected } }
         engine.setPropertyString(property, id?.toString() ?: "no")
         refreshSelection(isAudio)
@@ -385,6 +422,9 @@ internal class LocalPlayer(
             adjustSubtitles(offset = 0)
         }
         history.edit {
+            if (season != null && selected?.language?.isNotBlank() == true) {
+                putString("$property-language:$season", selected.language)
+            }
             putString("$property:$uri", if (selected == null) { "off" } else { identity })
             if (!isAudio && identity != null) {
                 putString("last-sid:$uri", identity)
@@ -406,6 +446,8 @@ internal class LocalPlayer(
         }
         val track = previous ?: subtitles.firstOrNull() ?: return
         selectTrack(false, track.id)
+        val second = history.getString("second:$uri", null)
+        subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
     }
 
     /** 只恢复本片已确认过的选择，轨道编号、编码或名称不符时保留内核默认值。 */
@@ -413,12 +455,16 @@ internal class LocalPlayer(
         val sound = history.getString("aid:$uri", null)
         val text = history.getString("sid:$uri", null)
         refreshTracks()
-        audio.singleOrNull { it.identity == sound }?.let {
+        val savedAudio = season?.let { history.getString("aid-language:$it", null) }
+        val soundTrack = audio.singleOrNull { it.identity == sound }
+            ?: audio.firstOrNull { sound == null && it.language == savedAudio }
+        soundTrack?.let {
             engine.setPropertyString("aid", it.id.toString())
             refreshSelection(true)
         }
         if (text == null) {
-            val track = subtitles.preferredCaption(preferredLanguage) ?: return
+            val savedText = season?.let { history.getString("sid-language:$it", null) }
+            val track = subtitles.firstOrNull { it.language == savedText } ?: subtitles.preferredCaption(preferredLanguage) ?: return
             if (!track.selected) {
                 engine.setPropertyString("sid", track.id.toString())
                 refreshSelection(false)
@@ -435,13 +481,44 @@ internal class LocalPlayer(
         refreshSelection(false)
     }
 
-    /** 倍速仅应用于当前播放器，长按结束时可恢复之前的选择。 */
-    fun setRate(rate: Double) {
+    /** 副轨独立回读，同一轨不能同时作为主字幕和副字幕。 */
+    fun selectSecondary(id: Int?, persist: Boolean = true) {
+        if (closed || !loaded || (id != null && (!subtitlesEnabled || subtitles.none { it.id == id && !it.selected }))) {
+            return
+        }
+        engine.setPropertyString("secondary-sid", id?.toString() ?: "no")
+        secondaryId = engine.getPropertyString("secondary-sid")?.toIntOrNull()
+        if (persist && secondaryId == id) {
+            val selected = subtitles.firstOrNull { it.id == id }
+            history.edit { putString("second:$uri", selected?.identity) }
+        }
+    }
+
+    /** 字号和位置分别属于副轨，不写入主轨样式。 */
+    fun adjustSecondary(size: Int = secondarySize, position: Int = secondaryPosition) {
+        if (closed || !loaded) {
+            return
+        }
+        engine.setPropertyDouble("secondary-sub-scale", size.coerceIn(60, 180) / 100.0)
+        engine.setPropertyDouble("secondary-sub-pos", position.coerceIn(60, 140).toDouble())
+        secondarySize = engine.getPropertyDouble("secondary-sub-scale")?.let { (it * 100).roundToInt() } ?: secondarySize
+        secondaryPosition = engine.getPropertyDouble("secondary-sub-pos")?.roundToInt() ?: secondaryPosition
+        history.edit {
+            putInt("second-size", secondarySize)
+            putInt("second-position", secondaryPosition)
+        }
+    }
+
+    /** 同一季只保存明确选择的播放速度，长按临时加速不改变偏好。 */
+    fun setRate(rate: Double, temporary: Boolean = false) {
         if (closed || rate !in 0.5..2.0 || speed == rate) {
             return
         }
         engine.setPropertyDouble("speed", rate)
         speed = rate
+        if (!temporary && season != null) {
+            history.edit { putFloat("speed:$season", rate.toFloat()) }
+        }
     }
 
     /** 仅调节本片音量，不改系统音量，也不做额外增益。 */
@@ -453,18 +530,52 @@ internal class LocalPlayer(
         engine.setPropertyDouble("volume", volume.toDouble())
     }
 
-    /** 保留原始比例，只在用户明确选择时裁剪画面。 */
-    fun toggleCrop() {
+    /** 画幅按季保存，手势缩放只对当前播放生效。 */
+    fun frame(fill: Boolean = false, smart: Boolean = false, temporary: Boolean = false) {
         if (closed || !loaded) {
             return
         }
-        val ratio = if (cropped) {
-            0.0
-        } else {
-            1.0
+        engine.setPropertyDouble("panscan", if (fill) { 1.0 } else { 0.0 })
+        cropped = fill
+        smartFrame = smart
+        if (temporary) {
+            return
         }
-        engine.setPropertyDouble("panscan", ratio)
-        cropped = engine.getPropertyDouble("panscan") == 1.0
+        scale(1f)
+        val choice = when {
+            smart -> "auto"
+            fill -> "fill"
+            else -> "fit"
+        }
+        history.edit { putString("framing:${season ?: uri}", choice) }
+    }
+
+    /** 对同一渲染表面调整倍率，不靠重建 Surface 缩放。 */
+    fun scale(factor: Float) {
+        if (closed || !loaded || !factor.isFinite()) {
+            return
+        }
+        val target = factor.coerceIn(0.6f, 3f)
+        if (zoom != target) {
+            engine.setPropertyDouble("video-zoom", log2(target.toDouble()))
+            zoom = target
+        }
+    }
+
+    /** 优先使用服务端标记，否则读取封装内章节；限制异常文件的轨道查询开销。 */
+    private fun readChapters(): List<PlaybackChapter> {
+        val remote = origin?.version?.chapters ?: history.chapters(uri.toString())
+        if (chapterSkips(remote, duration.takeIf { it > 0 } ?: Int.MAX_VALUE).isNotEmpty()) {
+            return remote
+        }
+        val count = (engine.getPropertyInt("chapter-list/count") ?: 0).coerceIn(0, 128)
+        return (0 until count).mapNotNull { index ->
+            val time = engine.getPropertyDouble("chapter-list/$index/time") ?: return@mapNotNull null
+            if (!time.isFinite()) {
+                return@mapNotNull null
+            }
+            PlaybackChapter(time.toInt(), engine.getPropertyString("chapter-list/$index/title").orEmpty())
+        }.ifEmpty { remote }
     }
 
     /** 跳转完成后再读实际解码位置；暂停时没有定时轮询，也要同步新断点。 */
@@ -498,6 +609,9 @@ internal class LocalPlayer(
                     }
                 }
                 restoreTracks()
+                val second = history.getString("second:$uri", null)
+                subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
+                chapters = readChapters()
                 return@post
             }
             if (!loaded || (pendingSeek != null && (interrupted || engine.getPropertyBoolean("seeking") == true))) {

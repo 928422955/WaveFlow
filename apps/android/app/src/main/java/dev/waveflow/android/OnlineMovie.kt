@@ -19,7 +19,7 @@ import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.Original
 import uniffi.waveflow_mobile.TransferRequest
 
-internal data class PlaybackOrigin(val owner: String, val entry: LibraryEntry, val version: Original)
+internal data class PlaybackOrigin(val owner: String, val entry: LibraryEntry, val version: Original, val season: String? = null)
 
 internal class OnlineMovie(
     val uri: Uri,
@@ -31,11 +31,12 @@ internal class OnlineMovie(
 )
 
 /** 将原片的字节区间映射为只读文件，不把实际 URL、授权头或临时视频交给播放器。 */
-internal class OnlineFile(private val movie: OnlineMovie, private val session: WifiSession) :
+internal class OnlineFile(private val movie: OnlineMovie, private val session: WifiSession, private val preview: Boolean = false) :
     ProxyFileDescriptorCallback(), Closeable {
     private val thread = HandlerThread("waveflow-stream")
     private val request = movie.request.originalRequest().build()
     private var response: Response? = null
+    private var remainingBudget = 6L * 1024 * 1024
     private var total: Long? = null
     private var tag: String? = null
     private var cursor = 0L
@@ -48,6 +49,15 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     fun matches(previous: OnlineFile): Boolean =
         movie.uri == previous.movie.uri && total != null && total == previous.total &&
             (previous.tag == null || previous.tag == tag)
+
+    /** 预览独立读指针，只复用已认可的网络和原版本；不占播放器缓存，不追加蜂窝请求。 */
+    fun previewFile(app: WaveFlowApp): OnlineFile? {
+        val transfer = WifiTransfer(app)
+        if (interrupted || transfer.downloadNetwork() != movie.network) {
+            return null
+        }
+        return OnlineFile(movie, transfer.openSession(movie.network), preview = true)
+    }
 
     /** 首段必须支持随机读取；不支持区间的服务不回退到下载整片。 */
     fun open(context: Context): ParcelFileDescriptor {
@@ -68,7 +78,11 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
         response?.close()
         response = null
         val remaining = (total ?: Long.MAX_VALUE) - start
-        val last = start + minOf(remaining, 2L * 1024 * 1024) - 1
+        if (preview && remainingBudget <= 0) {
+            throw IOException()
+        }
+        val chunk = if (preview) { minOf(remainingBudget, 512L * 1024) } else { 2L * 1024 * 1024 }
+        val last = start + minOf(remaining, chunk) - 1
         val builder = request.newBuilder().header("Range", "bytes=$start-$last")
         tag?.let { builder.header("If-Range", it) }
         val next = session.openRange(builder.build())
@@ -85,6 +99,9 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
                 next.code, next.header("Content-Range"), body.contentLength(),
                 next.header("ETag"), next.header("Content-Encoding"),
             ).playbackRange(start, last, total, tag) ?: throw DownloadError(R.string.stream_unavailable)
+            if (preview) {
+                remainingBudget -= range.last - start + 1
+            }
             total = range.total
             tag = range.strongTag
             limit = range.last + 1

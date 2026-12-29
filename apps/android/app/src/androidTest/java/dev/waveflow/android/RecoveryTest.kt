@@ -165,7 +165,7 @@ class RecoveryTest {
         screen.waitUntil(8_000) { !source.restoring }
         val downloader = OriginalDownload(app, app.library)
         val tasks = List(2) { index ->
-            Download(UUID.randomUUID().toString(), "video:test$index", "Recovery", Original("hd", "HD", null, 0, null))
+            Download(UUID.randomUUID().toString(), "video:test$index", "Recovery", Original("hd", "HD", null, 0, null, emptyList()))
         }
         val directory = File(app.filesDir, "downloads")
         directory.mkdirs()

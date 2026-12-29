@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.core.content.edit
@@ -82,6 +83,7 @@ class LiveOriginalTest {
                     }
                     assertEquals(expected, original.length())
                     library.downloaded(original, task)
+                    app.refresh()
                 }
             }
             val copy = library.videos().single { it.uri == uri }
@@ -93,7 +95,7 @@ class LiveOriginalTest {
             screen.activityRule.scenario.recreate()
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(task.title).performClick()
-            screen.onNodeWithText(app.getString(R.string.play)).performClick()
+            screen.onNodeWithTag("movie-play").performClick()
             screen.waitUntil(45_000) { history.getInt(uri.toString(), 0) >= 5 }
             assertTrue(network.activeNetwork == null)
             Espresso.pressBack()

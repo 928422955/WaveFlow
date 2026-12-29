@@ -70,7 +70,12 @@ try {
     Invoke-Suite 'PreviewUpdateTest' 4 @()
     Invoke-Suite 'ProviderTest' 4 @()
     Invoke-Suite 'WatchSyncTest' 2 @('-e','isolated','true')
-    Invoke-Suite 'StreamRecoveryTest' 1 @('-e','fixture','true')
+    Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
+    Invoke-Suite 'StreamRecoveryTest' 2 @('-e','fixture','true','-e','isolated','true')
+    adb -s $Device shell test -s /sdcard/Download/WaveFlow-Letterbox.mkv
+    if ($LASTEXITCODE -eq 0) {
+        Invoke-Suite 'PlayerLayoutTest#playbackTools' 1 @('-e','isolated','true')
+    }
     Invoke-Suite 'FnDownloadTest' 2 @('-e','fixture','true','-e','screenOff','true','-e','dropWifi','true','-e','keepSeason','true')
     Invoke-Device am force-stop $package
     Invoke-Device cmd connectivity airplane-mode enable

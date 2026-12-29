@@ -1,5 +1,8 @@
 package dev.waveflow.android
 
+import android.content.res.Configuration
+import android.os.Build
+import android.os.SystemClock
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -69,7 +72,11 @@ class MainActivity : ComponentActivity() {
     private val source get() = app.source
     private val videos get() = app.videos
     private var player by mutableStateOf<LocalPlayer?>(null)
+    internal var pipAllowed = false
+    internal var miniature by mutableStateOf(false)
+        private set
     private var openTracks = false
+    private var backgroundAt = 0L
     private var previousRotationAnimation: Int? = null
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
@@ -109,9 +116,29 @@ class MainActivity : ComponentActivity() {
                 }
                 if (active != null) {
                     val episode = videos.find { it.uri == active.uri }?.episode
-                    val next = episode?.next(videos)
+                    val following = remember(active, source.folder, videos) { source.following(active.origin) }
+                    val next = episode?.next(videos) ?: following?.copy
                     key(active) {
-                        Playback(active, window, videoName, { leavePlayback() }, episode, next, ::leavePlayback, openTracks) {
+                        LaunchedEffect(active.ready) {
+                            if (active.ready) {
+                                source.noteSeason(active.season)
+                            }
+                        }
+                        val confirm = rememberTransferAction(playing = true)
+                        val onlineNext: (() -> Unit)? = if (following != null && next == null && !source.offline) {
+                            {
+                                confirm { network ->
+                                    source.playEpisode(following.entry, network) { movie ->
+                                        if (player === active && !active.closing) {
+                                            leavePlayback(online = movie)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, { leavePlayback(it) }, openTracks, onlineNext) {
                             retryStream(active, it)
                         }
                     }
@@ -324,7 +351,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 退出播放后读取最新断点，恢复系统息屏策略。 */
-    private fun leavePlayback(next: Video? = null) {
+    private fun leavePlayback(next: Video? = null, online: OnlineMovie? = null) {
         val current = player ?: return
         startingStream?.close()
         current.release {
@@ -333,6 +360,10 @@ class MainActivity : ComponentActivity() {
             }
             player = null
             app.refreshPlayback(current.uri)
+            if (online != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                stream(online, false)
+                return@release
+            }
             if (next != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 open(next)
                 return@release
@@ -355,8 +386,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 小窗沿用原播放器，只切换控件可见性，避免重建解码器。 */
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        miniature = isInPictureInPictureMode
+    }
+
+    /** 旧系统没有自动进入能力，使用同一播放状态判断。 */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 && pipAllowed && player?.paused == false) {
+            runCatching { enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build()) }
+        }
+    }
+
+    /** 从后台返回才重新取已登录片架的续播状态，短暂切窗和小窗不反复刷新。 */
+    override fun onStart() {
+        super.onStart()
+        if (backgroundAt != 0L && SystemClock.elapsedRealtime() - backgroundAt >= 15_000 &&
+            app.preferences.sync && player == null
+        ) {
+            source.refreshHome(reload = true)
+        }
+        backgroundAt = 0L
+    }
+
     /** 应用不可见时不继续播放声音。 */
     override fun onStop() {
+        backgroundAt = SystemClock.elapsedRealtime()
         cancelStart()
         player?.let { current ->
             current.pause()

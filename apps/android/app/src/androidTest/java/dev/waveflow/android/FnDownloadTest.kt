@@ -293,6 +293,19 @@ class FnDownloadTest {
                 screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
                     screen.onAllNodesWithTag("episode-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
             }
+            val source = (context as WaveFlowApp).source
+            val episodes = requireNotNull(source.folder).episodes
+            var stream: PlaybackOrigin? = null
+            screen.runOnIdle { source.playEpisode(episodes.first(), null) { stream = it.origin } }
+            screen.waitUntil(8_000) { screen.runOnUiThread { stream != null && !source.loading } }
+            screen.runOnIdle {
+                val first = requireNotNull(stream)
+                assertEquals(episodes[1].key, source.following(first)?.entry?.key)
+                assertTrue(source.following(first.copy(owner = "other")) == null)
+                assertTrue(source.following(first.copy(season = "other")) == null)
+                assertTrue(source.following(first.copy(entry = episodes.last())) == null)
+                assertTrue(requests.isEmpty())
+            }
             screen.onNodeWithText("Season One").assertDoesNotExist()
             screen.onNodeWithText("Test synopsis").assertExists()
             val playFirst = context.getString(R.string.play) + " · " + context.getString(R.string.series_number, 1)
@@ -390,6 +403,7 @@ class FnDownloadTest {
                 screen.waitUntil(10_000) {
                     screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
                 }
+                screen.onNodeWithText("1.5×").assertExists()
                 screen.onNodeWithContentDescription(context.getString(R.string.tracks)).performClick()
                 click("eng")
                 screen.onNodeWithText("eng").assertIsSelected()

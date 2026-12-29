@@ -20,7 +20,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -49,6 +51,7 @@ internal fun GestureSheet(
     val hide: () -> Unit = { scope.launch { sheet.hide() } }
     LaunchedEffect(sheet, visible) {
         if (!visible) {
+            sheet.hide()
             return@LaunchedEffect
         }
         snapshotFlow { sheet.hasExpandedState }.first { it }
@@ -59,36 +62,39 @@ internal fun GestureSheet(
         onHidden()
     }
     BackHandler(enabled = visible, onBack = previous ?: hide)
-    val host = if (visible) {
-        Modifier
-    } else {
-        Modifier.clearAndSetSemantics {}.layout { measurable, constraints ->
-            measurable.measure(constraints)
-            layout(0, 0) {}
-        }
-    }
+    val host = if (visible) { Modifier } else { Modifier.clearAndSetSemantics {} }
+    val show by rememberUpdatedState(visible)
     BottomSheetScaffold(
         scaffoldState = rememberBottomSheetScaffoldState(bottomSheetState = sheet),
         sheetPeekHeight = 0.dp,
         containerColor = Color.Transparent,
         sheetContainerColor = background,
         sheetContent = {
-            Column(Modifier.fillMaxWidth().navigationBarsPadding().testTag("gesture-sheet").semantics {
+            Column(Modifier.fillMaxWidth().graphicsLayer().navigationBarsPadding().testTag("gesture-sheet").semantics {
                 paneTitle = label
                 dismiss { hide(); true }
             }) { content() }
         },
-        modifier = host.fillMaxSize().statusBarsPadding(),
+        modifier = host.fillMaxSize().statusBarsPadding().layout { measurable, constraints ->
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) {
+                if (show) {
+                    placeable.place(0, 0)
+                }
+            }
+        },
     ) {
         if (!visible) {
             return@BottomSheetScaffold
         }
-        Box(Modifier.fillMaxSize().testTag("sheet-scrim").drawBehind {
-            if (sheet.hasExpandedState) {
-                val visible = (size.height - sheet.requireOffset()).coerceAtLeast(0f)
-                drawRect(Color.Black, alpha = 0.55f * (visible / 180.dp.toPx()).coerceAtMost(1f))
+        Box(Modifier.fillMaxSize().testTag("sheet-scrim").graphicsLayer {
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+            alpha = if (sheet.hasExpandedState) {
+                0.52f * ((size.height - sheet.requireOffset()) / 180.dp.toPx()).coerceIn(0f, 1f)
+            } else {
+                0f
             }
-        }.semantics { contentDescription = dismissLabel }
+        }.background(Color.Black).semantics { contentDescription = dismissLabel }
             .clickable(interactionSource = null, indication = null, onClick = hide))
     }
 }

@@ -29,8 +29,8 @@ import kotlin.math.abs
 
 /** 保持播放画面可见并即时生效；位图字幕仅提供时间调整。 */
 @Composable
-internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit) {
-    val selected = player.subtitles.firstOrNull { it.selected }
+internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Boolean = false) {
+    val selected = player.subtitles.firstOrNull { if (secondary) { it.id == player.secondaryId } else { it.selected } }
     val bitmap = selected?.codec in setOf("HDMV_PGS_SUBTITLE", "DVD_SUBTITLE", "DVB_SUBTITLE", "PGS", "VOBSUB")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = back) {
@@ -38,6 +38,10 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit) {
         }
         Text(stringResource(R.string.caption_tune), Modifier.weight(1f), color = Color.White, fontWeight = FontWeight.SemiBold)
         TextButton(onClick = {
+            if (secondary) {
+                player.adjustSecondary(90, 100)
+                return@TextButton
+            }
             if (bitmap) {
                 player.adjustSubtitles(offset = 0)
             } else {
@@ -48,6 +52,19 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit) {
         }
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 12.dp)) {
+        if (secondary) {
+            if (!bitmap) {
+                val size = player.secondarySize
+                Adjustment(stringResource(R.string.caption_size), "$size%", size, 60..180, 10) {
+                    player.adjustSecondary(size = it)
+                }
+            }
+            val position = player.secondaryPosition
+            Adjustment(stringResource(R.string.caption_position), "$position%", position, 60..140, 2) {
+                player.adjustSecondary(position = it)
+            }
+            return@Column
+        }
         if (!bitmap) {
             val size = player.subtitleSize
             val raise = player.subtitleRaise

@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -44,7 +45,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -151,32 +155,88 @@ internal fun Home(
     openTitle: (HomeTitle) -> Unit,
     playTitle: (HomeTitle) -> Unit,
 ) {
-    val featured = remember(videos) {
-        videos.filter(LibraryGroup.STARTED::includes).sortedByDescending { it.played }
-            .ifEmpty { videos }.take(8)
+    val options = source.collection
+    val hidden = options.hidden
+    val featured by remember(videos, options) {
+        derivedStateOf {
+            videos.asSequence().filter { video ->
+                video.position > 0 && options.visible(video.uri.toString(), video.played.toString())
+            }.sortedByDescending { it.played }.take(8).toList()
+        }
     }
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
-    val localResume = featured.firstOrNull()?.position?.let { it > 0 } == true
+    val remoteFavorites by remember(source) { derivedStateOf { source.libraryTitles(LibraryGroup.FAVORITES) } }
+    val catalog = source.catalog
+    val resume by remember(source) {
+        derivedStateOf { catalog.section("Resume").filter { options.visible(it.key, it.item.date) && source.homeCopy(it) == null } }
+    }
+    val movies = catalog.section("Movie")
+    val shows = catalog.section("Series")
+    val fallback = remember(movies, shows) { (movies + shows).sortedByDescending { it.item.date }.take(6) }
+    val hasRows = options.order.any { shelf ->
+        shelf.name !in hidden && when (shelf) {
+            Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || fallback.isNotEmpty() ||
+                (catalog.feeds.isEmpty() && videos.any { it.position == 0 })
+            Shelf.RECENT -> videos.isNotEmpty()
+            Shelf.MOVIES -> movies.isNotEmpty()
+            Shelf.SHOWS -> shows.isNotEmpty()
+            Shelf.FAVORITES -> favorites.isNotEmpty() || remoteFavorites.isNotEmpty()
+        }
+    }
+    if (!hasRows) {
+        if (source.restoring || source.listingServers || catalog.feeds.any { it.loading }) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).aspectRatio(1.12f)
+                .clip(RoundedCornerShape(24.dp)).background(Panel))
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                TextButton(onClick = { browse(LibraryGroup.ALL) }) { Text(stringResource(R.string.all)) }
+            }
+        }
+        return
+    }
     LazyColumn(
         contentPadding = PaddingValues(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        if (featured.isNotEmpty() && (localResume || (!source.listingServers && source.catalog.feeds.isEmpty()))) {
-            item("local-feature") { LocalFeature(featured, onPlay, show) }
-        }
-        onlineShelves(source, localResume, openTitle, playTitle)
-        if (videos.isNotEmpty()) {
-            item { VideoShelf(videos.take(15), R.string.recent, show, quick) { browse(LibraryGroup.ALL) } }
-        }
-        if (favorites.isNotEmpty()) {
-            item { VideoShelf(favorites, R.string.favorites, show, quick) { browse(LibraryGroup.FAVORITES) } }
+        for (shelf in options.order) {
+            if (shelf.name in hidden) {
+                continue
+            }
+            when (shelf) {
+                Shelf.RESUME -> {
+                    val local = featured.ifEmpty {
+                        if (!source.listingServers && catalog.feeds.isEmpty()) { videos.filter { it.position == 0 }.take(8) } else { emptyList() }
+                    }
+                    if (local.isNotEmpty()) {
+                        item("local-feature") { LocalFeature(local, onPlay, show, quick) }
+                    }
+                    val remote = resume.ifEmpty { fallback }
+                    if (local.isEmpty() && remote.isNotEmpty()) {
+                        item("remote-feature") { FeaturedTitles(remote.take(6), source, openTitle, playTitle) }
+                    }
+                    if (local.isNotEmpty() || resume.size > 6) {
+                        onlineShelf(shelf, resume, openTitle)
+                    }
+                }
+                Shelf.MOVIES -> onlineShelf(shelf, movies, openTitle)
+                Shelf.SHOWS -> onlineShelf(shelf, shows, openTitle)
+                Shelf.RECENT -> if (videos.isNotEmpty()) {
+                    item("recent") { VideoShelf(videos.take(15), R.string.recent, show, quick) { browse(LibraryGroup.ALL) } }
+                }
+                Shelf.FAVORITES -> {
+                    if (favorites.isNotEmpty()) {
+                        item("favorites") { VideoShelf(favorites, R.string.favorites, show, quick) { browse(LibraryGroup.FAVORITES) } }
+                    }
+                    onlineShelf(shelf, remoteFavorites, openTitle)
+                }
+            }
         }
     }
 }
 
 /** 有本机影片时才创建轮播，断网时保留原有的续播交互。 */
 @Composable
-private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit) {
+private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit, quick: (Video) -> Unit) {
     val pager = rememberPagerState { featured.size }
     HorizontalPager(
         state = pager,
@@ -185,6 +245,8 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
         key = { featured[it].uri.toString() },
     ) { index ->
         val video = featured[index]
+        val anchor = "hero:${video.uri}"
+        val motion = LocalPosterMotion.current
         val action = if (video.position > 0) { R.string.resume } else { R.string.play }
         val description = stringResource(action)
         Box(
@@ -194,9 +256,9 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
                 alpha = 1f - 0.38f * offset
             }.clip(RoundedCornerShape(24.dp))
                 .semantics { testTagsAsResourceId = true }.testTag("resume_card")
-                .clickable(onClickLabel = description) { onPlay(video) },
+                .combinedClickable(onClickLabel = description, onLongClick = { quick(video) }, onClick = { onPlay(video) }),
         ) {
-            Artwork(video, Modifier.fillMaxSize().graphicsLayer {
+            Artwork(video, Modifier.fillMaxSize().posterBounds(anchor).graphicsLayer {
                 val fraction = (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
                 translationX = size.width * fraction * 0.08f
                 scaleX = 1.16f
@@ -226,7 +288,7 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
                         Icon(painterResource(R.drawable.ic_play), description, Modifier.size(15.dp), Ink)
                         Text(description, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
-                    RoundIcon(R.drawable.ic_info, R.string.detail) { show(video) }
+                    RoundIcon(R.drawable.ic_info, R.string.detail) { motion?.selection?.origin = anchor; show(video) }
                 }
             }
         }
@@ -255,7 +317,7 @@ private fun VideoShelf(
     Section(label, more)
     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         items(videos, key = { it.uri.toString() }) { video ->
-            Poster(video, Modifier.fillParentMaxWidth(0.31f), show, quick)
+            Poster(video, Modifier.fillParentMaxWidth(0.31f), show, quick, label)
         }
     }
 }
@@ -291,7 +353,9 @@ private fun Title(name: String, modifier: Modifier = Modifier) {
 
 /** 在媒体库与首页复用单个封面，缩略图点击进入详情而非误触开播。 */
 @Composable
-private fun Poster(video: Video, modifier: Modifier, show: (Video) -> Unit, quick: (Video) -> Unit) {
+private fun Poster(video: Video, modifier: Modifier, show: (Video) -> Unit, quick: (Video) -> Unit, row: Int = 0) {
+    val motion = LocalPosterMotion.current
+    val anchor = "local:$row:${video.uri}"
     val touches = remember { MutableInteractionSource() }
     val pressed by touches.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) { 0.95f } else { 1f }, label = "poster-press")
@@ -302,11 +366,11 @@ private fun Poster(video: Video, modifier: Modifier, show: (Video) -> Unit, quic
                 onClickLabel = stringResource(R.string.detail),
                 onLongClickLabel = stringResource(R.string.quick_actions),
                 onLongClick = { quick(video) },
-                onClick = { show(video) },
+                onClick = { motion?.selection?.origin = anchor; show(video) },
             ),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(10.dp))) {
-            Artwork(video, Modifier.fillMaxSize(), portrait = true)
+            Artwork(video, Modifier.fillMaxSize().posterBounds(anchor), portrait = true)
             Progress(video, Modifier.align(Alignment.BottomCenter))
             if (video.downloaded) {
                 DownloadMark(Modifier.align(Alignment.TopStart).padding(7.dp))
@@ -335,6 +399,7 @@ internal fun QuickActions(
     play: (Video) -> Unit,
     favorite: (Video) -> Unit,
     show: (Video) -> Unit,
+    options: CollectionOptions,
 ) {
     ModalBottomSheet(onDismissRequest = close, containerColor = Panel) {
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 22.dp)) {
@@ -363,6 +428,12 @@ internal fun QuickActions(
                 val label = if (video.favorite) { R.string.unfavorite } else { R.string.favorite }
                 RoundIcon(icon, label) { close(); favorite(video) }
                 RoundIcon(R.drawable.ic_info, R.string.detail) { close(); show(video) }
+            }
+            if (video.position > 0 && options.visible(video.uri.toString(), video.played.toString())) {
+                TextButton(onClick = {
+                    options.dismiss(video.uri.toString(), video.played.toString())
+                    close()
+                }) { Text(stringResource(R.string.hide_resume)) }
             }
         }
     }
@@ -399,9 +470,28 @@ internal fun Filters(selected: LibraryGroup, change: (LibraryGroup) -> Unit) {
 @Composable
 internal fun PosterGrid(
     videos: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
-    remote: List<HomeTitle>, open: (HomeTitle) -> Unit,
+    remote: List<HomeTitle>, open: (HomeTitle) -> Unit, options: CollectionOptions, group: LibraryGroup,
 ) {
+    val start = remember(group) {
+        val anchor = options.scrollAnchor(group)
+        val index = videos.indexOfFirst { it.uri.toString() == anchor }
+        if (index >= 0) {
+            index
+        } else {
+            val online = remote.indexOfFirst { it.key == anchor }
+            if (online >= 0) { videos.size + online } else { 0 }
+        }
+    }
+    val state = rememberLazyGridState(initialFirstVisibleItemIndex = start)
+    LaunchedEffect(state, group) {
+        snapshotFlow { state.isScrollInProgress }.collect { moving ->
+            if (!moving && state.layoutInfo.totalItemsCount > 0) {
+                options.saveAnchor(group, state.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String)
+            }
+        }
+    }
     LazyVerticalGrid(
+        state = state,
         modifier = Modifier.testTag("library-posters"),
         columns = GridCells.Adaptive(98.dp),
         contentPadding = PaddingValues(20.dp),
@@ -473,8 +563,12 @@ internal fun VideoDetails(
 ) {
     var confirm by rememberSaveable(video.uri) { mutableStateOf(false) }
     key(video.uri) {
+        val cover = remember(video.uri, video.added) {
+            localArtwork.get("${video.cover.name}:${video.added}:false")
+                ?: localArtwork.get("${video.cover.name}:${video.added}:true")
+        }
         MoviePage(
-            title = video.title, summary = video.info.summary, overview = video.info.overview,
+            tone = artworkTone(cover), title = video.title, summary = video.info.summary, overview = video.info.overview,
             library = stringResource(if (video.downloaded) { R.string.downloaded } else { R.string.on_device }),
             duration = video.duration, position = video.position, finished = video.played > 0 && video.position == 0,
             back = back, play = { play(video) }, artwork = { Artwork(video, it) },

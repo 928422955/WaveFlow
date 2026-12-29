@@ -10,7 +10,14 @@ use waveflow_core::{
 };
 
 const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-const DEVICE: &str = "emulator-5572";
+/// 测试沙箱只允许两套约定的端口和模拟器名称，禁止把测试发往真机。
+fn device_target() -> (&'static str, &'static str) {
+    if env::var("WAVEFLOW_ANDROID_AVD").as_deref() == Ok("WaveFlow_Series_37") {
+        ("emulator-5574", "WaveFlow_Series_37")
+    } else {
+        ("emulator-5572", "WaveFlow_API37")
+    }
+}
 
 /// 只读取当前已授权的飞牛来源，多个来源时不替用户猜测要访问哪一个。
 async fn sample() -> Result<(RequestBuilder, u64)> {
@@ -93,7 +100,7 @@ async fn sample() -> Result<(RequestBuilder, u64)> {
 /// 只向固定模拟器发送指令；报告不得包含资源地址、请求头或片名。
 fn device(arguments: &[&str]) -> Result<String> {
     let output = Command::new("adb")
-        .args(["-s", DEVICE])
+        .args(["-s", device_target().0])
         .args(arguments)
         .output()
         .map_err(|_| "adb")?;
@@ -111,7 +118,7 @@ async fn android_original() -> Result<()> {
         return Err("liveTestDisabled".into());
     }
     let avd = device(&["emu", "avd", "name"])?;
-    if avd.lines().next().map(str::trim) != Some("WaveFlow_API37")
+    if avd.lines().next().map(str::trim) != Some(device_target().1)
         || device(&["shell", "getprop", "ro.kernel.qemu"])? != "1"
         || device(&["shell", "getprop", "ro.build.version.sdk"])? != "37"
     {

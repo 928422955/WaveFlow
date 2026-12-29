@@ -1,6 +1,11 @@
 package dev.waveflow.android
 
 import android.os.ParcelFileDescriptor
+import androidx.activity.compose.setContent
+import androidx.compose.ui.Modifier
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.runBlocking
+import uniffi.waveflow_mobile.connectSource
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasSetTextAction
@@ -29,6 +34,62 @@ import org.junit.Test
 class StreamRecoveryTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
+
+    /** 在线拖动走独立的受限取帧请求，不拉动原片描述符或提交预览秒数。 */
+    @Test
+    fun independentPreview() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
+        val app = screen.activity.application as WaveFlowApp
+        val shell = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val input = shell.executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
+        val budget = AtomicLong()
+        MockWebServer().use { service ->
+            service.dispatcher = object : Dispatcher() {
+                /** 只返回有效视频区间，累计客户端申请的全部预览字节数。 */
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
+                    val start = range.substringAfter('=').substringBefore('-').toInt()
+                    val end = minOf(bytes.lastIndex, range.substringAfter('-').toInt())
+                    val length = end - start + 1
+                    budget.addAndGet(length.toLong())
+                    return MockResponse().setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
+                        .setHeader("Content-Type", "video/mp4").setHeader("ETag", "\"sample\"")
+                        .setBody(Buffer().write(bytes, start, length))
+                }
+            }
+            service.start(InetAddress.getByName("127.0.0.1"), 0)
+            val transport = WifiTransfer(app)
+            val network = transport.downloadNetwork()
+            val stream = runBlocking {
+                val connection = connectSource("http", "http://127.0.0.1:${service.port}/Preview.mp4", "", "")
+                try {
+                    val movie = OnlineMovie(app.library.copyUri("preview"), "Preview", 0, network, connection.transfer("stream", "file"))
+                    OnlineFile(movie, transport.openSession(network))
+                } finally {
+                    connection.close()
+                }
+            }
+            val file = stream.open(app)
+            budget.set(0)
+            val player = screen.runOnUiThread { LocalPlayer(app, app.library.copyUri("preview"), file, emptyList(), stream) }
+            val controls = PlayerControls()
+            try {
+                screen.runOnUiThread {
+                    controls.previewAt(player, 22)
+                    screen.activity.setContent { SeekPreview(player, controls, Modifier) }
+                }
+                screen.waitUntil(10000) { screen.onNodeWithContentDescription(app.getString(R.string.seek_frame)).isDisplayed() }
+                screen.runOnIdle { controls.finish(player, false) }
+                assertTrue(player.seconds == 0 && !stream.interrupted)
+                assertTrue(budget.get() in 1..(6L * 1024 * 1024))
+                assertTrue(stream.onRead(0, 4096, ByteArray(4096)) == 4096)
+            } finally {
+                screen.runOnUiThread { player.close() }
+            }
+        }
+    }
 
     /** 中途拒绝后续区间，确认不会误判完播；原服务恢复后，从原页面重试。 */
     @Test

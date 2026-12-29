@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
@@ -10,7 +11,12 @@ import android.view.FrameMetrics
 import android.view.Window
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -47,6 +53,73 @@ class PlayerLayoutTest {
         }
         return screen.runOnUiThread {
             lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().first()
+        }
+    }
+
+    /** 在隔离模拟器读取同一条带黑边、章节和双字幕的真实媒体，核对内核回读以及小窗。 */
+    @Test
+    fun playbackTools() {
+        assumeTrue(args.getString("isolated") == "true" && !external)
+        val host = activity()
+        val clip = File(host.cacheDir, "features-" + UUID.randomUUID() + ".mkv")
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val fixture = automation.executeShellCommand("cat /sdcard/Download/WaveFlow-Letterbox.mkv")
+        ParcelFileDescriptor.AutoCloseInputStream(fixture).use { stream ->
+            clip.outputStream().use { stream.copyTo(it) }
+        }
+        val player = screen.runOnUiThread {
+            LocalPlayer(host, Uri.fromFile(clip), ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY), emptyList())
+        }
+        try {
+            screen.runOnUiThread {
+                host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false) }
+            }
+            screen.waitUntil(12000) { player.ready && player.subtitles.size == 2 && player.duration > 0 }
+            screen.runOnIdle { player.pause() }
+            screen.onNodeWithText(host.getString(R.string.skip_intro)).performClick()
+            screen.waitUntil(5000) { player.seconds in 11..13 }
+            screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
+            screen.onNodeWithText(host.getString(R.string.secondary_caption)).performClick()
+            screen.onNodeWithText("Chinese", substring = true).performClick()
+            screen.runOnIdle {
+                assertEquals(player.subtitles.single { it.name.contains("Chinese") }.id, player.secondaryId)
+                assertTrue(player.subtitles.single { it.selected }.name.contains("English"))
+                player.adjustSecondary(size = 120)
+                assertEquals(120, player.secondarySize)
+                assertEquals(100, player.subtitleSize)
+                player.toggleSubtitles()
+                assertEquals(null, player.secondaryId)
+                player.toggleSubtitles()
+                assertTrue(player.secondaryId != null)
+            }
+            screen.onNodeWithContentDescription(host.getString(R.string.dismiss)).performClick()
+            screen.onNodeWithContentDescription(host.getString(R.string.framing)).performClick()
+            screen.onNodeWithText(host.getString(R.string.smart_frame)).performClick()
+            screen.waitUntil(6000) { player.zoom > 1.1f }
+            val surface = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
+            surface.performTouchInput { doubleClick(Offset(width * 0.25f, height * 0.4f)) }
+            screen.waitUntil(3000) { player.zoom == 1f && !player.smartFrame }
+            surface.performTouchInput {
+                pinch(Offset(width * 0.4f, height * 0.4f), Offset(width * 0.6f, height * 0.4f),
+                    Offset(width * 0.3f, height * 0.4f), Offset(width * 0.7f, height * 0.4f))
+            }
+            screen.waitUntil(3000) { player.zoom > 1.5f }
+            val saved = host.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
+            assertEquals("auto", saved.getString("framing:${player.uri}", null))
+            screen.runOnIdle { player.toggle() }
+            screen.waitUntil(5000) { host.pipAllowed }
+            screen.runOnUiThread { assertTrue(host.enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())) }
+            screen.waitUntil(5000) { host.miniature }
+            assertTrue(!player.paused && player.ready)
+        } finally {
+            screen.runOnUiThread {
+                player.adjustSecondary(90, 100)
+                player.close()
+                host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                host.finish()
+            }
+            clip.delete()
         }
     }
 

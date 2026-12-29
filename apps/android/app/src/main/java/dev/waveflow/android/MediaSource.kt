@@ -79,6 +79,7 @@ internal class MediaSource(
     private val library: VideoLibrary,
     private val refresh: suspend () -> Unit,
 ) {
+    val collection = CollectionOptions(app)
     private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
     private val accounts = SavedServers(app)
     private var savedShows by mutableStateOf(addresses.getStringSet("favorite-shows", emptySet()).orEmpty())
@@ -90,8 +91,8 @@ internal class MediaSource(
         account != null && downloadId(account, key, "show") in savedShows
 
     /** 收藏当前作品后，资料库的收藏分类同步刷新。 */
-    fun toggleTitle(key: String) {
-        val account = session?.let(accounts::identity) ?: return
+    fun toggleTitle(key: String, identity: String? = null) {
+        val account = identity ?: session?.let(accounts::identity) ?: return
         val id = downloadId(account, key, "show")
         savedShows = if (id in savedShows) { savedShows - id } else { savedShows + id }
         addresses.edit { putStringSet("favorite-shows", savedShows) }
@@ -133,6 +134,8 @@ internal class MediaSource(
     var addedServer by mutableLongStateOf(0L)
         private set
     private var homeDepth = 0
+    private var parentMovie by mutableStateOf<Editions?>(null)
+    val canRecommend get() = parentMovie == null
     var openingTitle by mutableStateOf<HomeTitle?>(null)
         private set
     var quickPlayKey by mutableStateOf<String?>(null)
@@ -248,6 +251,7 @@ internal class MediaSource(
             selectedServer = server
             provider = server.type
         }
+        parentMovie = null
         homeLibrary = title.item.library
         openingTitle = title
         path = path.take(1)
@@ -451,8 +455,45 @@ internal class MediaSource(
         if (!entry.key.startsWith("series:") || children.any { !it.key.startsWith("season:") }) {
             return Folder(entry.name, children, entry.key)
         }
-        val first = children.firstOrNull { it.detail != "#00" } ?: children.first()
+        val identity = connection.downloadScope()
+        val hint = addresses.getString(downloadId(identity, entry.key, "watch-season"), null)
+        val local = app.videos.filter { it.episode != null && it.played > 0 }.sortedByDescending { it.played }
+        val seasons = children.associateBy { downloadId(identity, it.key, "season") }
+        val first = children.firstOrNull { it.key == hint }
+            ?: local.firstNotNullOfOrNull { seasons[it.episode?.season] }
+            ?: children.filter { it.position > 0 && !it.finished }.maxByOrNull { it.updated }
+            ?: children.firstOrNull { it.detail != "#00" && !it.finished }
+            ?: children.first()
         return Folder(entry.name, connection.children(first.key), first.key, children, entry)
+    }
+
+    /** 只在当前账号和当前电影内推荐，候选跨版本去重，不追加网络请求。 */
+    suspend fun recommendations(entry: LibraryEntry): List<HomeTitle> {
+        val identity = owner ?: return emptyList()
+        val movies = catalog.feeds.firstOrNull { it.owner == identity }?.sections?.get("Movie") ?: return emptyList()
+        return withContext(Dispatchers.Default) {
+            movies.asSequence()
+                .filterNot { it.entry.key == entry.key || it.entry.folder }
+                .map { candidate -> candidate to candidate.entry.genres.count { it in entry.genres } }
+                .filter { it.second > 0 }
+                .sortedWith(compareByDescending<Pair<HomeTitle, Int>> { it.second }.thenByDescending { it.first.entry.rating })
+                .distinctBy { it.first.item.work ?: it.first.key }
+                .take(8).map { it.first }.toList()
+        }
+    }
+
+    /** 从相似电影进入只保留一层来源快照，返回无需再次加载原详情。 */
+    fun openRelated(title: HomeTitle) {
+        val connection = session ?: return
+        val current = editions ?: return
+        if (title.feed.owner != owner || owner == null || !canRecommend) {
+            return
+        }
+        request {
+            val next = options(connection, title.entry, details = true)
+            parentMovie = current
+            editions = next
+        }
     }
 
     /** 换季只替换当前分集列表，不增加返回层级。 */
@@ -466,6 +507,28 @@ internal class MediaSource(
             val rows = connection.children(season.key)
             path = path.dropLast(1) + Folder(current.title, rows, season.key, current.seasons, current.show)
         }
+    }
+
+    /** 第一帧播放成功才记住所在季；账号和剧集键不匹配时不继承。 */
+    fun noteSeason(season: String?) {
+        val current = folder ?: return
+        val show = current.show ?: return
+        val identity = owner ?: return
+        if (season != null && downloadId(identity, current.key, "season") == season) {
+            addresses.edit { putString(downloadId(identity, show.key, "watch-season"), current.key) }
+        }
+    }
+
+    /** 在线下一集只匹配同账号、同季、紧邻集号，不自动发起传输。 */
+    fun following(origin: PlaybackOrigin?): EpisodeState? {
+        val directory = folder ?: return null
+        val identity = owner ?: return null
+        if (origin == null || origin.owner != identity || origin.season != downloadId(identity, directory.key, "season")) {
+            return null
+        }
+        val current = directory.episodes.singleOrNull { it.key == origin.entry.key } ?: return null
+        val number = current.detail.removePrefix("#").toIntOrNull() ?: return null
+        return episodeStates(directory).singleOrNull { it.entry.detail.removePrefix("#").toIntOrNull() == number + 1 }
     }
 
     /** 播放明确选中的分集，优先读取该集有进度的原片。 */
@@ -489,7 +552,8 @@ internal class MediaSource(
                 entry.detail
             }
             val fullTitle = listOfNotNull(directory?.show?.name, code, entry.name).joinToString(" · ")
-            online(resolveMovie(connection, identity, entry.copy(name = fullTitle), version, approved))
+            val group = directory?.let { downloadId(identity, it.key, "season") }
+            online(resolveMovie(connection, identity, entry.copy(name = fullTitle), version, approved, season = group))
         }
     }
 
@@ -605,7 +669,7 @@ internal class MediaSource(
     /** 从首页和详情发起原片请求都核对网络和账号；不把认证信息传给界面。 */
     private suspend fun resolveMovie(
         connection: MediaLibrary, identity: String, item: LibraryEntry, version: Original, approved: Network?,
-        fresh: Boolean = true,
+        fresh: Boolean = true, season: String? = null,
     ): OnlineMovie {
         val network = downloader.transport.downloadNetwork(approved)
         val stream = connection.transfer(item.key, version.id)
@@ -622,7 +686,7 @@ internal class MediaSource(
         }
         library.noteVersion(identity, item.key, version.id)
         return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream,
-            PlaybackOrigin(identity, item, version))
+            PlaybackOrigin(identity, item, version, season))
     }
 
     /** 重试必须重新取得原账号、原版本的播放请求，不能复用过期地址或自动换源。 */
@@ -634,7 +698,7 @@ internal class MediaSource(
             ?: catalog.feeds.firstOrNull { it.owner == origin.owner }?.connection
             ?: throw DownloadError(R.string.server_expired)
         try {
-            return resolveMovie(connection, origin.owner, origin.entry, origin.version, approved, fresh = false)
+            return resolveMovie(connection, origin.owner, origin.entry, origin.version, approved, fresh = false, season = origin.season)
         } catch (failure: MediaException) {
             throw DownloadError(failure.label())
         } catch (_: IllegalStateException) {
@@ -723,6 +787,7 @@ internal class MediaSource(
                 return
             }
             val network = downloader.transport.currentNetwork()
+            var changed = false
             for (pending in queue) {
                 val watch = pending.watch ?: continue
                 if ((automatic && !app.preferences.sync) || progressAccounts()[identity] !== connection || offline) {
@@ -733,6 +798,10 @@ internal class MediaSource(
                 }
                 val updated = connection.syncProgress(watch) ?: continue
                 library.acknowledge(pending, updated)
+                changed = true
+            }
+            if (changed && !offline && app.visible) {
+                catalog.feeds.firstOrNull { it.owner == identity }?.refresh(scope, force = true)
             }
             if (identity == owner) {
                 syncRemaining = pendingCount()
@@ -812,6 +881,10 @@ internal class MediaSource(
             }
             loading -> query?.cancel()
             batch != null -> batch = null
+            parentMovie != null -> {
+                editions = parentMovie
+                parentMovie = null
+            }
             homeDepth == path.size && homeDepth > 0 && (editions == null || homeDepth == 1) -> {
                 homeDepth = 0
                 editions = null
@@ -1093,6 +1166,7 @@ internal class MediaSource(
         session = null
         selectedServer = null
         homeDepth = 0
+        parentMovie = null
         openingTitle = null
         homeLibrary = ""
         provider = null

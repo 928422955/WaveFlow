@@ -136,7 +136,7 @@ class PlaybackTracksTest {
         val file = File(app.filesDir, "downloads/$id")
         val title = "Tracks ${id.take(8)}"
         val previous = app.preferences.language
-        val task = Download(id, "video:$id", title, Original("hd", "HD", null, 0, null))
+        val task = Download(id, "video:$id", title, Original("hd", "HD", null, 0, null, emptyList()))
         try {
             file.parentFile?.mkdirs()
             val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
