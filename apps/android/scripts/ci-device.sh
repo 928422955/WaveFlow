@@ -27,9 +27,16 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sin
 for attempt in {1..120}; do
   if ! kill -0 "$emulator_pid" || [[ "$attempt" == 120 ]]; then
     tail -80 emulator.log
+    adb shell service list | grep -E 'input|window|package|activity' || true
+    adb logcat -b crash -t 60 || true
     exit 1
   fi
-  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
+  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]] &&
+      adb shell 'test -d /sdcard/Download || mkdir -p /sdcard/Download' &&
+      adb shell pm path android | grep -q '^package:' &&
+      adb shell input keyevent KEYCODE_WAKEUP &&
+      adb shell wm dismiss-keyguard &&
+      adb shell settings put secure immersive_mode_confirmations confirmed; then
     break
   fi
   sleep 2
@@ -37,10 +44,6 @@ done
 
 [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 37 ]]
 [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
-adb shell input keyevent KEYCODE_WAKEUP
-adb shell wm dismiss-keyguard
-adb shell settings put secure immersive_mode_confirmations confirmed
-adb shell mkdir -p /sdcard/Download
 adb push WaveFlow-fixture.mp4 /sdcard/Download/
 adb install -g app-debug.apk
 adb install -t app-debug-androidTest.apk
