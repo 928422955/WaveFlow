@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -751,6 +752,16 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 @Composable
 private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession, visible: Boolean = true) {
     var sound by remember(visible) { mutableStateOf(false) }
+    val primaryList = remember(visible, player) {
+        LazyListState(player.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0))
+    }
+    val audioList = remember(visible, player) {
+        LazyListState(player.audio.indexOfFirst { it.selected }.coerceAtLeast(0))
+    }
+    val secondaryList = remember(visible, player) {
+        val selected = player.subtitles.filterNot { it.selected }.indexOfFirst { it.id == player.secondaryId }
+        LazyListState(selected + 1)
+    }
     var secondary by remember(visible, player.subtitlesEnabled) { mutableStateOf(false) }
     val tracks = if (sound) {
         player.audio
@@ -824,7 +835,7 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             }
         }
         if (secondary) {
-            LazyColumn(Modifier.heightIn(max = 312.dp)) {
+            LazyColumn(Modifier.heightIn(max = 312.dp), state = secondaryList) {
                 item { TrackRow(stringResource(R.string.no_secondary), "", player.secondaryId == null) { player.selectSecondary(null) } }
                 items(tracks.filterNot { it.selected }, key = { it.id }) { track ->
                     TrackRow(track.name.ifBlank { stringResource(R.string.track_number, track.id) },
@@ -834,13 +845,17 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             return@Column
         }
         val choices: @Composable () -> Unit = {
-            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp)) {
+            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp),
+                state = if (sound) { audioList } else { primaryList }) {
                 if (sound && tracks.isEmpty()) {
                     item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
                 }
                 items(tracks, key = { it.id }) { track ->
                     val name = track.name.ifBlank { stringResource(R.string.track_number, track.id) }
-                    TrackRow(name, listOf(track.attributes, track.codec).filter(String::isNotBlank).joinToString(" · "), track.selected) { player.selectTrack(sound, track.id) }
+                    val description = remember(track.attributes, track.codec) {
+                        listOf(track.attributes, track.codec).filter(String::isNotBlank).joinToString(" · ")
+                    }
+                    TrackRow(name, description, track.selected) { player.selectTrack(sound, track.id) }
                 }
             }
         }

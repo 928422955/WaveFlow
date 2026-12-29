@@ -333,4 +333,6 @@
     <string name="use_sub">Use subtitles</string>
     <string name="trailer_none">No local trailers</string>
     <string name="chapter_no">Chapter %1$d</string>
+    <string name="apply_filter">Apply filters</string>
+    <string name="caption_preview_failed">Couldn’t load preview</string>
 </resources>

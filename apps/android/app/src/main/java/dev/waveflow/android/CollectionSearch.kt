@@ -3,11 +3,15 @@ package dev.waveflow.android
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,18 +56,37 @@ internal fun MediaSource.libraryTitles(group: LibraryGroup): List<HomeTitle> {
 @Composable
 internal fun catalogRows(source: MediaSource, group: LibraryGroup, filters: Refinement? = null,
     order: CatalogSort = CatalogSort.ADDED): Pair<List<HomeTitle>, List<HomeTitle>>? {
-    val result by produceState<Pair<List<HomeTitle>, List<HomeTitle>>?>(null, source, group, filters to order) {
-        snapshotFlow {
-            val rows = source.libraryTitles(group)
-            if (filters == null) {
-                rows to rows
-            } else {
-                val matches = rows.filter(filters::accepts).distinctBy(HomeTitle::workKey)
-                rows to if (order == CatalogSort.ADDED) { matches } else { matches.remoteOrder(order) }
-            }
-        }.flowOn(Dispatchers.Default).collect { value = it }
+    if (group == LibraryGroup.DOWNLOADED || source.catalog.feeds.isEmpty()) {
+        return emptyList<HomeTitle>() to emptyList()
+    }
+    val result by key(source, group, filters, order) {
+        produceState<Pair<List<HomeTitle>, List<HomeTitle>>?>(null) {
+            snapshotFlow {
+                val rows = source.libraryTitles(group)
+                if (filters == null) {
+                    rows to rows
+                } else {
+                    val matches = rows.filter(filters::accepts).distinctBy(HomeTitle::workKey)
+                    rows to if (order == CatalogSort.ADDED) { matches } else { matches.remoteOrder(order) }
+                }
+            }.flowOn(Dispatchers.Default).collect { value = it }
+        }
     }
     return result
+}
+
+/** 短暂的本机查询直接显示结果，耗时较长时才出现进度提示。 */
+@Composable
+internal fun LibraryLoading() {
+    val waiting by produceState(false) {
+        delay(240)
+        value = true
+    }
+    if (waiting) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(Modifier.size(24.dp), color = Orange, strokeWidth = 2.dp)
+        }
+    }
 }
 
 /** 组合关键词只在本地索引内匹配，输入变化时撤销旧结果。 */
@@ -92,27 +115,37 @@ internal fun CollectionSearch(
     }
     val remote = source.catalog.searchable
     val words = remember(term) { term.split(Regex("""\s+""")).filter { it.isNotBlank() } }
-    val results by produceState<Triple<List<Video>, List<HomeTitle>, List<String>>?>(null, videos, remote, words) {
-        if (words.isNotEmpty()) { delay(100) }
-        value = withContext(Dispatchers.Default) {
-            val local = videos.filter { video ->
-                val text = video.title + " " + video.info.summary + " " + video.episode?.label.orEmpty()
-                matchesWords(text, words)
+    val results by key(words) {
+        produceState<Triple<List<Video>, Map<Boolean, List<HomeTitle>>, List<String>>?>(null, videos, remote) {
+            if (words.isNotEmpty()) { delay(100) }
+            value = withContext(Dispatchers.Default) {
+                val local = videos.filter { video ->
+                    ensureActive()
+                    val text = video.title + " " + video.info.summary + " " + video.episode?.label.orEmpty()
+                    matchesWords(text, words)
+                }
+                val people = linkedSetOf<String>()
+                val online = remote.filter { title ->
+                    ensureActive()
+                    val entry = title.entry
+                    val text = entry.name + " " + entry.detail + " " + entry.genres.joinToString(" ") + " " + title.item.library
+                    val cast = if (words.isEmpty()) { emptyList() } else { title.item.people.filter { matchesWords(it, words) } }
+                    people.addAll(cast)
+                    cast.isNotEmpty() || matchesWords(text + " " + title.item.originalTitle + " " +
+                        title.item.collection.orEmpty() + " " + title.item.people.joinToString(" "), words)
+                }
+                Triple(local, source.merged(online).groupBy { it.entry.folder }, people.take(12))
             }
-            val people = linkedSetOf<String>()
-            val online = remote.filter { title ->
-                ensureActive()
-                val entry = title.entry
-                val text = entry.name + " " + entry.detail + " " + entry.genres.joinToString(" ") + " " + title.item.library
-                val cast = if (words.isEmpty()) { emptyList() } else { title.item.people.filter { matchesWords(it, words) } }
-                people.addAll(cast)
-                cast.isNotEmpty() || matchesWords(text + " " + title.item.originalTitle + " " +
-                    title.item.collection.orEmpty() + " " + title.item.people.joinToString(" "), words)
-            }
-            Triple(local, source.merged(online), people.take(12))
         }
     }
-    results?.let { (local, online, people) ->
-        key(words) { SearchResults(local, show, quick, online, open, people, change, source.catalog.feeds.any { it.indexing }) }
+    val current = results
+    if (current == null) {
+        LibraryLoading()
+        return
+    }
+    val (local, online, people) = current
+    key(words) {
+        SearchResults(local, show, quick, online, open, people, change,
+            source.awaitingLibrary || source.catalog.feeds.any { it.indexing })
     }
 }

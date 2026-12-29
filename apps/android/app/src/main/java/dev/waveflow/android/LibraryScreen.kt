@@ -383,8 +383,9 @@ internal fun LibraryScreen(
                                                         FilterSheet(source, local, online) { filtering = false }
                                                     }
                                                     when {
+                                                        filtered.isEmpty() && titles.isEmpty() && (rows == null || source.awaitingLibrary) ->
+                                                            LibraryLoading()
                                                         videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
-                                                        filtered.isEmpty() && rows == null -> Unit
                                                         filtered.isEmpty() && titles.isEmpty() -> EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
                                                             group = LibraryGroup.ALL
                                                             source.collection.apply(Refinement())

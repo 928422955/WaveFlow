@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -239,6 +240,7 @@ internal class SubtitleSession(
     initial: String,
     private val scope: CoroutineScope,
     private val lookup: suspend (String) -> List<SubtitleMatch>,
+    private val fetchSample: suspend (SubtitleMatch) -> ByteArray,
     private val apply: suspend SubtitleSession.(SubtitleMatch) -> Unit,
 ) {
     var query by mutableStateOf(initial)
@@ -250,14 +252,24 @@ internal class SubtitleSession(
     var tuning by mutableStateOf(false)
     var aligning by mutableStateOf(false)
     var preview by mutableStateOf<SubtitleMatch?>(null)
+        private set
     private var sample: Pair<SubtitleMatch, ByteArray>? = null
 
     /** 仅保留当前面板最后一份预览，应用时沿用已经检查过的内容。 */
-    suspend fun previewBytes(app: WaveFlowApp, match: SubtitleMatch): ByteArray {
+    suspend fun previewBytes(match: SubtitleMatch): ByteArray {
         sample?.takeIf { it.first == match }?.let { return it.second }
-        val bytes = withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
+        val bytes = fetchSample(match)
+        currentCoroutineContext().ensureActive()
         sample = match to bytes
         return bytes
+    }
+
+    /** 仅允许预览当前查询的一项；切换文件时不继承上次应用失败的提示。 */
+    fun openPreview(match: SubtitleMatch) {
+        if (!browsing || pending != null || results?.contains(match) != true) { return }
+        error = null
+        applying = null
+        preview = match
     }
 
     val nested get() = searching || tuning
@@ -305,14 +317,18 @@ internal class SubtitleSession(
     fun back() {
         when {
             aligning -> aligning = false
-            preview != null -> preview = null
-            tuning -> tuning = false
-            editing -> editing = false
             applying != null && pending != null -> {
                 pending?.cancel()
                 pending = null
                 applying = null
             }
+            preview != null -> {
+                preview = null
+                applying = null
+                error = null
+            }
+            tuning -> tuning = false
+            editing -> editing = false
             else -> leave()
         }
     }
@@ -345,6 +361,7 @@ internal class SubtitleSession(
             return
         }
         val term = query.trim()
+        sample = null
         results = null
         filter = null
         scroll = LazyListState()
@@ -361,6 +378,7 @@ internal class SubtitleSession(
             run(match) {
                 apply(this@SubtitleSession, match)
                 ensureActive()
+                preview = null
                 browsing = false
             }
         }
@@ -450,8 +468,10 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
             withContext(Dispatchers.IO) {
                 rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language)
             }
+        }, fetchSample = { match ->
+            withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
         }, apply = { match ->
-            loadCaption(app, player, match, automatic = false, preview = previewBytes(app, match))
+            loadCaption(app, player, match, automatic = false, preview = previewBytes(match))
             Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()
             dismiss()
         })

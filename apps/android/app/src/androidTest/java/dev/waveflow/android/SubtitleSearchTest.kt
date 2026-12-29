@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -81,7 +82,7 @@ class SubtitleSearchTest {
                     SubtitleSession("Sample S02E03", scope, lookup = { term ->
                         terms.add(term)
                         answer.await()
-                    }, apply = { match ->
+                    }, fetchSample = { error("Unexpected preview") }, apply = { match ->
                         choices.add(match)
                         if (choices.size == 1) {
                             throw IOException()
@@ -130,7 +131,7 @@ class SubtitleSearchTest {
                     SubtitleSession("First", scope, lookup = { term ->
                         terms.add(term)
                         if (term == "First") { old.await() } else { emptyList() }
-                    }, apply = { error("Unexpected selection") })
+                    }, fetchSample = { error("Unexpected preview") }, apply = { error("Unexpected selection") })
                 }
                 Column(Modifier.padding(24.dp)) {
                     SubtitlePicker(session) { Text("Tracks") }
@@ -148,6 +149,79 @@ class SubtitleSearchTest {
         old.complete(listOf(simple))
         screen.onNodeWithText(activity.getString(R.string.caption_no_match)).assertIsDisplayed()
         assertEquals(listOf("First", "Second"), terms)
+    }
+
+    /** 预览失败可原位重试，加载后重用原文；应用失败不丢失当前对白。 */
+    @Test
+    fun previewRetryAndApply() {
+        val activity = screen.activity
+        var requests = 0
+        var attempts = 0
+        val data = "1\n00:00:04,000 --> 00:00:06,000\nA quiet evening".toByteArray()
+        screen.runOnUiThread {
+            activity.setContent {
+                val scope = rememberCoroutineScope()
+                val session = remember {
+                    SubtitleSession("Sample", scope, lookup = { listOf(simple) }, fetchSample = {
+                        requests++
+                        if (requests == 1) { throw IOException() }
+                        data
+                    }, apply = { match ->
+                        assertTrue(previewBytes(match) === data)
+                        attempts++
+                        if (attempts == 1) { throw IOException() }
+                    })
+                }
+                Column(Modifier.padding(16.dp)) {
+                    SubtitlePicker(session) { Text("Local track") }
+                }
+            }
+        }
+        screen.onNodeWithTag("subtitle-action").performClick()
+        screen.onNodeWithText(activity.getString(R.string.preview_lines)).performClick()
+        val retry = screen.onNodeWithText(activity.getString(R.string.retry))
+        retry.performClick()
+        val line = screen.onNodeWithText("A quiet evening")
+        screen.waitUntil(5000) { line.isDisplayed() }
+        screen.onNodeWithText(activity.getString(R.string.use_sub)).performClick()
+        line.assertIsDisplayed()
+        screen.onNodeWithText(activity.getString(R.string.caption_error)).assertIsDisplayed()
+        retry.performClick()
+        screen.onNodeWithText("Local track").assertIsDisplayed()
+        assertEquals(2, requests)
+        assertEquals(2, attempts)
+    }
+
+    /** 离开预览取消挂起的读取，旧文件迟到也不能替换下一条对白。 */
+    @Test
+    fun cancelPendingPreview() {
+        val activity = screen.activity
+        val pending = CompletableDeferred<ByteArray>()
+        lateinit var session: SubtitleSession
+        screen.runOnUiThread {
+            activity.setContent {
+                val scope = rememberCoroutineScope()
+                session = remember {
+                    SubtitleSession("Sample", scope, lookup = { listOf(simple, english) }, fetchSample = { match ->
+                        if (match == simple) { pending.await() } else {
+                            "00:01.000 --> 00:03.000\nNew line".toByteArray()
+                        }
+                    }, apply = { error("Unexpected selection") })
+                }
+                Column(Modifier.padding(16.dp)) {
+                    SubtitlePicker(session) { Text("Local track") }
+                }
+            }
+        }
+        screen.onNodeWithTag("subtitle-action").performClick()
+        screen.runOnIdle { session.openPreview(simple) }
+        screen.onNodeWithTag("subtitle-preview").assertIsDisplayed()
+        screen.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
+        screen.onNodeWithTag("subtitle-results").assertIsDisplayed()
+        screen.runOnIdle { session.openPreview(english) }
+        pending.complete("00:01.000 --> 00:03.000\nOld line".toByteArray())
+        screen.waitUntil(5000) { screen.onNodeWithText("New line").isDisplayed() }
+        screen.onNodeWithText("Old line").assertDoesNotExist()
     }
 
     /** 仅用测试样片让 libmpv 实际加载文本字幕，结束后删除本次私有文件。 */

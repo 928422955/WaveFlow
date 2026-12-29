@@ -99,6 +99,14 @@ jobs:
           retention-days: 7
           compression-level: 0
           if-no-files-found: error
+      - name: Pass instrumentation APK to Android 17
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-tests-${{ steps.version.outputs.code }}
+          path: apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
       - name: Pass unsigned Preview to signing job
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -108,6 +116,40 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+
+  device:
+    name: Android 17 UI
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Retrieve this run's debug and test APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ needs.verify.outputs.code }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -n "android-debug-$CODE" -D "$RUNNER_TEMP/device"
+          gh run download "$GITHUB_RUN_ID" -n "android-tests-$CODE" -D "$RUNNER_TEMP/device"
+      - name: Prepare Android 17 emulator
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          image='system-images;android-37.0;google_apis;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" platform-tools emulator "$image"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n WaveFlowCI -k "$image" -d pixel_6 <<< no
+      - name: Run library, playback and subtitle checks
+        run: bash apps/android/scripts/ci-device.sh
 
   sign:
     if: github.repository == '928422955/WaveFlow' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

@@ -50,6 +50,7 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
     /** 读取账号上一次完整提交的快照，损坏时交由后台重新获取。 */
     suspend fun read(account: String): HomeSnapshot? = withContext(Dispatchers.IO) {
         try {
+            val job = currentCoroutineContext()
             val sections = mutableMapOf<String, MutableList<HomeItem>>()
             var timestamp = 0L
             readableDatabase.rawQuery(
@@ -59,6 +60,7 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                 arrayOf(account),
             ).use { rows ->
                 while (rows.moveToNext()) {
+                    job.ensureActive()
                     timestamp = maxOf(timestamp, rows.getLong(1))
                     val people = JSONArray(rows.getString(20) ?: "[]")
                     val genres = JSONArray(rows.getString(9))

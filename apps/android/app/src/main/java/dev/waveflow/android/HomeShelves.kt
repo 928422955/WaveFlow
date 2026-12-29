@@ -61,11 +61,14 @@ internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeT
     if (entry == null) {
         return null
     }
-    val first = remember(entry.key) { source.previewArt(entry, pending)?.asImageBitmap() }
-    val image by produceState(first, entry.key, entry.coverTag, entry.backdropTag, pending == null) {
-        val art = if (pending != null) { pending.feed.poster(entry, true) } else { source.poster(entry, true) }
-        if (art != null) {
-            value = art.asImageBitmap()
+    val owner = pending?.feed?.owner ?: source.artworkOwner
+    val image by key(owner, entry.key) {
+        val first = remember { source.previewArt(entry, pending)?.asImageBitmap() }
+        produceState(first, entry.coverTag, entry.backdropTag, pending == null) {
+            val art = if (pending != null) { pending.feed.poster(entry, true) } else { source.poster(entry, true) }
+            if (art != null) {
+                value = art.asImageBitmap()
+            }
         }
     }
     return image
@@ -75,7 +78,10 @@ internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeT
 @Composable
 private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = false) {
     val poster by key(title.feed, title.entry.key, wide) {
-        produceState(title.feed.thumbnail(title.entry, wide)?.asImageBitmap(), title.entry.coverTag, title.entry.backdropTag) {
+        val initial = remember(title.feed.owner, title.entry.coverTag, title.entry.backdropTag) {
+            title.feed.thumbnail(title.entry, wide)?.asImageBitmap()
+        }
+        produceState(initial, title.feed.owner, title.entry.coverTag, title.entry.backdropTag) {
             title.feed.poster(title.entry, wide)?.let { value = it.asImageBitmap() }
         }
     }

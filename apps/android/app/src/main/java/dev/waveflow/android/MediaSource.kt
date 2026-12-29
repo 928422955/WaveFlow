@@ -131,6 +131,8 @@ internal class MediaSource(
         private set
     val posters = PosterCache(downloader.transport, app.cacheDir)
     val catalog = HomeCatalog(scope, accounts, posters, homeCache)
+    val awaitingLibrary get() = restoring || listingServers || catalog.awaitingTitles
+    val artworkOwner get() = owner
     var addedServer by mutableLongStateOf(0L)
         private set
     private var homeDepth = 0

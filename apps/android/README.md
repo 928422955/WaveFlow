@@ -34,7 +34,7 @@ Android 与 PC 端使用相同的来源分组：媒体服务器（飞牛影视�
 - 在画面左侧上下滑调窗口亮度，右侧调当前影片音量。不会修改系统亮度或音量。退出播放恢复窗口设置。
 - 轻点 CC 选择字幕或音轨。有字幕时可用开关隐藏字幕，也可以长按 CC 隐藏或恢复上次选中的字幕，不改变音轨。没有字幕时不显示开关。两条及以上字幕可在「副字幕」里再选一条，主副轨不能重复。关闭字幕会同时隐藏两条，再次开启时恢复。
 - 字幕开启时点开关旁的调整图标。主副文字字幕可分别调整字号和位置。主字幕样式按电影或季保存，同步按原片与字幕轨保存。支持微调 0.1 秒，外挂文本可按当前对白对齐，再选相隔至少 10 秒的另一句校正渐进漂移。位图字幕只调同步。
-- 点「搜索字幕」按当前片名查询，点铅笔可先改片名。默认仅在主动搜索时向迅雷字幕服务提交关键词。结果可按语言筛选，点选直接使用，也可以先预览前 10 句。支持从系统文件选择器导入不超过 4 MiB 的 SRT、ASS 或 VTT。取消编辑会保留原来的结果和筛选。同一次播放中可从 CC 返回上次结果，关闭面板会取消未完成的请求。
+- 点「搜索字幕」按当前片名查询，点铅笔可先改片名。默认仅在主动搜索时向迅雷字幕服务提交关键词。结果可按语言筛选，点选直接使用，也可以先预览前 10 句。预览失败可就地重试；应用时直接使用已预览的文件，返回列表保留筛选和滚动位置。支持从系统文件选择器导入不超过 4 MiB 的 SRT、ASS 或 VTT。取消编辑会保留原来的结果和筛选。同一次播放中可从 CC 返回上次结果，关闭面板会取消未完成的请求。
 - 「我的 → 字幕偏好」可选跟随系统、简体、繁体或英语。优先恢复本片手动选轨或关闭状态，再匹配同一账号同一季手选的语种，最后按全局偏好匹配。「自动查找字幕」默认关闭。开启后，在线播放缺少首选语言时才向迅雷提交片名；只有片名、语种、季集匹配且时长误差不超过两秒才自动使用。打开 CC 后由手动操作接管。本机文件与下载副本不会自动联网找字幕。
 - 左上角返回详情或片库。顶部画幅按钮可选适应、填满或智能裁切。智能模式只在连续画面检测到一致的对称黑边时放大。双指缩放后双击复位。右下角切换横竖屏，旁边是 CC 和倍速。
 - 同一账号同一季记住倍速、画幅和手选音轨、主字幕的语言，临时加速和双指缩放不写入偏好。有明确章节时才显示「跳过片头」或「跳过片尾」，手动跳到下一章，不跳过章后的彩蛋。
@@ -80,11 +80,11 @@ Debug 保留未混淆的 Kotlin 和 Rust 开发构建。Preview 与正式 APK �
 
 在 `apps/android` 中，Windows 用 `.\gradlew.bat :core:offline:build`，Linux 用 `bash gradlew :core:offline:build`。首次执行需要下载固定版本的 Gradle 和 Maven 依赖。单测报告位于 `core/offline/build/reports/tests/test/index.html`。
 
-[Android 工作流](../../.github/workflows/android.yml) 在安卓目录、共用来源协议或工作流变化时执行，也可在 Actions 手动触发。构建只依赖安卓项目和 `crates/waveflow-core/src/sources.rs`，不编译桌面端。检查 Gradle Wrapper、Kotlin 和 Rust 单测、Lint、调试包、设备测试包、Preview 包、16 KB ZIP 对齐与双架构原生库。设备测试在本地 Android 17 模拟器执行。
+[Android 工作流](../../.github/workflows/android.yml) 在安卓目录、共用来源协议或工作流变化时执行，也可在 Actions 手动触发。构建只依赖安卓项目和 `crates/waveflow-core/src/sources.rs`，不编译桌面端。检查 Gradle Wrapper、Kotlin 和 Rust 单测、Lint、调试包、设备测试包、Preview 包、16 KB ZIP 对齐与双架构原生库。CI 在独立的 Android 17 模拟器上使用同次构建的 Debug 和测试 APK，运行 20 项片库、下载入口、选轨与字幕回归。测试只用生成的样片和固定数据，不连接真实账号，也不检查应用更新。日常构建与分发使用 CI，无需在本机生成安装包。
 
 PR 只做验证。main 构建的签名测试包只存 Actions 构件，不再单独发布。正式发版前同步桌面端 `tauri.conf.json` 版本、`CHANGELOG.md` 对应章节和 Android 三语 `preview-notes.json`。推送 `v主.次.补丁` 后，[统一发布工作流](../../.github/workflows/windows.yml) 调用 Android 工作流，双端通过后才创建同一个正式 Release，包含两个安装包、桌面签名、两份更新清单和 SHA256SUMS。每段为 0 到 999，不能有多余前导零；安卓正式版 versionCode = 1000000 + 主 × 1000000 + 次 × 1000 + 补丁。
 
-本地运行 `.\gradlew.bat :app:assemblePreview -PpreviewCode=3` 后执行 `.\scripts\sign-preview.ps1`。签名文件与受 Windows DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`。仅首次创建签名时才使用 `-Initialize -ConfigureGitHub` 初始化并设置 Actions Secret `ANDROID_PREVIEW_SIGNING`。后续必须复用同一密钥，不能用调试签名替代。
+仅需手动排查签名时，在本地运行 `.\gradlew.bat :app:assemblePreview -PpreviewCode=3` 后执行 `.\scripts\sign-preview.ps1`。签名文件与受 Windows DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`。仅首次创建签名时才使用 `-Initialize -ConfigureGitHub` 初始化并设置 Actions Secret `ANDROID_PREVIEW_SIGNING`。后续必须复用同一密钥，不能用调试签名替代。
 
 ## 本机复跑
 

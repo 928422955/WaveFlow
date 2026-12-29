@@ -98,22 +98,21 @@ private val localArtwork = object : LruCache<String, ImageBitmap>(16 * 1024 * 10
 /** 只从应用私有目录读取已生成的缩略图，缺图时显示品牌占位。 */
 @Composable
 internal fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false) {
-    val key = "${video.cover.name}:${video.added}:$portrait"
-    val cached = remember(key) { localArtwork.get(key) }
-    val image by produceState(cached, key) {
-        value = cached
-        if (cached != null) {
-            return@produceState
-        }
-        value = withContext(Dispatchers.IO) {
-            val first = if (portrait) { video.poster } else { video.cover }
-            val fallback = if (portrait) { video.cover } else { video.poster }
-            val bitmap = first.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
-                ?: fallback.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
-            bitmap?.asImageBitmap()?.also { localArtwork.put(key, it) }
+    val cacheKey = "${video.cover.name}:${video.added}:$portrait"
+    val cached = remember(cacheKey) { localArtwork.get(cacheKey) }
+    val image by key(cacheKey) {
+        produceState(cached) {
+            if (cached != null) { return@produceState }
+            value = withContext(Dispatchers.IO) {
+                val first = if (portrait) { video.poster } else { video.cover }
+                val fallback = if (portrait) { video.cover } else { video.poster }
+                val bitmap = first.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
+                    ?: fallback.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
+                bitmap?.asImageBitmap()?.also { localArtwork.put(cacheKey, it) }
+            }
         }
     }
-    val reveal by animateFloatAsState(
+    val reveal = animateFloatAsState(
         targetValue = if (image == null) { 0f } else { 1f },
         animationSpec = tween(220), label = "artwork",
     )
@@ -128,7 +127,7 @@ internal fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false
                 Icon(painterResource(R.drawable.wave_mark), null, Modifier.size(38.dp), Color.White.copy(alpha = 0.38f))
             }
         } else {
-            Image(bitmap, null, Modifier.fillMaxSize().graphicsLayer { alpha = reveal }, contentScale = ContentScale.Crop)
+            Image(bitmap, null, Modifier.fillMaxSize().graphicsLayer { alpha = reveal.value }, contentScale = ContentScale.Crop)
         }
     }
 }
@@ -541,7 +540,7 @@ internal fun PosterGrid(
 @Composable
 internal fun SearchResults(
     matches: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
-    online: List<HomeTitle>, open: (HomeTitle) -> Unit,
+    online: Map<Boolean, List<HomeTitle>>, open: (HomeTitle) -> Unit,
     people: List<String>, change: (String) -> Unit, indexing: Boolean,
 ) {
     LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -553,7 +552,7 @@ internal fun SearchResults(
                 }
             }
         }
-        for ((series, rows) in online.groupBy { it.entry.folder }) {
+        for ((series, rows) in online) {
             item {
                 Text(stringResource(if (series) { R.string.kind_show } else { R.string.kind_movie }),
                     Modifier.padding(bottom = 10.dp), color = Muted)

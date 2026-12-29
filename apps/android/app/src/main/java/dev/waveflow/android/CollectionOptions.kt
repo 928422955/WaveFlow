@@ -21,6 +21,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 
 internal enum class Shelf(val label: Int) {
@@ -235,21 +240,41 @@ private fun FilterStrip(label: Int, options: List<Pair<String, String>>, selecte
 @Composable
 internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<HomeTitle>, dismiss: () -> Unit) {
     var draft by remember { mutableStateOf(source.collection.filters) }
-    val years = remember(local, remote) {
-        (remote.mapNotNull { mediaYear(it.entry.detail) } + local.mapNotNull { mediaYear(it.info.summary + " " + it.title) })
-            .distinct().sortedDescending().map { it to it }
+    val facets by produceState<Pair<List<Pair<String, String>>, List<Pair<String, String>>>?>(null, local, remote) {
+        value = withContext(Dispatchers.Default) {
+            val years = sortedSetOf<String>(reverseOrder())
+            val genres = sortedSetOf<String>()
+            for (title in remote) {
+                ensureActive()
+                mediaYear(title.entry.detail)?.let(years::add)
+                genres.addAll(title.entry.genres)
+            }
+            for (video in local) {
+                mediaYear(video.info.summary + " " + video.title)?.let(years::add)
+                genres.addAll(video.info.summary.split("  ·  ").drop(1).filterNot { it.startsWith("★") || it.isBlank() })
+            }
+            years.map { it to it } to genres.map { it to it }
+        }
     }
-    val genres = remember(remote, local) {
-        val saved = local.flatMap { it.info.summary.split("  ·  ").drop(1) }.filterNot { it.startsWith("★") || it.isBlank() }
-        (remote.flatMap { it.entry.genres } + saved).distinct().sorted().map { it to it }
-    }
+    val years = facets?.first.orEmpty()
+    val genres = facets?.second.orEmpty()
     val localName = stringResource(R.string.local_only)
     val feeds = source.catalog.feeds.map { feed ->
         feed.id to (feed.server?.let { it.label + " · " + it.username } ?: stringResource(R.string.sources))
     }
     val sources = if (local.isEmpty()) { feeds } else { listOf("local" to localName) + feeds }
-    val count = remember(draft, local, remote) {
-        local.count(draft::accepts) + remote.filter(draft::accepts).distinctBy { it.item.work ?: it.key }.size
+    val count by key(draft, local, remote) {
+        val selection = draft
+        produceState<Int?>(null) {
+            value = withContext(Dispatchers.Default) {
+                val unique = hashSetOf<String>()
+                for (title in remote) {
+                    ensureActive()
+                    if (selection.accepts(title)) { unique.add(title.workKey) }
+                }
+                local.count(selection::accepts) + unique.size
+            }
+        }
     }
     ModalBottomSheet(onDismissRequest = dismiss, containerColor = Ink,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -265,7 +290,9 @@ internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<H
         Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             TextButton(onClick = { draft = Refinement() }) { Text(stringResource(R.string.caption_reset)) }
             Button(onClick = { source.collection.apply(draft); dismiss() }, modifier = Modifier.weight(1f).testTag("apply-filters")) {
-                Text(stringResource(R.string.view_matches, count), fontWeight = FontWeight.SemiBold)
+                val matches = count
+                val label = if (matches == null) { stringResource(R.string.apply_filter) } else { stringResource(R.string.view_matches, matches) }
+                Text(label, fontWeight = FontWeight.SemiBold)
             }
         }
     }

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import java.io.Closeable
@@ -48,7 +49,7 @@ internal class ServerFeed(
         private set
     private var job: Job? = null
     private var indexJob: Job? = null
-    var index by mutableStateOf(emptyList<HomeTitle>())
+    var index by mutableStateOf(emptyList<HomeTitle>(), referentialEqualityPolicy())
         private set
     var indexing by mutableStateOf(false)
         private set
@@ -61,9 +62,10 @@ internal class ServerFeed(
         }
         indexJob = scope.launch {
             val key = "index:$id"
-            indexing = true
             try {
                 if (index.isEmpty()) {
+                    indexing = true
+                    delay(350)
                     val saved = cache.read(key)
                     if (saved != null && saved.timestamp >= server.savedAt) {
                         index = withContext(Dispatchers.Default) {
@@ -77,6 +79,7 @@ internal class ServerFeed(
                     indexing = false
                     delay(900_000L - age)
                 }
+                indexing = false
                 delay(1500)
                 val network = posters.unmeteredRoute ?: return@launch
                 indexing = true
@@ -181,12 +184,14 @@ internal class ServerFeed(
                 connection = library
                 owner = library.downloadScope()
                 val snapshot = saved?.await()
-                indexLibrary(scope, library)
                 if (snapshot != null && snapshot.timestamp >= (server?.savedAt ?: Long.MAX_VALUE)) {
                     publish(snapshot.sections)
                     loading = false
+                }
+                indexLibrary(scope, library)
+                if (!force && snapshot != null && sections.isNotEmpty()) {
                     val age = System.currentTimeMillis() - snapshot.timestamp
-                    if (!force && age in 0 until HOME_FRESH_MS) {
+                    if (age in 0 until HOME_FRESH_MS) {
                         delay(HOME_FRESH_MS - age)
                     }
                 }
@@ -366,6 +371,10 @@ internal class HomeCatalog(
         }
     }
     private var index by mutableStateOf(LibraryIndex())
+    val awaitingTitles get() = index.titles.isEmpty() && feeds.any {
+        it.loading || it.indexing || it.index.isNotEmpty() ||
+            !it.sections["Movie"].isNullOrEmpty() || !it.sections["Series"].isNullOrEmpty()
+    }
     val allTitles get() = index.titles
     val searchable get() = index.searchable
     val alternatives get() = index.alternatives

@@ -29,6 +29,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -137,6 +139,7 @@ private fun RowScope.CaptionEditor(session: SubtitleSession) {
     }
     val submit = {
         if (draft.text.isNotBlank()) {
+            keyboard?.hide()
             focus.clearFocus()
             session.submit(draft.text)
         }
@@ -145,7 +148,11 @@ private fun RowScope.CaptionEditor(session: SubtitleSession) {
         requester.requestFocus()
         keyboard?.show()
     }
-    IconButton(onClick = { focus.clearFocus(); session.back() }) {
+    IconButton(onClick = {
+        keyboard?.hide()
+        focus.clearFocus()
+        session.back()
+    }) {
         Icon(painterResource(R.drawable.ic_back), stringResource(R.string.cancel), Modifier.size(22.dp), Color.White)
     }
     val term = stringResource(R.string.caption_term)
@@ -256,7 +263,7 @@ private fun SubtitleResults(session: SubtitleSession) {
                         current && session.pending != null ->
                             CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
                         current && error != null -> Text(stringResource(R.string.retry), color = Orange, fontSize = 14.sp)
-                        else -> TextButton(onClick = { session.preview = match }, enabled = session.pending == null) {
+                        else -> TextButton(onClick = { session.openPreview(match) }, enabled = session.pending == null) {
                             Text(stringResource(R.string.preview_lines))
                         }
                     }
@@ -270,34 +277,55 @@ private fun SubtitleResults(session: SubtitleSession) {
 @Composable
 private fun PreviewSubtitle(session: SubtitleSession, match: SubtitleMatch) {
     val app = LocalContext.current.applicationContext as WaveFlowApp
-    val sample by produceState<List<CaptionLine>?>(null, match) {
-        value = try {
-            val data = session.previewBytes(app, match)
-            withContext(Dispatchers.Default) { captionLines(data.decodeToString(), 10) }
-        } catch (_: IOException) {
-            emptyList()
-        } catch (_: SecurityException) {
-            emptyList()
+    var attempt by remember(match) { mutableIntStateOf(0) }
+    val sample by key(match, attempt) {
+        produceState<Result<List<CaptionLine>>?>(null) {
+            value = try {
+                val bytes = session.previewBytes(match)
+                Result.success(withContext(Dispatchers.Default) { captionLines(bytes.decodeToString(), 10) })
+            } catch (failure: IOException) {
+                Result.failure(failure)
+            } catch (failure: SecurityException) {
+                Result.failure(failure)
+            }
         }
     }
+    val outcome = sample
+    val rows = outcome?.getOrNull().orEmpty()
+    val applying = session.applying == match && session.pending != null
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = session::back) {
-            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(20.dp), Color.White)
+            val label = if (applying) { R.string.cancel } else { R.string.back }
+            Icon(painterResource(R.drawable.ic_back), stringResource(label), Modifier.size(20.dp), Color.White)
         }
         Text(match.name, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        TextButton(onClick = { session.preview = null; session.select(match) }, enabled = !sample.isNullOrEmpty()) {
-            Text(stringResource(R.string.use_sub))
+        when {
+            applying -> CircularProgressIndicator(Modifier.padding(14.dp).size(20.dp), color = Orange, strokeWidth = 2.dp)
+            rows.isNotEmpty() -> TextButton(onClick = { session.select(match) }) {
+                Text(stringResource(if (session.error == null) { R.string.use_sub } else { R.string.retry }))
+            }
         }
     }
-    val rows = sample
-    when {
-        rows == null -> CircularProgressIndicator(Modifier.padding(18.dp).size(24.dp), color = Orange)
-        rows.isEmpty() -> Text(stringResource(R.string.no_lines), Modifier.padding(14.dp), color = Muted)
-        else -> LazyColumn(Modifier.heightIn(max = 300.dp)) {
-            items(rows) { line ->
-                Row(Modifier.padding(12.dp)) {
-                    Text(clock(line.time.toInt()), color = Muted)
-                    Text(line.text, Modifier.padding(start = 12.dp), color = Color.White, maxLines = 2)
+    Box(Modifier.fillMaxWidth().heightIn(max = 378.dp).fillMaxHeight().testTag("subtitle-preview"),
+        contentAlignment = Alignment.Center) {
+        when {
+            outcome == null -> CircularProgressIndicator(Modifier.size(24.dp), color = Orange, strokeWidth = 2.dp)
+            outcome.isFailure -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(stringResource(if (app.offline) { R.string.update_no_network } else { R.string.caption_preview_failed }), color = Muted)
+                TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.retry)) }
+            }
+            rows.isEmpty() -> Text(stringResource(R.string.no_lines), color = Muted)
+            else -> Column(Modifier.fillMaxSize()) {
+                session.error?.let { message ->
+                    Text(stringResource(message), Modifier.padding(horizontal = 12.dp), color = Orange)
+                }
+                LazyColumn {
+                    items(rows) { line ->
+                        Row(Modifier.padding(12.dp)) {
+                            Text(clock(line.time.toInt()), color = Muted)
+                            Text(line.text, Modifier.padding(start = 12.dp), color = Color.White, maxLines = 2)
+                        }
+                    }
                 }
             }
         }
