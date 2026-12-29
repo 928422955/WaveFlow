@@ -1,7 +1,7 @@
 use super::playback::{Quality, Session, Transcode};
 use crate::{
     Result,
-    sources::{client, document, send},
+    sources::{Source, client, document, send},
 };
 use axum::{
     Router,
@@ -10,7 +10,9 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use reqwest::Url;
+use reqwest::header::HeaderMap;
+use reqwest::{RequestBuilder, Url};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::oneshot};
@@ -43,23 +45,42 @@ fn media_url(base: &Url, path: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// 允许宽银幕裁边和竖屏；清单明确超出选择的档位时不可替换当前流。
-fn within_profile(attributes: &str, quality: &Quality) -> Result<bool> {
-    let Some(size) = attributes
-        .split(',')
-        .find_map(|entry| entry.trim().strip_prefix("RESOLUTION="))
-    else {
-        return Ok(true);
+/// 只解析未被引号包裹的属性名，避免把编解码器列表中的逗号误当分隔符。
+fn attribute<'text>(attributes: &'text str, name: &str) -> Option<&'text str> {
+    let mut quoted = false;
+    attributes
+        .split(|character| {
+            if character == '"' {
+                quoted = !quoted;
+            }
+            character == ',' && !quoted
+        })
+        .find_map(|entry| entry.trim().strip_prefix(name))
+}
+
+/// 裁边与竖屏按短边判定，缺少声明的清单不推测分辨率。
+fn short_edge(attributes: &str) -> Result<Option<u16>> {
+    let Some(size) = attribute(attributes, "RESOLUTION=") else {
+        return Ok(None);
     };
     let (width, height) = size.split_once('x').ok_or("protocol")?;
     let width = width.parse::<u16>().map_err(|_| "protocol")?;
     let height = height.parse::<u16>().map_err(|_| "protocol")?;
     let edge = width.min(height);
-    Ok(edge > 0 && edge <= quality.short_edge().ok_or("protocol")?)
+    if edge == 0 {
+        return Err("protocol".into());
+    }
+    Ok(Some(edge))
 }
 
-/// 仅跟随一层同源主清单；多档必须唯一匹配，不能擅自提升码率。
-fn variant(base: &Url, text: &str, quality: &Quality) -> Result<Option<Url>> {
+struct Rendition {
+    rate: Option<u64>,
+    edge: Option<u16>,
+    url: Url,
+}
+
+/// 统一解析同源主清单；不支持独立音频组时禁止把无声视频列为可用档位。
+fn renditions(base: &Url, text: &str) -> Result<Vec<Rendition>> {
     if !text.starts_with("#EXTM3U") {
         return Err("protocol".into());
     }
@@ -71,32 +92,156 @@ fn variant(base: &Url, text: &str, quality: &Quality) -> Result<Option<Url>> {
                 .next()
                 .filter(|path| !path.starts_with('#'))
                 .ok_or("protocol")?;
-            let bitrate = attributes.split(',').find_map(|attribute| {
-                attribute
-                    .trim()
-                    .strip_prefix("BANDWIDTH=")?
-                    .parse::<u64>()
-                    .ok()
+            if candidates.len() >= 128 || attribute(attributes, "AUDIO=").is_some() {
+                return Err("protocol".into());
+            }
+            candidates.push(Rendition {
+                rate: attribute(attributes, "BANDWIDTH=").and_then(|value| value.parse().ok()),
+                edge: short_edge(attributes)?,
+                url: media_url(base, path)?,
             });
-            candidates.push((
-                bitrate,
-                media_url(base, path)?,
-                within_profile(attributes, quality)?,
-            ));
         }
     }
+    Ok(candidates)
+}
+
+/// 原生任务的单档码率可包含音频开销，仍应限制输出分辨率。
+fn variant(base: &Url, text: &str, quality: &Quality) -> Result<Option<Url>> {
+    let candidates = renditions(base, text)?;
     if candidates.is_empty() {
         return Ok(None);
     }
     let single = candidates.len() == 1;
-    let mut matches = candidates
-        .into_iter()
-        .filter(|(rate, _, fits)| *fits && (single || *rate == Some(quality.bitrate)));
-    let (_, url, _) = matches.next().ok_or("protocol")?;
+    let limit = quality.short_edge().ok_or("protocol")?;
+    let mut matches = candidates.into_iter().filter(|item| {
+        item.edge.is_none_or(|edge| edge <= limit) && (single || item.rate == Some(quality.bitrate))
+    });
+    let url = matches.next().ok_or("protocol")?.url;
     if matches.next().is_some() {
         return Err("protocol".into());
     }
     Ok(Some(url))
+}
+
+/// 兼容清单只接受明确且唯一的分辨率与码率组合，不按列表位置猜选。
+fn profiles(base: &Url, text: &str) -> Result<Vec<(Quality, Url)>> {
+    let mut unique = BTreeMap::new();
+    for entry in renditions(base, text)? {
+        let (Some(edge @ 100..=4320), Some(bitrate @ 1..)) = (entry.edge, entry.rate) else {
+            continue;
+        };
+        if u32::try_from(bitrate).is_err() {
+            continue;
+        }
+        unique
+            .entry((bitrate, edge))
+            .and_modify(|url| *url = None)
+            .or_insert(Some(entry.url));
+    }
+    Ok(unique
+        .into_iter()
+        .rev()
+        .filter_map(|((bitrate, edge), url)| {
+            let quality = Quality {
+                resolution: format!("{edge}p"),
+                bitrate,
+            };
+            Some((quality, url?))
+        })
+        .collect())
+}
+
+struct Access {
+    base: Url,
+    headers: HeaderMap,
+}
+
+impl Access {
+    /// 仅保留当前来源播放所需的请求头，所有分片复用同一组认证信息。
+    fn new(source: &Source, secret: &str) -> Result<Self> {
+        let base = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
+        let mut request = source
+            .media_request(client()?.get(base.clone()), secret)
+            .build()
+            .map_err(|_| "invalid")?;
+        let mut headers = std::mem::take(request.headers_mut());
+        let token = headers
+            .get_mut("X-Emby-Token")
+            .ok_or("qualityAuthorization")?;
+        token.set_sensitive(true);
+        Ok(Self { base, headers })
+    }
+}
+
+/// 兼容流使用当前来源自己的登录，仅对来源根路径内的已校验地址附带授权。
+fn request(url: &Url, access: Option<&Access>) -> Result<RequestBuilder> {
+    let request = client()?.get(url.clone());
+    let Some(access) = access else {
+        return Ok(request);
+    };
+    if access.base.origin() != url.origin() || !url.path().starts_with(access.base.path()) {
+        return Err("protocol".into());
+    }
+    Ok(request.headers(access.headers.clone()))
+}
+
+/// 菜单与切档均按新鲜主清单取值，拒绝无效会话，不尝试其他协议。
+async fn load_profiles(access: &Access, link: &str) -> Result<Vec<(Quality, Url)>> {
+    let url = media_url(&access.base, link)?;
+    let data = document(request(&url, Some(access))?)
+        .await
+        .map_err(quality_error)?;
+    profiles(&url, std::str::from_utf8(&data).map_err(|_| "protocol")?)
+}
+
+/// 保持授权错误分类与原生播放一致。
+fn quality_error(error: String) -> String {
+    match error.as_str() {
+        "auth" => "qualityAuthorization".into(),
+        _ => error,
+    }
+}
+
+/// 只向菜单返回实际声明的档位，不传递带查询参数的地址。
+pub(super) async fn advertised(source: &Source, secret: &str, link: &str) -> Result<Vec<Quality>> {
+    let access = Access::new(source, secret)?;
+    Ok(load_profiles(&access, link)
+        .await?
+        .into_iter()
+        .map(|(quality, _)| quality)
+        .collect())
+}
+
+/// 精确匹配用户选择，档位撤回时保留旧播放器，不自动选取剩余单档。
+pub(super) async fn open_advertised(
+    source: &Source,
+    secret: &str,
+    link: &str,
+    quality: &Quality,
+    seconds: u64,
+    duration: f64,
+) -> Result<Transcode> {
+    let access = Access::new(source, secret)?;
+    let (_, url) = load_profiles(&access, link)
+        .await?
+        .into_iter()
+        .find(|(entry, _)| entry == quality)
+        .ok_or("qualityRejected")?;
+    let data = document(request(&url, Some(&access))?)
+        .await
+        .map_err(quality_error)?;
+    let text = std::str::from_utf8(&data).map_err(|_| "protocol")?;
+    let media = playlist(&url, text, seconds)?;
+    serve_playlist(
+        media,
+        None,
+        Some(access),
+        quality.clone(),
+        seconds,
+        duration,
+    )
+    .await
+    .map_err(quality_error)
 }
 
 struct Playlist {
@@ -170,14 +315,15 @@ fn playlist(base: &Url, text: &str, position: u64) -> Result<Playlist> {
 }
 
 struct Segments {
+    access: Option<Access>,
     urls: Vec<Url>,
     start: usize,
     ready: Mutex<Option<Body>>,
 }
 
 /// 验证目标分片的 TS 同步字，保留已读取的响应供播放器首次使用，避免重复下载。
-async fn prime(url: &Url) -> Result<Body> {
-    let mut response = send(client()?.get(url.clone())).await?;
+async fn prime(url: &Url, access: Option<&Access>) -> Result<Body> {
+    let mut response = send(request(url, access)?).await?;
     let mut prefix = Vec::new();
     while prefix.len() < 377 {
         let bytes = response
@@ -217,10 +363,8 @@ async fn segment(
         return Ok(body);
     }
     let url = segments.urls.get(index).ok_or(StatusCode::NOT_FOUND)?;
-    let http = client().map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let reply = send(http.get(url.clone()))
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let upstream = request(url, segments.access.as_ref()).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let reply = send(upstream).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     Ok(Body::from_stream(reply.bytes_stream()))
 }
 
@@ -234,12 +378,7 @@ pub(super) async fn serve(
     let url = media_url(&base, &session.link)?;
     let data = document(client()?.get(url.clone())).await?;
     let text = std::str::from_utf8(&data).map_err(|_| "protocol")?;
-    let Playlist {
-        manifest,
-        segments,
-        start,
-        duration,
-    } = match variant(&url, text, &quality)? {
+    let media = match variant(&url, text, &quality)? {
         Some(child) => {
             let bytes = document(client()?.get(child.clone())).await?;
             playlist(
@@ -250,13 +389,34 @@ pub(super) async fn serve(
         }
         None => playlist(&url, text, seconds)?,
     };
-    let original = session.original_duration;
+    let original = session.original.duration;
+    serve_playlist(media, Some(session), None, quality, seconds, original).await
+}
+
+/// 两类清单共用相同的时长、定位和分片预检，只对原生任务维护停止句柄。
+async fn serve_playlist(
+    media: Playlist,
+    session: Option<Arc<Session>>,
+    access: Option<Access>,
+    quality: Quality,
+    seconds: u64,
+    original: f64,
+) -> Result<Transcode> {
+    let Playlist {
+        manifest,
+        segments,
+        start,
+        duration,
+    } = media;
     if seconds as f64 >= duration || (original > 0.0 && (duration - original).abs() > 2.0) {
         return Err("protocol".into());
     }
-    let first = tokio::time::timeout(Duration::from_secs(8), prime(&segments[start]))
-        .await
-        .map_err(|_| "network")??;
+    let first = tokio::time::timeout(
+        Duration::from_secs(8),
+        prime(&segments[start], access.as_ref()),
+    )
+    .await
+    .map_err(|_| "network")??;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| "network")?;
@@ -277,6 +437,7 @@ pub(super) async fn serve(
         )
         .route(&format!("{prefix}/segments/{{name}}"), get(segment))
         .with_state(Arc::new(Segments {
+            access,
             urls: segments,
             start,
             ready: Mutex::new(Some(first)),
@@ -300,6 +461,47 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 仅保留无歧义的档位，同分辨率不同码率分别显示，缺失尺寸不猜测。
+    #[test]
+    fn compatible_profiles() {
+        let base = Url::parse("https://server.invalid/library/master.m3u8").unwrap();
+        let text = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nlow.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nduplicate.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=500000\nunknown.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=360x640\nportrait.m3u8\n",
+            "#EXT-X-STREAM-INF:CODECS=\"avc1,mp4a\",BANDWIDTH=800000,RESOLUTION=640x360\nwide.m3u8"
+        );
+        let choices = profiles(&base, text).unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].0.bitrate, 800000);
+        assert_eq!(choices[1].0.bitrate, 600000);
+        assert!(
+            choices
+                .iter()
+                .all(|(quality, _)| quality.resolution == "360p")
+        );
+        assert!(profiles(&base, &text.replace("low.m3u8", "//other.invalid/low.m3u8")).is_err());
+        assert!(profiles(&base, &text.replace("CODECS=", "AUDIO=")).is_err());
+    }
+
+    /// 反向代理中的其他应用不可收到当前来源的认证头。
+    #[test]
+    fn compatible_scope() {
+        let access = Access {
+            base: Url::parse("https://server.invalid/library/").unwrap(),
+            headers: HeaderMap::new(),
+        };
+        for path in [
+            "../other/stream.ts",
+            "https://other.invalid/library/stream.ts",
+        ] {
+            let url = access.base.join(path).unwrap();
+            assert!(request(&url, Some(&access)).is_err());
+        }
+    }
 
     /// 主清单按请求档位解析，不允许跨源、模糊选择或重复跳转。
     #[test]
@@ -335,7 +537,7 @@ mod tests {
             bitrate: 9000000,
         };
         for size in ["3840x1616", "2160x3840", "3840x2160"] {
-            assert!(within_profile(&format!("RESOLUTION={size}"), &quality).unwrap());
+            assert!(short_edge(&format!("RESOLUTION={size}")).unwrap() <= quality.short_edge());
         }
         let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=7680x4320\nbig.m3u8";
         assert!(variant(&base, text, &quality).is_err());

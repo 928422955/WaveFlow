@@ -3,11 +3,23 @@ import { createReadStream, readFileSync, statSync } from 'node:fs'
 import { once } from 'node:events'
 import { Transform } from 'node:stream'
 import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { designFixture } from './design-fixture.mjs'
 
 const movie = new URL('../../../.local/fixture/WaveFlow%2001.mkv',import.meta.url)
+const playbackTestSource=new URL('../../../.local/lumy-v070/server-fnos/src/test/kotlin/com/hesier/lumy/fnos/FnOsPlaybackTest.kt',import.meta.url)
+
+/** 只读取固定版本上游自带的合成测试数据，缺失时明确终止专项测试。 */
+function readPlaybackFixture() {
+  const source=readFileSync(playbackTestSource,'utf8')
+  const fixture=source.match(/private val FIXTURE = """([\s\S]+?)"""/)?.[1]
+  if (!fixture) {
+    throw new Error('Missing native playback test fixture')
+  }
+  return fixture
+}
 
 /** 仅发送请求的区间，定位与重新缓冲均使用真实媒体字节。 */
 function serveVideo(request, response, file=movie, throttle=false, interruption,limit=Infinity) {
@@ -90,20 +102,53 @@ async function networkVideo(request,response,fixture,file) {
 
 /** 通过同一播放任务更新主清单，分片尺寸不同以便核对真实解码结果。 */
 async function handleQuality(request,response,url,fixture) {
-  if (url.pathname==='/quality-preset.m3u8') {
-    const size=fixture.oversized?'1280x720':fixture.selectedBitrate===600000?'640x360':'854x480'
-    response.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH='+fixture.selectedBitrate+',RESOLUTION='+size+'\nquality-'+fixture.selectedBitrate+'-index.m3u8\n')
+  if (fixture.compatibleHls) {
+    if (url.pathname.startsWith('/v/api/v1/')) {
+      fixture.nativeReads++
+      response.writeHead(403).end()
+      return
+    }
+    if (request.headers['x-emby-token']!=='test-only' || !request.headers['x-emby-authorization']?.includes('DeviceId=')) {
+      response.writeHead(401).end()
+      return
+    }
+    if (url.pathname==='/quality-other.m3u8') {
+      fixture.otherReads++
+      response.writeHead(404).end()
+      return
+    }
+    if (url.pathname==='/quality-master.m3u8') {
+      fixture.masterReads++
+      if (fixture.qualityDenied) {
+        response.writeHead(403).end()
+        return
+      }
+      const entries=[]
+      for (const [rate,size] of fixture.sizes) {
+        if (rate!==fixture.removedRate) {
+          entries.push('#EXT-X-STREAM-INF:CODECS="avc1.42E01E,mp4a.40.2",BANDWIDTH='+rate+',RESOLUTION='+size,'quality-'+rate+'-index.m3u8')
+        }
+      }
+      response.end(['#EXTM3U',...entries,''].join('\n'))
+      return
+    }
+  }
+  if (fixture.tasks.has(url.pathname)) {
+    const bitrate=fixture.tasks.get(url.pathname)
+    const size=fixture.oversized?'1280x720':fixture.sizes.get(bitrate)
+    const encoded=fixture.wrongEncoding?6000000:bitrate
+    response.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH='+bitrate+',RESOLUTION='+size+'\nquality-'+encoded+'-index.m3u8\n')
     return
   }
-  const match=/^\/quality-((?:600000|1500000)-(?:\d+\.ts|index\.m3u8))$/.exec(url.pathname)
-  if (match) {
+  const match=/^\/quality-((\d+)-(?:\d+\.ts|index\.m3u8))$/.exec(url.pathname)
+  if (match && fixture.sizes.has(Number(match[2]))) {
     fixture.segmentsRead=(fixture.segmentsRead??0)+1
     if (fixture.badSegment && match[1].endsWith('.ts')) {
       fixture.invalidPart=match[1]
       response.end('<html>unavailable</html>')
       return
     }
-    const content=readFileSync(new URL('../../../.local/quality-'+match[1],import.meta.url))
+    const content=readFileSync(join(fixture.qualityDir,'quality-'+match[1]))
     if (fixture.truncated && match[1].endsWith('.m3u8')) {
       response.end(content.toString().replace(/(?:#EXTINF:[^\n]+\n[^\n]+\n){3}/,''))
       return
@@ -121,15 +166,11 @@ async function handleQuality(request,response,url,fixture) {
   }
   const body=JSON.parse(raw)
   response.setHeader('Content-Type','application/json')
-  const profiles=[{resolution:'360p',bitrate:600000},{resolution:'360p',bitrate:900000},{resolution:'480p',bitrate:1500000}]
+  const profiles=fixture.profiles
   if (url.pathname==='/v/api/v1/play/quality' && body.media_guid==='film') {
     fixture.qualityQueries=(fixture.qualityQueries??0)+1
-    if (fixture.legacyQuality) {
+    if (!fixture.separateQuality) {
       response.writeHead(404).end()
-      return
-    }
-    if (fixture.qualityDenied) {
-      response.end(JSON.stringify({code:5000,msg:'invalid sign',data:null}))
       return
     }
     response.end(JSON.stringify({code:0,data:profiles}))
@@ -137,23 +178,37 @@ async function handleQuality(request,response,url,fixture) {
   }
   if (url.pathname==='/v/api/v1/stream' && body.media_guid==='film') {
     fixture.streamQueries=(fixture.streamQueries??0)+1
-    response.end(JSON.stringify({code:0,data:{video_stream:{guid:'video'},
+    if (fixture.qualityDenied) {
+      response.writeHead(403).end()
+      return
+    }
+    if (fixture.incompatibleClient) {
+      response.end(JSON.stringify({code:5000,msg:'invalid sign',data:null}))
+      return
+    }
+    response.end(JSON.stringify({code:0,data:{media_guid:fixture.otherFile?'other':'film',video_stream:{guid:'video'},
       audio_streams:[{guid:'first',index:1,is_default:1},{guid:'second',index:2,codec_name:'aac',channels:2}],
       subtitle_streams:[{guid:'english',index:3},{guid:'chinese',index:4}],
-      qualities:fixture.legacyQuality?profiles:[]}}))
+      qualities:fixture.separateQuality?[]:profiles}}))
     return
   }
   if (url.pathname==='/v/api/v1/play/play' && body.media_guid==='film' && body.video_guid==='video') {
     fixture.created=(fixture.created??0)+1
+    const link='/quality-preset-'+fixture.created+'.m3u8'
+    fixture.tasks.set(link,body.bitrate)
     fixture.qualityRequest=body
     fixture.selectedBitrate=body.bitrate
     if (fixture.holdTranscode) {
       await new Promise(resolve=>{fixture.releaseTranscode=resolve})
     }
-    response.end(JSON.stringify({code:0,data:{play_link:'/quality-preset.m3u8'}}))
+    response.end(JSON.stringify({code:0,data:{play_link:link}}))
     return
   }
-  if (url.pathname==='/v/api/v1/media/p' && body.req==='media.resetQuality' && body.playLink==='/quality-preset.m3u8') {
+  if (url.pathname==='/v/api/v1/media/p' && body.req==='media.resetQuality' && fixture.tasks.has(body.playLink)) {
+    if (fixture.noReset) {
+      response.writeHead(404).end()
+      return
+    }
     fixture.resetRequest=body
     fixture.resetRates??=[]
     fixture.resetRates.push(body.quality.bitrate)
@@ -162,6 +217,7 @@ async function handleQuality(request,response,url,fixture) {
       return
     }
     fixture.selectedBitrate=body.quality.bitrate
+    fixture.tasks.set(body.playLink,body.quality.bitrate)
     response.end(JSON.stringify({code:0,data:{updateM3u8:true}}))
     return
   }
@@ -172,6 +228,9 @@ async function handleQuality(request,response,url,fixture) {
       return
     }
     fixture.stoppedTranscode=true
+    fixture.tasks.delete(body.playLink)
+    fixture.stoppedLinks??=[]
+    fixture.stoppedLinks.push(body.playLink)
     response.end(JSON.stringify({code:0,data:{result:'succ'}}))
     return
   }
@@ -521,10 +580,18 @@ async function handleFn(request,response,url,played,fixture) {
         response.writeHead(401).end()
         return
       }
-      response.end(JSON.stringify({PlaySessionId:server==='jellyfin'?undefined:'fixture-session',MediaSources:[
-        {Id:'stream-A',DisplayTitle:'Original',Bitrate:6500000,MediaStreams:[{Type:'Video',Width:1280,Height:720,Codec:'h264'},{Type:'Subtitle',Index:9,IsExternal:true,Codec:'subrip',Language:'eng',DisplayTitle:'Source SRT'}]},
+      const playbackInfo={PlaySessionId:server==='jellyfin'?undefined:'fixture-session',MediaSources:[
+        {Id:'stream-A',DisplayTitle:'Original',Bitrate:fixture.hd?16000000:6500000,MediaStreams:[{Type:'Video',Width:fixture.hd?2560:1280,Height:fixture.hd?1440:720,Codec:'h264'},{Type:'Subtitle',Index:9,IsExternal:true,Codec:'subrip',Language:'eng',DisplayTitle:'Source SRT'}]},
         {Id:'stream-B',DisplayTitle:'Director cut',Bitrate:4200000,MediaStreams:[{Type:'Video',Width:1280,Height:720,Codec:'h264'}]}
-      ]}))
+      ]}
+      if (fixture.compatibleHls) {
+        Object.assign(playbackInfo.MediaSources[0],{SupportsTranscoding:true,TranscodingSubProtocol:'HLS',TranscodingUrl:'/quality-master.m3u8'})
+        playbackInfo.MediaSources[1].TranscodingUrl='/quality-other.m3u8'
+        if (fixture.masterReads) {
+          playbackInfo.MediaSources.reverse()
+        }
+      }
+      response.end(JSON.stringify(playbackInfo))
       return
     case '/Videos/film/stream-A/Subtitles/9/0/Stream.srt':
       if (fixture.delaySubtitle) {
@@ -610,16 +677,34 @@ async function handleDav(request,response,path,fixture) {
 }
 
 /** 建立仅本机可访问的测试服务；不使用用户登录信息，不接触 NAS。 */
-export async function startMediaServer(networkFile) {
+export async function startMediaServer(networkFile,qualityDir) {
   const played=[]
   const fixture={playbackInfo:[],streams:[],subtitleQueries:[],subtitleDownloads:0,expired:false,unavailable:false,delayPlayback:false,delaySubtitle:false,davFolders:0,davVideos:0,remote:0,movieProgress:new Map(),reports:[],directoryRequests:0,detailRequests:0}
   if (process.env.WAVEFLOW_DESIGN==='1') {
     fixture.design=designFixture()
   }
   if (process.env.WAVEFLOW_QUALITY==='1') {
-    for (const [height,bitrate] of [[360,600000],[480,1500000]]) {
+    if (process.env.WAVEFLOW_FN_HLS==='1') {
+      Object.assign(fixture,{compatibleHls:true,nativeReads:0,masterReads:0,otherReads:0})
+    }
+    if (process.env.WAVEFLOW_FN_QUALITY==='1') {
+      fixture.playbackFixture=readPlaybackFixture()
+    }
+    fixture.qualityDir=qualityDir
+    fixture.tasks=new Map()
+    fixture.hd=process.env.WAVEFLOW_QUALITY_HD==='1'
+    fixture.sizes=new Map(fixture.hd?[[3000000,'1280x720'],[6000000,'1920x1080']]:[[600000,'640x360'],[1500000,'854x480']])
+    fixture.profiles=Array.from(fixture.sizes,([bitrate,size])=>({resolution:size.split('x')[1]+'p',bitrate}))
+    if (fixture.hd) {
+      const original=join(qualityDir,'original.mkv')
+      execFileSync('ffmpeg',['-v','error','-y','-i',fileURLToPath(movie),'-map','0','-vf','scale=2560:1440','-c','copy','-c:v','libx264','-preset','ultrafast','-g','48',original])
+      fixture.editionFiles={'stream-A':original}
+    } else {
+      fixture.profiles.push({resolution:'360p',bitrate:900000})
+    }
+    for (const [bitrate,size] of fixture.sizes) {
       const base='quality-'+bitrate+'-'
-      execFileSync('ffmpeg',['-v','error','-y','-i',fileURLToPath(movie),'-map','0:v','-map','0:a:1','-vf','scale=-2:'+height,'-c:v','libx264','-preset','ultrafast','-b:v',String(bitrate),'-g','48','-c:a','aac','-f','hls','-hls_list_size','0','-hls_time','2','-hls_segment_filename',base+'%d.ts',base+'index.m3u8'],{cwd:fileURLToPath(new URL('../../../.local/',import.meta.url))})
+      execFileSync('ffmpeg',['-v','error','-y','-i',fileURLToPath(movie),'-map','0:v','-map','0:a:1','-vf','scale='+size,'-c:v','libx264','-preset','ultrafast','-b:v',String(bitrate),'-g','48','-c:a','aac','-f','hls','-hls_list_size','0','-hls_time','2','-hls_segment_filename',base+'%d.ts',base+'index.m3u8'],{cwd:qualityDir})
     }
   }
   if (process.env.WAVEFLOW_BENCH_LIBRARY==='1' && process.env.WAVEFLOW_BENCH_POSTERS==='1') {
@@ -628,6 +713,11 @@ export async function startMediaServer(networkFile) {
   const poster=execFileSync('ffmpeg',['-v','error','-i',fileURLToPath(movie),'-frames:v','1','-f','image2pipe','-vcodec','mjpeg','pipe:1'])
   const server=createServer((request,response)=>{
     const url=new URL(request.url,'http://localhost')
+    if (fixture.playbackFixture && request.method==='GET' && ['/v','/v/','/v/index.html','/v/sign.js'].includes(url.pathname)) {
+      fixture.bootstrapReads=(fixture.bootstrapReads??0)+1
+      response.end(url.pathname.endsWith('.js')?fixture.playbackFixture:'<script src="/v/sign.js"></script>')
+      return
+    }
     if (process.env.WAVEFLOW_QUALITY==='1' && (url.pathname.startsWith('/v/api/v1/') || url.pathname.startsWith('/quality-'))) {
       void handleQuality(request,response,url,fixture)
       return

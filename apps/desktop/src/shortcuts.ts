@@ -1,12 +1,13 @@
 export const defaults={
   mute:'M',fullscreen:'F',miniWindow:'P',trackSettings:'S',picturePanel:'Q',stats:'I',
-  'settings.toggleSubs':'V',earlierSub:'Z',laterSub:'X','settings.loop':'L'
+  'settings.toggleSubs':'V',earlierSub:'Z',laterSub:'X','settings.loop':'L',
+  contents:'C',addBookmark:'B'
 }
 export type Command=keyof typeof defaults
 export type Shortcuts=typeof defaults
 export const commands=Object.keys(defaults) as Command[]
 
-/** 仅接受已知动作的单字母键；冲突或损坏时恢复整套默认值，避免动作丢失。 */
+/** 旧设置占用新增动作默认键时只迁移新键；原有映射损坏则恢复默认值。 */
 export function readShortcuts(raw:string|null):Shortcuts {
   const result={...defaults}
   if (!raw) {
@@ -20,6 +21,15 @@ export function readShortcuts(raw:string|null):Shortcuts {
         return {...defaults}
       }
       result[command]=key
+    }
+    for (const command of ['contents','addBookmark'] as const) {
+      if (stored[command]===undefined && commands.some(other=>other!==command && result[other]===result[command])) {
+        const used=new Set(Object.values(result))
+        const available=Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ').find(key=>!used.has(key))
+        if (available) {
+          result[command]=available
+        }
+      }
     }
     return new Set(Object.values(result)).size===commands.length?result:{...defaults}
   } catch {

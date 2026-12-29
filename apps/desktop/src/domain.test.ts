@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { allowsShortcut, checkpoint, clock, languageName, trackLanguage, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, preferredSubtitle, requestGate, resolveTrack, secondaryTrack, subtitlePreference, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from './domain'
+import { allowsShortcut, sourceLocation, checkpoint, clock, languageName, trackLanguage, trackTitle, subtitleRows, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, savedSidecar, preferredSubtitle, requestGate, resolveTrack, secondaryTrack, subtitlePreference, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from './domain'
 
 it('副字幕只认指定轨道，重封装、主副重复、关字幕和损坏记录不会误选',()=>{
   const primary:Track={id:1,kind:'sub',title:'简体',lang:'zho',codec:'ass',forced:false,selected:true}
@@ -59,6 +59,11 @@ it('缺集只计算同季内部空档，忽略重复文件，不推断首尾和�
 import { interfaceLocale, messages } from './locale'
 
 describe('player',()=>{
+  it('shows the local folder or network host without credentials or stream parameters',()=>{
+    expect(sourceLocation({kind:'fn',endpoint:'https://visitor@example.org:5666/v/?private=1'})).toBe('example.org:5666')
+    expect(sourceLocation({kind:'http',endpoint:'invalid'})).toBe('')
+    expect(sourceLocation({kind:'local',endpoint:'D:/Movies'})).toBe('D:/Movies')
+  })
   it('formats bibliographic and unknown language tags without losing track variants',()=>{
     const names=new Intl.DisplayNames(['en'],{type:'language'})
     expect(['eng','bul','fre','ger','ita','rum','spa','tur'].map(code=>languageName(code,names))).toEqual(
@@ -68,6 +73,26 @@ describe('player',()=>{
     expect(trackLanguage({lang:'por',title:'Brazilian',forced:false},names)).toMatch(/Brazil/)
     expect(trackLanguage({lang:'por',title:'Director commentary',forced:false},names)).toBe('Portuguese')
     expect(languageName('中英双语',names)).toBe('中英双语')
+  })
+  it('同为中文的粤语、简体和繁体字幕按实际轨道名区分，首选简体不误选第一条粤语',()=>{
+    const tracks:Track[]=['Cantonese','Mandarin Simplified','Mandarin Traditional'].map((title,index)=>({
+      id:index+1,kind:'sub',lang:'zh',title,forced:false,selected:index===0
+    }))
+    const names=new Intl.DisplayNames('zh-CN',{type:'language'})
+    expect(tracks.map(track=>trackLanguage(track,names))).toEqual(['粤语','简体中文','繁体中文'])
+    const versions=[{...tracks[0],codec:'subrip'},{...tracks[1],codec:'subrip'},{...tracks[1],id:4,codec:'hdmv_pgs_subtitle'}]
+    expect(subtitleRows(versions,names).map(entry=>entry.format)).toEqual([undefined,'SRT','PGS'])
+    expect(subtitleRows([{...tracks[1],codec:'pgssub'}],names)[0].format).toBe('PGS')
+    expect(subtitleRows([{...tracks[1],codec:'dvd_subtitle'}],names)[0].format).toBe('VobSub')
+    expect(trackTitle({...tracks[1],lang:'chs'},names)).toBe('简体中文')
+    expect(trackTitle({...tracks[2],title:'Mandarin Traditional · 导演评论'},names)).toBe('Mandarin Traditional · 导演评论')
+    expect(trackTitle({...tracks[1],title:'中英双语 · 字幕组'},names)).toBe('中英双语 · 字幕组')
+    expect(trackTitle({...tracks[1],title:'Traditional songs',lang:'en'},names)).toBe('Traditional songs')
+    expect(preferredSubtitle(tracks,'zh')?.id).toBe(2)
+    expect(preferredSubtitle(tracks,'zh-Hant')?.id).toBe(3)
+    expect(resolveTrack(tracks,'sub','1','zh')).toBe(1)
+    expect(trackLanguage({...tracks[1],title:'Chinese (Simplified)'},new Intl.DisplayNames('zh-TW',{type:'language'}))).toBe('簡體中文')
+    expect(trackLanguage(tracks[0],new Intl.DisplayNames('en',{type:'language'}))).toBe('Cantonese')
   })
   it('keeps the UI locale, next-title preferences and per-file choices independent',()=>{
     expect(['zh-HK','zh-Hant-TW','zh-TW','zh-Hans','en-US'].map(interfaceLocale)).toEqual(['zh-TW','zh-TW','zh-TW','zh-CN','en'])
@@ -80,6 +105,17 @@ describe('player',()=>{
     expect(resolveTrack(tracks,'sub','1','off')).toBe(1)
     expect(preferredSidecar([base],null,tracks,'en')).toBe(0)
     expect(preferredSidecar([base],null,tracks,'off')).toBeUndefined()
+  })
+  it('restores the same server subtitle across reordering, never guesses an ambiguous match',()=>{
+    const english={title:'Dialogue',lang:'eng',forced:false}
+    const forced={...english,forced:true}
+    const saved=JSON.stringify(english)
+    expect(savedSidecar([forced,english],saved)).toBe(1)
+    expect(savedSidecar([english,forced],saved)).toBe(0)
+    expect(savedSidecar([english],JSON.stringify({forced:false,lang:'eng',title:'Dialogue'}))).toBe(0)
+    expect(savedSidecar([english,english],saved)).toBeUndefined()
+    expect(savedSidecar([forced],saved)).toBeUndefined()
+    expect(savedSidecar([english],'bad')).toBeUndefined()
   })
   it('uses a full server track only when no explicit choice overrides it',()=>{
     const entries=[{title:'简体',lang:'zho',forced:false}]

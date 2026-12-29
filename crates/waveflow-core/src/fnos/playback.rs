@@ -3,14 +3,44 @@ use super::{client::native, hls};
 use crate::{
     Result,
     player::Snapshot,
-    sources::{Kind, Source, identifier},
+    sources::{Kind, Source, Version, identifier},
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
+
+#[derive(Clone)]
+pub(crate) struct HlsOffer(String);
+
+impl fmt::Debug for HlsOffer {
+    /// 清单可能带临时参数，调试输出只保留协议类型。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("HLS")
+    }
+}
+
+impl HlsOffer {
+    /// 仅使用兼容接口明确提供的 HLS 地址，能力标记本身不构成可播放档位。
+    pub(crate) fn from_source(source: &Value) -> Option<Self> {
+        if source["SupportsTranscoding"] == false {
+            return None;
+        }
+        let link = source["TranscodingUrl"].as_str()?.trim();
+        let declared = source["TranscodingSubProtocol"].as_str();
+        let is_hls = match declared {
+            Some(protocol) => protocol.eq_ignore_ascii_case("hls"),
+            None => link
+                .split('?')
+                .next()?
+                .to_ascii_lowercase()
+                .ends_with(".m3u8"),
+        };
+        (is_hls && !link.is_empty()).then(|| Self(link.to_owned()))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Quality {
@@ -39,27 +69,38 @@ impl Quality {
 pub struct Transcode {
     pub address: String,
     pub(super) _stop: Arc<oneshot::Sender<()>>,
-    pub(super) session: Arc<Session>,
+    pub(super) session: Option<Arc<Session>>,
     pub(super) quality: Quality,
 }
 
 pub(super) struct Session {
     pub(super) link: String,
-    pub(super) original_duration: f64,
+    pub(super) original: Output,
+    media: String,
     _close: oneshot::Sender<()>,
     changes: Mutex<()>,
 }
 
 impl Transcode {
-    /// 新旧本地清单共享同一服务端任务，最后一份引用释放时才停止转码。
-    fn session(&self) -> Arc<Session> {
-        self.session.clone()
-    }
-
     /// 仅对实际准备好的档位生效，禁止并发请求互换准备结果。
     pub fn matches(&self, quality: &Quality) -> bool {
         &self.quality == quality
     }
+
+    /// 清单可能没有标注分辨率，等内核取得实际尺寸后再核对档位上限。
+    pub fn exceeds_profile(&self, snapshot: &Snapshot) -> bool {
+        snapshot.loaded
+            && !snapshot.seeking
+            && self
+                .quality
+                .short_edge()
+                .is_some_and(|limit| snapshot.width.min(snapshot.height) > u32::from(limit))
+    }
+}
+
+/// 统一读取服务端的整数和整数字符串，不接受负值或小数。
+fn unsigned(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 /// 保留实际提供的分辨率和码率组合，同一分辨率可以有多档。
@@ -67,8 +108,17 @@ fn profiles(info: &Value) -> Vec<Quality> {
     let mut result = Vec::new();
     let entries = info.as_array().or_else(|| info["qualities"].as_array());
     for entry in entries.into_iter().flatten().take(64) {
-        let Ok(choice) = serde_json::from_value::<Quality>(entry.clone()) else {
+        let resolution = match &entry["resolution"] {
+            Value::String(label) => label.clone(),
+            Value::Number(height) if height.is_u64() => height.to_string(),
+            _ => continue,
+        };
+        let Some(bitrate) = unsigned(&entry["bitrate"]) else {
             continue;
+        };
+        let choice = Quality {
+            resolution,
+            bitrate,
         };
         if choice.short_edge().is_some() && choice.bitrate > 0 && !result.contains(&choice) {
             result.push(choice);
@@ -78,10 +128,14 @@ fn profiles(info: &Value) -> Vec<Quality> {
     result
 }
 
-/// 仅在打开画面菜单或实际切档时查询，原画首帧不等待转码接口。
-async fn streams(source: &Source, secret: &str, key: &str) -> Result<Value> {
-    let media = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
-    native(
+/// 使用原画播放路径中的文件标识，而非兼容协议的 MediaSourceId。
+fn file_id(key: &str) -> Result<&str> {
+    identifier(key.strip_prefix("video:").ok_or("invalid")?)
+}
+
+/// 优先使用同一文件的轨道和档位描述，服务未提供档位时才查询独立接口。
+async fn offered(source: &Source, secret: &str, media: &str) -> Result<(Vec<Quality>, Value)> {
+    let description = native(
         source,
         secret,
         "stream",
@@ -90,44 +144,98 @@ async fn streams(source: &Source, secret: &str, key: &str) -> Result<Value> {
             "header":{"User-Agent":["WaveFlow"]}
         }),
     )
-    .await
-}
-
-/// 仅在独立画质接口不存在时读取旧版流描述，拒绝或超时不触发其他协议请求。
-async fn offered(
-    source: &Source,
-    secret: &str,
-    key: &str,
-) -> Result<(Vec<Quality>, Option<Value>)> {
-    if source.kind != Kind::Fn {
-        return Ok((Vec::new(), None));
+    .await?;
+    if !description.is_object() || description.get("media_guid").is_some_and(|id| id != media) {
+        return Err("protocol".into());
     }
-    let media = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
-    match native(source, secret, "play/quality", json!({"media_guid":media})).await {
-        Ok(data) => Ok((profiles(&data), None)),
-        Err(error) if error == "missing" => {
-            let description = streams(source, secret, key).await?;
-            Ok((profiles(&description), Some(description)))
-        }
-        Err(error) => Err(error),
+    let mut choices = profiles(&description);
+    if description["qualities"].is_null()
+        || description["qualities"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        let data = native(source, secret, "play/quality", json!({"media_guid":media})).await?;
+        choices = profiles(&data);
     }
+    Ok((choices, description))
 }
 
 /// 画面菜单只传出服务器提供的档位，不向前端返回流描述。
 pub async fn choices(source: &Source, secret: &str, key: &str) -> Result<Vec<Quality>> {
-    Ok(offered(source, secret, key).await?.0)
+    if source.kind != Kind::Fn {
+        return Ok(Vec::new());
+    }
+    Ok(offered(source, secret, file_id(key)?).await?.0)
 }
 
-#[derive(Debug, Default)]
+/// 菜单优先读取正在播放的文件所声明的清单，不在请求被拒后改走其他接口。
+pub async fn version_choices(
+    source: &Source,
+    secret: &str,
+    key: &str,
+    version: &Version,
+) -> Result<Vec<Quality>> {
+    if source.kind == Kind::Fn
+        && let Some(offer) = &version.hls
+    {
+        return hls::advertised(source, secret, &offer.0).await;
+    }
+    choices(source, secret, key).await
+}
+
+pub struct Selection<'play> {
+    pub previous: &'play Version,
+    pub refreshed: &'play Version,
+    pub current: Option<&'play Transcode>,
+    pub quality: &'play Quality,
+    pub seconds: u64,
+    pub output: &'play Output,
+}
+
+/// 仅在新旧版本都提供兼容清单时使用兼容播放；禁止切档途中更换协议。
+pub async fn prepare(
+    source: &Source,
+    secret: &str,
+    key: &str,
+    selection: Selection<'_>,
+) -> Result<Transcode> {
+    let Selection {
+        previous,
+        refreshed,
+        current,
+        quality,
+        seconds,
+        output,
+    } = selection;
+    if source.kind != Kind::Fn
+        || !previous.active
+        || !refreshed.active
+        || previous.id != refreshed.id
+    {
+        return Err("missing".into());
+    }
+    match (&previous.hls, &refreshed.hls) {
+        (Some(_), Some(offer)) => {
+            hls::open_advertised(source, secret, &offer.0, quality, seconds, output.duration).await
+        }
+        (None, None) => match current {
+            Some(active) => change(source, secret, key, active, quality, seconds).await,
+            None => start(source, secret, key, quality, seconds, output).await,
+        },
+        _ => Err("qualityRejected".into()),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Output {
-    original_duration: f64,
+    pub(super) duration: f64,
     audio: Option<TrackChoice>,
     subtitle: Option<TrackChoice>,
     pub stereo: bool,
     pub sdr: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TrackChoice {
     index: Option<u32>,
     ordinal: usize,
@@ -149,7 +257,7 @@ impl Output {
                 })
         };
         Self {
-            original_duration: snapshot.duration,
+            duration: snapshot.duration,
             audio: selected("audio"),
             subtitle: snapshot.sub_enabled.then(|| selected("sub")).flatten(),
             stereo,
@@ -166,15 +274,17 @@ fn select<'entry>(
     let Some(choice) = choice else {
         return Ok(tracks
             .iter()
-            .find(|track| track["is_default"] == 1)
+            .find(|track| unsigned(&track["is_default"]) == Some(1))
             .or(tracks.first()));
     };
     if let Some(index) = choice.index
-        && tracks.iter().any(|track| track["index"].is_u64())
+        && tracks
+            .iter()
+            .any(|track| unsigned(&track["index"]).is_some())
     {
         return tracks
             .iter()
-            .find(|track| track["index"] == index)
+            .find(|track| unsigned(&track["index"]) == Some(u64::from(index)))
             .map(Some)
             .ok_or("track".into());
     }
@@ -207,7 +317,7 @@ fn request_body(
         None => "",
     };
     let channels = audio
-        .and_then(|track| track["channels"].as_u64())
+        .and_then(|track| unsigned(&track["channels"]))
         .unwrap_or(2);
     let target_channels = if !output.stereo && channels >= 6 {
         6
@@ -262,7 +372,13 @@ async fn quit(source: Source, secret: String, link: String) {
 }
 
 /// 取得播放链接就登记清理，后续清单校验失败、切片或取消时也能释放任务。
-fn register(source: &Source, secret: &str, link: &str, original_duration: f64) -> Arc<Session> {
+fn register(
+    source: &Source,
+    secret: &str,
+    link: &str,
+    media: &str,
+    original: &Output,
+) -> Arc<Session> {
     let (close, closed) = oneshot::channel();
     let owner = source.clone();
     let auth = secret.to_owned();
@@ -273,7 +389,8 @@ fn register(source: &Source, secret: &str, link: &str, original_duration: f64) -
     });
     Arc::new(Session {
         link: link.into(),
-        original_duration,
+        original: original.clone(),
+        media: media.into(),
         _close: close,
         changes: Mutex::new(()),
     })
@@ -288,22 +405,35 @@ pub async fn start(
     seconds: u64,
     output: &Output,
 ) -> Result<Transcode> {
-    let (available, description) = offered(source, secret, key).await?;
+    let media = file_id(key)?;
+    let (available, info) = offered(source, secret, media).await?;
     if !available.contains(quality) {
         return Err("qualityUnavailable".into());
     }
-    let info = match description {
-        Some(info) => info,
-        None => streams(source, secret, key).await?,
-    };
-    let media = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
     let body = request_body(media, &info, quality, seconds, output)?;
+    create(source, secret, body, quality, seconds, output, None).await
+}
+
+/// 新任务必须使用独立播放链接；准备失败只清理新任务，不误停当前视频。
+async fn create(
+    source: &Source,
+    secret: &str,
+    body: Value,
+    quality: &Quality,
+    seconds: u64,
+    output: &Output,
+    previous: Option<&str>,
+) -> Result<Transcode> {
+    let media = body["media_guid"].as_str().ok_or("invalid")?.to_owned();
     let result = native(source, secret, "play/play", body).await?;
     let link = result["play_link"]
         .as_str()
         .filter(|link| !link.is_empty())
         .ok_or("protocol")?;
-    let session = register(source, secret, link, output.original_duration);
+    if previous == Some(link) {
+        return Err("qualityRejected".into());
+    }
+    let session = register(source, secret, link, &media, output);
     let warning = &result["non_fatal_errno"];
     if !(warning.is_null()
         || warning == 0
@@ -325,13 +455,34 @@ pub async fn change(
     quality: &Quality,
     seconds: u64,
 ) -> Result<Transcode> {
-    let session = current.session();
+    let session = current.session.as_ref().ok_or("cancelled")?;
     let _change = session.changes.try_lock().map_err(|_| "cancelled")?;
-    if !choices(source, secret, key).await?.contains(quality) {
+    let media = file_id(key)?;
+    if media != session.media {
+        return Err("cancelled".into());
+    }
+    let (available, info) = offered(source, secret, media).await?;
+    if !available.contains(quality) {
         return Err("qualityUnavailable".into());
     }
     let base = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
-    reset(source, secret, &session.link, quality, seconds).await?;
+    match reset(source, secret, &session.link, quality, seconds).await {
+        Ok(()) => {}
+        Err(error) if error == "missing" => {
+            let body = request_body(media, &info, quality, seconds, &session.original)?;
+            return create(
+                source,
+                secret,
+                body,
+                quality,
+                seconds,
+                &session.original,
+                Some(&session.link),
+            )
+            .await;
+        }
+        Err(error) => return Err(error),
+    }
     match hls::serve(base, session.clone(), quality.clone(), seconds).await {
         Ok(stream) => Ok(stream),
         Err(error) => {
@@ -372,12 +523,12 @@ mod tests {
     use super::*;
     use crate::fnos::client::native_data;
 
-    /// 同一业务码可能是普通拒绝，只有明确的签名错误才提示画质授权失败。
+    /// 同一业务码的请求不兼容不能误报为用户无权限或无画质选项。
     #[test]
     fn quality_authorization() {
         assert_eq!(
             native_data(json!({"code":5000,"msg":"invalid sign"})).unwrap_err(),
-            "qualityAuthorization"
+            "qualityIncompatible"
         );
         assert_eq!(
             native_data(json!({"code":5000})).unwrap_err(),
@@ -402,21 +553,30 @@ mod tests {
         let data = native_data(json!({"code":0,"data":[{"resolution":"1080","bitrate":4000000}]}))
             .unwrap();
         assert_eq!(profiles(&data), profiles(&json!({"qualities":data})));
+        assert_eq!(
+            profiles(&data),
+            profiles(&json!([{"resolution":"1080","bitrate":"4000000"}]))
+        );
+        assert_eq!(
+            profiles(&data),
+            profiles(&json!([{"resolution":1080,"bitrate":4000000}]))
+        );
+        assert!(profiles(&json!([{"resolution":1080.5,"bitrate":4000000}])).is_empty());
     }
 
     /// 索引优先于轨道顺序；原片声道、SDR 设置及字幕选择跟随当前会话。
     #[test]
     fn selected_streams() {
         let info = json!({"video_stream":{"guid":"v"},"audio_streams":[
-            {"guid":"default","is_default":1,"index":2},
-            {"guid":"other","codec_name":"EAC3","channels":6,"index":1}],
+            {"guid":"default","is_default":"1","index":"2"},
+            {"guid":"other","codec_name":"EAC3","channels":"6","index":"1"}],
             "subtitle_streams":[{"guid":"sub","index":7}]});
         let quality = Quality {
             resolution: "720p".into(),
             bitrate: 3000000,
         };
         let mut output = Output {
-            original_duration: 120.0,
+            duration: 120.0,
             audio: Some(TrackChoice {
                 index: Some(1),
                 ordinal: 0,

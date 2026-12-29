@@ -74,7 +74,7 @@ function keepBranch(event:PointerEvent) {
         </ContextMenuSub>
         <ContextMenuSeparator class="play-divider"/>
         <ContextMenuItem v-if="hasContents" class="play-command" data-testid="ctx-contents" @select="emit('panel','contents')">
-          <ListVideo/><span>{{t('contents')}}</span>
+          <ListVideo/><span>{{t('contents')}}</span><kbd>{{shortcuts.contents}}</kbd>
         </ContextMenuItem>
         <ContextMenuItem class="play-command" data-testid="ctx-stats" :disabled="!ready" @select="emit('panel','stats')">
           <ChartNoAxesColumn/><span>{{t('stats')}}</span><kbd>{{shortcuts.stats}}</kbd>

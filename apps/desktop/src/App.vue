@@ -22,7 +22,7 @@ import { forgetArt, loadArtChoices } from './customArt'
 import { mergeShelf, progressBatch, rememberProgress, remoteWins } from './progress'
 import type { Card, Details } from './domain'
 import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, CloudOff, Eye, EyeOff, FolderOpen, Settings, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
-import { nextSeason, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
+import { nextSeason, sourceLocation, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
 import { clearHistory, forgetSource, personalShelf, saveFavorites, saveTitle } from './history'
 import { favoriteFor, fileKey } from './movieGroups'
 import { moviePosters, useMovieLibrary } from './movieLibrary'
@@ -33,13 +33,13 @@ import LibrarySearch from './LibrarySearch.vue'
 
 const {t,locale,te}=useI18n()
 const settingsOpen=ref(false)
-const managedId=ref('')
+const managedId=ref<string>()
 const settingsTab=ref<Section>('general')
 const settingsTrigger=ref<HTMLButtonElement>()
 
 /** 保留片库 DOM 和导航栈；关闭后焦点回到入口。 */
 function toggleSettings(open:boolean) {
-  managedId.value=''
+  managedId.value=undefined
   settingsOpen.value=open
   if (!open) {
     void nextTick(()=>settingsTrigger.value?.focus({preventScroll:true}))
@@ -48,7 +48,18 @@ function toggleSettings(open:boolean) {
 const locales=[{value:'zh-CN',label:'简体中文'},{value:'zh-TW',label:'繁體中文'},{value:'en',label:'English'}]
 const sources=ref<Source[]>([])
 const active=ref<Source>()
-const managedSource=computed(()=>sources.value.find(item=>item.id===managedId.value)??active.value??sources.value[0])
+const expandedSource=computed(()=>managedId.value??active.value?.id??sources.value[0]?.id)
+const sourceGroups=computed(()=>[
+  {key:'servers',items:sources.value.filter(source=>isMediaServer(source.kind))},
+  {key:'network',items:sources.value.filter(source=>source.kind==='dav' || source.kind==='http')},
+  {key:'local',items:sources.value.filter(source=>source.kind==='local')}
+].filter(group=>group.items.length))
+
+/** 同名协议不重复显示，网络地址仅用主机区分不同服务器。 */
+function sourceSubtitle(source:Source) {
+  const kind=t(source.kind==='local'?'folders':source.kind==='http'?'urlSource':source.kind)
+  return [kind,sourceLocation(source)].filter(label=>label && label.toLowerCase()!==source.name.toLowerCase()).join(' · ')
+}
 const trail=ref<Item[]>([])
 const rootTrail:Item[]=[]
 const singleLibrary=ref(false)
@@ -223,14 +234,6 @@ const refreshReady=computed(()=>canAutoRefresh.value && visible.value && !playin
   !scanning.value && !retrying.value && !scraping.value && !correcting.value && !removing.value &&
   !seasonReport.value?.busy && !disconnected.value && !needsLogin.value && !failure.value)
 const {preference,completed}=useLibraryRefresh(localStorage,active,refreshReady,refreshInBackground,cancelBackground)
-const automatic=computed({
-  get:()=>!!managedSource.value && preference(managedSource.value.id),
-  set:enabled=>{
-    if (managedSource.value) {
-      preference(managedSource.value.id,enabled)
-    }
-  }
-})
 
 /** 片库自动更新只作用于已建索引的目录或支持剧集检查的媒体服务。 */
 function supportsRefresh(source:Source) {
@@ -1536,6 +1539,9 @@ async function remove() {
     await movies.preserveFavorites(id)
     await invoke('remove_source',{id,activeId:active.value?.id})
     sources.value=sources.value.filter(source=>source.id!==id)
+    if (managedId.value===id) {
+      managedId.value=undefined
+    }
     progressGate()
     accountProgress.delete(id)
     progressCursors.delete(id)
@@ -1923,6 +1929,7 @@ onBeforeUnmount(()=>{
       </details>
       <button class="add" data-testid="add" :aria-label="t('add')" @click="showEditor()"><Plus/></button>
       </div>
+      <button ref="settingsTrigger" class="sidebar-settings" data-testid="settings" data-tip="Ctrl + ," @click="toggleSettings(true)"><Settings/>{{t('settings.title')}}</button>
     </LibraryNav>
     <div class="browser" :aria-busy="starting || loading">
     <header class="row topbar" data-tauri-drag-region>
@@ -1970,7 +1977,6 @@ onBeforeUnmount(()=>{
         <button data-testid="refresh-view" :aria-label="t('refresh')" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw :class="{rotating:retrying || scanning}"/></button>
       </div>
       <UpdateMenu :playing="!!playing" :show-settings="settingsOpen && settingsTab==='updates'"/>
-      <button ref="settingsTrigger" data-testid="settings" :aria-label="t('settings.title')" :data-tip="t('settings.title')+' · Ctrl + ,'" @click="toggleSettings(true)"><Settings/></button>
       <WindowButtons/>
     </header>
     <div v-if="failure && !editor?.open" class="error row" role="alert">{{t(failure)}}
@@ -2018,23 +2024,33 @@ onBeforeUnmount(()=>{
         <div class="pref"><span>{{t('clearHistory')}}<small>{{t('clearHistoryScope')}}</small></span><button class="danger" data-testid="clear-history" :disabled="!saved.some(title=>!title.pinned)" @click="erase?.showModal()">{{t('settings.clear')}}</button></div>
         <small v-if="failure==='error.storage'" class="error" role="alert">{{t(failure)}}</small>
       </template>
+      <template #source-action>
+        <button class="add-source" data-testid="settings-add" @click="showEditor()"><Plus/>{{t('add')}}</button>
+      </template>
       <template #sources>
-        <div class="row"><small class="spacer">{{t('settings.connected')}}</small><button data-testid="settings-add" @click="showEditor()"><Plus/>{{t('add')}}</button></div>
-        <button v-for="source in sources" :key="source.id" class="pref source-link" data-testid="manage-source" :aria-current="source.id===managedSource?.id?'true':undefined" @click="managedId=source.id">
-          <component :is="icons[source.kind]" class="source-kind"/>
-          <span class="cut spacer">{{source.name}}<small>{{t(source.kind==='local'?'folders':source.kind==='http'?'urlSource':source.kind)}}</small></span>
-          <small v-if="supportsRefresh(source)">{{t(preference(source.id)?isMediaServer(source.kind)?'autoSeasons':'autoLibrary':'settings.manual')}}</small><ChevronRight/>
-        </button>
-        <template v-if="managedSource">
-          <small class="cut">{{managedSource.name}}</small>
-          <label v-if="supportsRefresh(managedSource)" class="pref auth-choice">
-            <span>{{t(isMediaServer(managedSource.kind)?'autoSeasons':'autoLibrary')}}<small>{{t(isMediaServer(managedSource.kind)?'autoSeasonsHint':'autoLibraryHint')}}</small></span>
-            <input v-model="automatic" type="checkbox" role="switch" data-testid="auto-library"/>
-          </label>
-          <div v-if="isMediaServer(managedSource.kind)" class="pref"><span class="cut">{{managedSource.name}}</span><button @click="showEditor(managedSource)">{{t('reconnect')}}</button></div>
-          <div v-if="managedSource.id===active?.id && canIndex && !unified" class="pref">{{t('metadata')}}<button class="pref-link" :aria-label="t('metadata')" :disabled="scanning" data-testid="metadata" @click="showMetadata(managedSource)"><ChevronRight/></button></div>
-          <div class="pref">{{t('remove')}}<button class="danger" data-testid="settings-remove" @click="requestRemoval(managedSource)"><Trash2/>{{t('remove')}}</button></div>
-        </template>
+        <small v-if="!sources.length">{{t('sourceGroups.empty')}}</small>
+        <section v-for="group in sourceGroups" :key="group.key" class="source-group" :data-testid="'source-group-'+group.key">
+          <h2>{{t('sourceGroups.'+group.key)}} <span>{{group.items.length}}</span></h2>
+          <article v-for="source in group.items" :key="source.id" class="source-card" data-testid="source-card">
+            <button class="source-link" data-testid="manage-source" :aria-expanded="expandedSource===source.id" @click="managedId=expandedSource===source.id?'':source.id">
+              <component :is="icons[source.kind]" class="source-kind"/>
+              <span class="cut spacer"><strong>{{source.name}}</strong><small class="cut">{{sourceSubtitle(source)}}</small></span>
+              <span v-if="source.id===active?.id && !unified" class="source-current">{{t('sourceGroups.current')}}</span>
+              <ChevronRight/>
+            </button>
+            <div v-if="expandedSource===source.id" class="source-options">
+              <label v-if="supportsRefresh(source)" class="pref auth-choice">
+                <span>{{t(isMediaServer(source.kind)?'autoSeasons':'autoLibrary')}}<small>{{t(isMediaServer(source.kind)?'autoSeasonsHint':'autoLibraryHint')}}</small></span>
+                <input :checked="preference(source.id)" type="checkbox" role="switch" data-testid="auto-library" @change="preference(source.id,($event.target as HTMLInputElement).checked)"/>
+              </label>
+              <div class="row source-actions">
+                <button v-if="isMediaServer(source.kind)" @click="showEditor(source)">{{t('reconnect')}}</button>
+                <button v-if="source.id===active?.id && canIndex && !unified" :disabled="scanning" data-testid="metadata" @click="showMetadata(source)">{{t('metadata')}}<ChevronRight/></button>
+                <button class="danger" data-testid="settings-remove" @click="requestRemoval(source)"><Trash2/>{{t('remove')}}</button>
+              </div>
+            </div>
+          </article>
+        </section>
         <small v-if="failure && !editor?.open" class="error" role="alert">{{t(failure)}}</small>
       </template>
     </SettingsPage>

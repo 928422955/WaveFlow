@@ -115,7 +115,6 @@ pub struct Signal {
     pub audio_rate: Option<u32>,
     pub cache_end: Option<f64>,
     pub cache_seconds: Option<f64>,
-    pub cache_idle: bool,
     pub network: bool,
     pub transcoding: bool,
     pub fps: Option<f64>,
@@ -521,6 +520,85 @@ impl Player {
         self.read("sid").parse().map_err(|_| "playback".into())
     }
 
+    /// 添加外挂轨但不抢占当前选轨，用真实轨道 ID 识别新挂载的字幕。
+    fn add_unselected(&mut self, file: &str, title: &str, lang: &str) -> Result<i32> {
+        let existing = self.tracks();
+        self.run(&["sub-add", file, "auto", title, lang])?;
+        self.tracks = None;
+        let track = self
+            .tracks()
+            .into_iter()
+            .find(|entry| {
+                entry.kind == "sub"
+                    && entry.external
+                    && !existing
+                        .iter()
+                        .any(|old| old.kind == "sub" && old.id == entry.id)
+            })
+            .ok_or("playback")?;
+        Ok(track.id)
+    }
+
+    /// 不切换主字幕，只将新挂载的外部轨道设为副字幕。
+    pub fn attach_secondary(&mut self, file: &str, title: &str, lang: &str) -> Result<i32> {
+        let id = self.add_unselected(file, title, lang)?;
+        if let Err(error) = self.control(Control::SecondarySubtitle(id)) {
+            let _ = self.run(&["sub-remove", &id.to_string()]);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// 仅替换内核已自动发现的同名外挂，先挂新轨再移除原轨，失败时保留原选择。
+    pub fn index_sidecar(&mut self, original: &Path, indexed: &Path) -> Result<i32> {
+        let count = self
+            .read("track-list/count")
+            .parse::<usize>()
+            .unwrap_or(0)
+            .min(256);
+        let (old_id, language) = (0..count)
+            .find_map(|index| {
+                let field = |name: &str| self.read(&format!("track-list/{index}/{name}"));
+                if field("type") != "sub" || field("external") != "yes" {
+                    return None;
+                }
+                let path = field("external-filename");
+                if Path::new(&path) != original
+                    && !(cfg!(windows)
+                        && original
+                            .to_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&path)))
+                {
+                    return None;
+                }
+                Some((field("id").parse::<i32>().ok()?, field("lang")))
+            })
+            .ok_or("missing")?;
+        let title = original
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid")?;
+        let selected = self.read("sid") == old_id.to_string();
+        let id = self.add_unselected(indexed.to_str().ok_or("invalid")?, title, &language)?;
+        let replace = || -> Result<()> {
+            if selected {
+                self.write(self.api.set, "sid", &id.to_string())?;
+            }
+            self.run(&["sub-remove", &old_id.to_string()])
+        };
+        if let Err(error) = replace() {
+            if selected {
+                let _ = self.write(self.api.set, "sid", &old_id.to_string());
+            }
+            let _ = self.run(&["sub-remove", &id.to_string()]);
+            return Err(error);
+        }
+        if selected {
+            self.track_change = Some(Instant::now());
+        }
+        Ok(id)
+    }
+
     /// 仅操作本机夜间压缩器，不覆盖其他滤镜，不接受界面传入滤镜表达式。
     fn night_mode(&self, enabled: bool) -> Result<()> {
         if self.read("af").contains("@waveflow-night:") == enabled {
@@ -876,7 +954,6 @@ impl Player {
             audio_rate: self.read("audio-params/samplerate").parse().ok(),
             cache_end: number("demuxer-cache-time"),
             cache_seconds: number("demuxer-cache-duration"),
-            cache_idle: self.read("demuxer-cache-idle") == "yes",
             network: self.read("demuxer-via-network") == "yes",
             transcoding: false,
             fps: number("container-fps").filter(|fps| *fps > 0.0),
@@ -959,7 +1036,7 @@ impl Player {
             decoder_dropped: number("decoder-frame-drop-count").unwrap_or_default() as u64,
             avsync: number("avsync"),
             cache: number("demuxer-cache-duration").unwrap_or_default(),
-            subtitle_visible: sub_enabled && !self.read("sub-text").is_empty(),
+            subtitle_visible: sub_enabled && number("sub-start").is_some(),
             cursor: flag("mouse-pos/hover").then(|| {
                 (
                     number("mouse-pos/x").unwrap_or_default() as i32,

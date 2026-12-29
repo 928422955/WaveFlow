@@ -4,6 +4,15 @@ import { messages } from './locale'
 import { defaults, playbackCommand, readShortcuts } from './shortcuts'
 
 describe('播放设置',()=>{
+  it('新增目录和书签键不覆盖旧版已保存的 B/C 键',()=>{
+    expect(playbackCommand(defaults,'KeyB')).toBe('addBookmark')
+    expect(playbackCommand(defaults,'KeyC')).toBe('contents')
+    const mapping=readShortcuts('{"mute":"B","stats":"C"}')
+    expect(playbackCommand(mapping,'KeyB')).toBe('mute')
+    expect(playbackCommand(mapping,'KeyC')).toBe('stats')
+    expect(new Set(Object.values(mapping)).size).toBe(Object.keys(defaults).length)
+    expect(readShortcuts(JSON.stringify(mapping))).toEqual(mapping)
+  })
   it('自定义播放键不保留旧绑键；方向键不参与字母重映射',()=>{
     const mapping=readShortcuts('{"mute":"A"}')
     expect(playbackCommand(mapping,'KeyA')).toBe('mute')

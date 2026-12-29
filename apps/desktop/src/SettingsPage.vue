@@ -184,7 +184,7 @@ onMounted(async()=>{
     </aside>
     <div class="settings-content">
       <header data-tauri-drag-region><WindowButtons/></header>
-      <h1>{{t(heading)}}</h1>
+      <div class="row settings-heading"><h1 class="spacer">{{t(heading)}}</h1><slot v-if="section==='sources'" name="source-action"/></div>
       <div :key="section" class="settings-scroll">
         <div class="settings-inner">
           <template v-if="section==='general'">
@@ -287,13 +287,16 @@ onMounted(async()=>{
 .preferences nav { display: grid; gap: 5px; margin: 34px 0 }
 .preferences nav button:last-child { margin-top: 22px; position: relative }
 .preferences nav button:last-child::before { content:''; position:absolute; top:-14px; inset-inline:14px; border-top:1px solid var(--line) }
-.preferences nav [aria-current] { color: var(--accent); background: #373338 }
+.preferences nav [aria-current] { color: var(--accent) }
+.preferences nav:not(:has(button:hover)) [aria-current],.preferences nav [aria-current]:hover { background: #373338 }
 .preferences footer { margin: auto 9px 8px; font-weight: 600 }
 .preferences small { display: block; font-size: 13px; color: var(--muted); margin-top: 4px; font-weight: 400 }
 .settings-content { min-width: 0; min-height: 0; display: flex; flex-direction: column }
 .settings-content>header { display: flex; justify-content: flex-end; padding: 8px 16px }
-.settings-content h1,.settings-inner { width: min(calc(100% - 2 * var(--pad)),780px); margin-inline: auto }
-.settings-content h1 { font-size: 26px; padding-bottom: 12px }
+.settings-heading,.settings-inner { width: min(calc(100% - 2 * var(--pad)),780px); margin-inline: auto }
+.settings-heading { padding-bottom: 12px }
+.settings-heading h1 { font-size: 26px }
+.settings-heading .add-source { font-size: 14px; border-radius: 18px; padding: 7px 14px; gap: 6px }
 .settings-scroll { overflow-y: auto; scrollbar-gutter: stable both-edges; margin-inline: -8px; padding-bottom: 40px }
 .settings-inner>small { margin: 20px 0 5px }
 .settings-inner>.pref+small { margin-top: 32px }
@@ -307,10 +310,25 @@ onMounted(async()=>{
 .preferences .pref .pref-link { background: transparent; color: #bdbcc5; padding: 8px; gap: 6px }
 .preferences .pref .pref-link:hover { background: #ffffff10 }
 .preferences .pref .pref-link[aria-expanded=true] svg { rotate: 90deg }
-.preferences .pref.source-link { width: 100%; justify-content: flex-start; padding: 8px; background: transparent; text-align: start; border-radius: 0 }
-.preferences .source-link:hover { background: #ffffff08 }
-.preferences .source-link[aria-current] { color: var(--accent) }
-.preferences .pref .source-kind { padding: 11px; color: var(--accent); background: #29292f; border-radius: 10px }
+.source-group { margin-top: 18px }
+.source-group+.source-group { margin-top: 28px }
+.source-group h2 { margin: 0 4px 9px; font-size: 14px; font-weight: 500 }
+.source-group h2 span { margin-left: 5px; color: var(--muted); font-size: 12px }
+.source-card { background: #212126; box-shadow: var(--rim); border-radius: 15px }
+.source-card+.source-card { margin-top: 9px }
+.source-card button.source-link { width: 100%; gap: 13px; padding: 15px 18px; text-align: start; background: transparent; border-radius: 15px }
+.source-card button.source-link:hover { background: #ffffff08 }
+.source-link strong { font-size: 15px; font-weight: 550 }
+.source-link .source-kind { padding: 10px; color: var(--accent); background: var(--tint); border-radius: 10px }
+.source-link>svg:last-child { color: var(--muted); width: 16px; transition: rotate .2s var(--ease) }
+.source-link[aria-expanded=true]>svg:last-child { rotate: 90deg }
+.source-current { color: var(--accent); font-size: 12px }
+.source-options { margin: 0 18px; border-top: 1px solid var(--line); animation: step-in .18s var(--ease) }
+.source-actions { padding-block: 12px }
+.source-options label+.source-actions { border-top: 1px solid var(--line) }
+.source-actions button.danger { margin-left: auto; background: transparent; gap: 6px; padding-inline: 9px }
+.source-actions button.danger:hover { background: #ff9f9914 }
+.source-actions svg { width: 16px; height: 16px }
 .preferences .choice-trigger { color: #cac9d0; max-width: 58% }
 .preferences .sample { margin-top: 12px; background: #0c0c0f; border-radius: 13px; font-weight: 600; padding: 24px; text-align: center }
 .sample.warm { color: #ffe2a6 }

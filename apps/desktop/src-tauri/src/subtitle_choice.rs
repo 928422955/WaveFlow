@@ -20,8 +20,13 @@ impl SubtitleChoice {
     /// 取消只影响在途自动匹配，迟到的取消不能撤销手选。
     pub fn cancel_auto(&mut self) {
         if !self.manual {
-            self.revision += 1;
+            self.cancel_pending();
         }
+    }
+
+    /// 副轨切换使在途请求失效，但不改变主轨是否由用户指定。
+    pub fn cancel_pending(&mut self) {
+        self.revision += 1;
     }
 
     /// 挂载前确认等待下载期间没有切换到其他字幕。

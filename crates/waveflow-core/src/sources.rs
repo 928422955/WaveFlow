@@ -344,6 +344,9 @@ pub enum Target {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Version {
+    #[cfg(feature = "desktop")]
+    #[serde(skip)]
+    pub(crate) hls: Option<crate::fnos::playback::HlsOffer>,
     #[serde(skip)]
     pub session: Option<String>,
     #[serde(skip)]
@@ -358,7 +361,7 @@ pub struct Version {
 }
 
 /// 以服务端稳定标识选原片；记忆的版本已被移除时回退到第一份可用原片。
-fn choose_version<'a>(
+pub(crate) fn choose_version<'a>(
     body: &'a Value,
     preferred: Option<&str>,
 ) -> Result<(&'a Value, Vec<Version>)> {
@@ -399,6 +402,8 @@ fn choose_version<'a>(
                 .map(|value| format!(" · {value}p"))
                 .unwrap_or_default();
             Version {
+                #[cfg(feature = "desktop")]
+                hls: crate::fnos::playback::HlsOffer::from_source(source),
                 size: source["Size"].as_u64().filter(|size| *size > 0),
                 width,
                 height,
@@ -1277,6 +1282,15 @@ impl Source {
         Err("missing".into())
     }
 
+    /// 播放与只读能力检查使用相同的 GET 描述，不请求媒体流。
+    pub(crate) async fn playback_info(&self, secret: &str, id: &str) -> Result<Value> {
+        let id = identifier(id)?;
+        let request = client()?
+            .get(format!("{}Items/{id}/PlaybackInfo", self.endpoint))
+            .query(&[("UserId", &self.account)]);
+        json_body(self.media_request(request, secret)).await
+    }
+
     /// 点击播放时才解析原片。飞牛的影片 ID 与媒体源 ID 不可混用。
     pub async fn resolve(&self, secret: &str, key: &str, version: Option<&str>) -> Result<Target> {
         let http = client()?;
@@ -1289,11 +1303,8 @@ impl Source {
                     .map_err(|_| "storage")?;
             }
             Kind::Fn | Kind::Emby | Kind::Jellyfin => {
-                let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
-                let request = http
-                    .get(format!("{}Items/{id}/PlaybackInfo", self.endpoint))
-                    .query(&[("UserId", &self.account)]);
-                let body = json_body(self.media_request(request, secret)).await?;
+                let id = key.strip_prefix("video:").ok_or("invalid")?;
+                let body = self.playback_info(secret, id).await?;
                 let (selected, mut versions) = choose_version(&body, version)?;
                 if matches!(self.kind, Kind::Emby | Kind::Jellyfin) {
                     for entry in &mut versions {

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { LiquidGlass } from '@mizuui/liquid-glass-vue'
 import { useI18n } from 'vue-i18n'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -9,8 +8,9 @@ import { availableOutput, bufferLimit, backgroundFailure, seekSeconds, subtitleD
 import { useMiniWindow } from './miniWindow'
 import { previewSecond, usePreview } from './preview'
 import { SeekClock } from './seek'
+import { useBookmarks } from './bookmarks'
 import { RecoveryTimeline, StreamRecovery } from './recovery'
-import { editQueue, orderedQueue, queueKey, sleepElapsed, type QueueEdit } from './playbackTools'
+import { editQueue, orderedQueue, queueKey, queueMatches, queuePage, queuePageSize, restoreQueue, sleepElapsed, type QueueEdit, type Removal } from './playbackTools'
 import { preferenceKey, preferenceScopes, readPreference, type Preference, type Scope } from './preferences'
 import { bufferRate, byteSize, streamRate, type BufferSample } from './playbackStats'
 import { QualityMonitor, type Quality } from './autoQuality'
@@ -25,8 +25,8 @@ import { activeSegment, canSkipIntro, customIntro, mergeSegments, type Chapter, 
 import { autoSubtitleCandidate, searchLanguage, subtitleIdentity, subtitleProfile, type SubtitleHit } from './subtitleSearch'
 import OnlineSubtitles from './OnlineSubtitles.vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, AudioLines, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-vue-next'
-import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, languageName, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, requestGate, resolveTrack, secondaryTrack, subtitleExtensions, subtitlePreference, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
+import { Bookmark, BookmarkPlus, Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, ArrowRight, Settings, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-vue-next'
+import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, trackTitle, bitmapFormat, subtitleRows, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, savedSidecar, requestGate, resolveTrack, secondaryTrack, subtitleExtensions, subtitlePreference, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
 
 const props=defineProps<{item:Selection,queue:Selection[],account:SavedTitle[],dragging:boolean,intent?:'resume'|'restart'}>()
 const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[]}>()
@@ -70,6 +70,11 @@ const skip=computed(()=>{
   return activeSegment(segments.value,currentPosition.value,state.value.duration)
 })
 const queueFilter=ref('')
+const queueSearch=ref<HTMLInputElement>()
+const undoButton=ref<HTMLButtonElement>()
+const queueList=ref<HTMLElement>()
+const queueCursor=ref(0)
+const removals=ref<Removal[]>([])
 const online=ref(false)
 const detailed=ref(false)
 const mountedSubs=ref<Record<number,number>>({})
@@ -80,6 +85,7 @@ const visibleSubs=computed(()=>{
   return subtitles.value.filter(track=>!mounted.has(track.id))
 })
 const names=computed(()=>new Intl.DisplayNames([locale.value],{type:'language'}))
+const subtitleEntries=computed(()=>subtitleRows(visibleSubs.value,names.value))
 const serverSubs=ref<SourceSubtitle[]>([])
 const checkingSource=ref(true)
 const applying=ref(false)
@@ -161,30 +167,14 @@ const recoveryTimeline=ref<RecoveryTimeline>()
 const timelineDuration=computed(()=>recoveryTimeline.value?.duration??state.value?.duration??0)
 const canSeek=computed(()=>!!recoveryTimeline.value || ready.value && !!state.value?.loaded)
 const currentPosition=computed(()=>scrubbing.value??recoveryTimeline.value?.position??seekClock.value.target??(resumeAt.value||state.value?.position||0))
+const {times:bookmarks,present:bookmarked,full:bookmarksFull,failed:bookmarkFailed,update:updateBookmark}=
+  useBookmarks(computed(()=>progressKey('bookmarks')),timelineDuration,currentPosition,localStorage)
 const activeChapter=computed(()=>{
   const next=chapters.value.findIndex(chapter=>chapter.time>currentPosition.value+0.05)
   return (next<0?chapters.value.length:next)-1
 })
-const nearby=computed(()=>{
-  if (panel.value!=='contents') {
-    return []
-  }
-  const filter=queueFilter.value.trim().toLocaleLowerCase()
-  if (!filter) {
-    const start=Math.max(0,activeIndex.value-30)
-    return queue.value.slice(start,start+100).map((entry,index)=>({entry,index:index+start}))
-  }
-  const results=[]
-  for (const [index,entry] of queue.value.entries()) {
-    if (entry.name.toLocaleLowerCase().includes(filter)) {
-      results.push({entry,index})
-      if (results.length===100) {
-        break
-      }
-    }
-  }
-  return results
-})
+const matches=computed(()=>queueMatches(queue.value,queueFilter.value))
+const page=computed(()=>queuePage(queue.value,matches.value,queueCursor.value))
 const elapsed=computed(()=>Math.min(100,100*currentPosition.value/(timelineDuration.value||1))+'%')
 const buffered=computed(()=>{
   const stable=!recoveryTimeline.value && seekClock.value.target===undefined && scrubbing.value===undefined && !resumeAt.value
@@ -221,7 +211,9 @@ let skipNext=false
 let prefetchedKey:string|undefined
 const audio=computed(()=>state.value?.tracks.filter(track=>track.kind==='audio')??[])
 const subtitles=computed(()=>state.value?.tracks.filter(track=>track.kind==='sub')??[])
-const selectedSub=computed(()=>subtitles.value.find(track=>track.selected)?.id??0)
+const primarySubtitle=computed(()=>subtitles.value.find(track=>track.selected))
+const selectedSub=computed(()=>primarySubtitle.value?.id??0)
+const bitmapSub=computed(()=>bitmapFormat(primarySubtitle.value?.codec))
 const displayedSub=computed(()=>state.value?.subEnabled?selectedSub.value:0)
 const selectedAudio=computed(()=>audio.value.find(track=>track.selected)?.id)
 const device=ref('auto')
@@ -230,8 +222,16 @@ const outputs=ref<[string,string][]>([])
 const deviceOptions=computed(()=>[{value:'auto',label:t('defaultDevice')},...outputs.value.map(([value,label])=>({value,label:label||value}))])
 const secondaryOptions=computed(()=>[
   {value:'0',label:t('off')},
-  ...subtitles.value.filter(track=>track.id!==selectedSub.value).map(track=>({value:String(track.id),label:trackLabel(track,t('subtitle')+' '+track.id)}))
+  ...visibleSubs.value.filter(track=>track.id!==selectedSub.value).map(track=>({value:String(track.id),label:trackLabel(track,t('subtitle')+' '+track.id)})),
+  ...serverSubs.value.flatMap((track,index)=>mountedSubs.value[index]===selectedSub.value?[]:[{
+    value:'source-'+index,label:trackLabel(track,t('subtitle')+' '+(index+1))
+  }])
 ])
+const secondaryValue=computed(()=>{
+  const id=state.value?.secondarySubtitle||0
+  const source=Object.entries(mountedSubs.value).find(([,track])=>track===id)
+  return source?'source-'+source[0]:String(id)
+})
 const scopes=computed(()=>preferenceScopes(props.item,version.value))
 const editScope=ref<Scope>('global')
 const scopeNames={global:'scopeGlobal',source:'scopeSource',series:'scopeSeries',file:'scopeFile'}
@@ -353,7 +353,16 @@ let qualityMonitor=new QualityMonitor()
 let nextQualitySample=0
 const renditions=ref<Quality[]>([])
 const rendition=ref<Quality>()
-const qualityStatus=ref<'idle'|'loading'|'ready'|'unavailable'|'denied'|'switching'|'rejected'>('idle')
+const qualityStatus=ref<'idle'|'loading'|'ready'|'unavailable'|'denied'|'incompatible'|'switching'|'rejected'>('idle')
+
+/** 区分原生接口不兼容、授权拒绝和本次档位不可用，不要求用户重复登录。 */
+function qualityFailure(error:unknown) {
+  switch (error) {
+    case 'qualityIncompatible': return 'incompatible'
+    case 'qualityAuthorization': return 'denied'
+    default: return 'unavailable'
+  }
+}
 const qualityOptions=computed(()=>{
   const current=rendition.value
   const choices=current && !renditions.value.some(entry=>profileId(entry)===profileId(current))
@@ -399,6 +408,8 @@ let insetObserver:ResizeObserver|undefined
 let lastInset=-1
 let closing=false
 const ready=ref(false)
+const canBookmark=computed(()=>ready.value && !resumeAt.value && timelineDuration.value>0 &&
+  !state.value?.ended && !bookmarked.value && !bookmarksFull.value)
 const waitingForFrame=computed(()=>!failure.value && !resumeAt.value && scrubbing.value===undefined &&
   (!ready.value || !!state.value?.buffering && !state.value.ended))
 let nextSave=0
@@ -496,6 +507,15 @@ function jumpChapter(index:number) {
     panel.value=undefined
     void seek(chapter.time)
   }
+}
+
+/** 与章节共用定位路径，跳转后收起目录并保留暂停状态。 */
+function jumpBookmark(time:number) {
+  if (!canSeek.value || !bookmarks.value.includes(time)) {
+    return
+  }
+  panel.value=undefined
+  void seek(time)
 }
 
 /** 窗口与全屏共用静止计时；键盘焦点、编辑和原生鼠标移动优先于收起。 */
@@ -616,9 +636,9 @@ async function switchQuality(id:string) {
           void start(version.value,{position:currentPosition.value,paused:state.value.paused})
           return
         }
-        if (error==='qualityAuthorization' || error==='qualityUnavailable') {
+        if (error==='qualityAuthorization' || error==='qualityUnavailable' || error==='qualityIncompatible') {
           renditions.value=[]
-          qualityStatus.value=error==='qualityAuthorization'?'denied':'unavailable'
+          qualityStatus.value=qualityFailure(error)
           return
         }
         qualityStatus.value='rejected'
@@ -760,12 +780,7 @@ async function action(type:string,value?:number|boolean,rememberChoice=false) {
 
 /** 省去无语义的重复语言码，保留同语种的版本、字幕组及强制轨标题。 */
 function trackLabel(track:SourceSubtitle,fallback:string) {
-  const title=track.title.trim()
-  const language=trackLanguage(track,names.value)
-  if (language!==languageName(track.lang,names.value) || !title || title.toLowerCase()===track.lang.toLowerCase()) {
-    return language||fallback
-  }
-  return title
+  return trackTitle(track,names.value)||fallback
 }
 
 /** 只在查看信息时格式化原生 OSD；分开显示源帧率、解码估计值和显示器刷新率。 */
@@ -776,9 +791,9 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
   lastBuffer=sample
   const audioTrack=snap.tracks.find(track=>track.kind==='audio' && track.selected)
   const speedLabel=signal.network?'fetchRate':'readRate'
-  const speed=signal.bytesPerSecond===null?'—':byteSize(signal.bytesPerSecond)+'/s'
-  const buffered=signal.cacheSeconds===null?'—':signal.cacheSeconds.toFixed(1)+' s'
-  const fill=rate===undefined?'—':rate.toFixed(1)+'×'
+  const speed=signal.bytesPerSecond===null?'':byteSize(signal.bytesPerSecond)+'/s'
+  const buffered=signal.cacheSeconds===null?'':signal.cacheSeconds.toFixed(1)+' s'
+  const fill=rate===undefined?'':rate.toFixed(1)+'×'
   if (!detailed.value) {
     const frameRate=signal.fps?Number(signal.fps.toFixed(3))+' fps':''
     const transfer=signal.transfer.toLowerCase()
@@ -787,7 +802,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
     const sound=[audioTrack?.codec?.toUpperCase(),signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz'].filter(Boolean).join('  ·  ')
     const timing=[snap.decoder==='no'?t('soft'):snap.decoder,t('frameLoss')+' '+(snap.decoderDropped+snap.dropped),
       snap.avsync===null?'':'A/V '+Math.round(snap.avsync*1000)+' ms'].filter(Boolean).join('  ·  ')
-    const transferLine=signal.network?[t(speedLabel)+' '+speed,t('buffer')+' '+buffered,fill].join('  ·  '):''
+    const transferLine=signal.network?[speed && t(speedLabel)+' '+speed,buffered && t('buffer')+' '+buffered,fill].filter(Boolean).join('  ·  '):''
     return [primary,sound,timing,transferLine].filter(Boolean).map((line):[string,string]=>['',line])
   }
   /** 略去无有效数据的诊断行，避免占用画面。 */
@@ -799,7 +814,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
   }
   rows.push([t('stats'),''])
   add('playMode',t(signal.transcoding?'transcoding':'directQuality'),signal.container.toUpperCase(),signal.fileSize && byteSize(signal.fileSize))
-  add(speedLabel,speed,signal.cacheIdle?t('cacheIdle'):'')
+  add(speedLabel,speed)
   if (signal.network || signal.cacheEnd!==null) {
     add('bufferSpeed',fill)
     add('buffer',buffered,signal.cacheEnd!==null && signal.cacheEnd>=0?clock(signal.cacheEnd):'')
@@ -821,7 +836,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
     add('sync',snap.avsync===null?'—':Math.round(snap.avsync*1000)+' ms')
   }
   for (const track of snap.tracks.filter(entry=>entry.kind==='sub' && entry.selected)) {
-    add('subtitle',track.codec,languageName(track.lang,names.value))
+    add('subtitle',track.codec,trackLanguage(track,names.value))
   }
   return rows
 }
@@ -898,7 +913,7 @@ async function jumpLine(next:boolean) {
 }
 
 /** 先尝试来源自带字幕，失败只影响字幕面板，不阻止播放或在线搜索。 */
-async function applySource(index:number,automatic=false) {
+async function applySource(index:number,automatic=false,secondary=false) {
   if (!automatic) {
     cancelMatch()
   }
@@ -906,9 +921,16 @@ async function applySource(index:number,automatic=false) {
   applying.value=true
   sourceError.value=false
   try {
-    const trackId=await invoke<number>('source_subtitle_apply',{index,automatic,generation:playbackId.value})
+    const trackId=await invoke<number>('source_subtitle_apply',{index,automatic,secondary,generation:playbackId.value})
     if (revision===generation) {
       mountedSubs.value[index]=trackId
+      if (secondary) {
+        if (!automatic && !rendition.value) {
+          clearSecondary()
+          localStorage.setItem(progressKey('secondarySidecar'),JSON.stringify(serverSubs.value[index]))
+        }
+        return trackId
+      }
       if (!automatic) {
         if (trackId===state.value?.secondarySubtitle) {
           clearSecondary()
@@ -1045,17 +1067,30 @@ async function discover(revision:number,snap:Snapshot,saved:string|null,pendingS
       return
     }
     serverSubs.value=entries
-    if (localStorage.getItem(progressKey('assrt'))) {
-      return
+    const cached=localStorage.getItem(progressKey('assrt'))
+    let index:number|undefined
+    if (!cached && saved===null) {
+      index=savedSidecar(entries,localStorage.getItem(progressKey('sidecar')))
     }
-    const selection=localStorage.getItem(progressKey('sidecar'))
-    const prior=entries.findIndex(entry=>JSON.stringify(entry)===selection)
-    const index=prior>=0 && saved===null?prior:rendition.value?undefined:preferredSidecar(entries,saved,snap.tracks,preferredSub.value)
+    if (!cached && index===undefined && !rendition.value) {
+      index=preferredSidecar(entries,saved,snap.tracks,preferredSub.value)
+    }
     if (index!==undefined) {
       const primary=await applySource(index,true)
-      if (revision===generation && primary && pendingSecondary && pendingSecondary!==primary) {
-        await adjust('secondarySubtitle',pendingSecondary)
+      if (revision!==generation || !primary) {
+        return
       }
+      if (pendingSecondary && pendingSecondary!==primary) {
+        await adjust('secondarySubtitle',pendingSecondary)
+        return
+      }
+    }
+    if (rendition.value || saved==='0') {
+      return
+    }
+    const secondary=savedSidecar(entries,localStorage.getItem(progressKey('secondarySidecar')))
+    if (secondary!==undefined && secondary!==index) {
+      await applySource(secondary,true,true)
     }
   } catch (error) {
     if (revision===generation && error!=='cancelled') {
@@ -1075,10 +1110,16 @@ async function discover(revision:number,snap:Snapshot,saved:string|null,pendingS
 function clearSecondary() {
   localStorage.removeItem(progressKey('secondarySubtitle'))
   localStorage.removeItem(progressKey('secondaryFile'))
+  localStorage.removeItem(progressKey('secondarySidecar'))
 }
 
 /** 切换成功才写入记忆；服务器临时轨道不能直接按数字轨号恢复。 */
-async function chooseSecondary(id:number) {
+async function chooseSecondary(value:string) {
+  if (value.startsWith('source-')) {
+    await applySource(Number(value.slice(7)),false,true)
+    return
+  }
+  const id=Number(value)
   const revision=generation
   const track=subtitles.value.find(entry=>entry.id===id)
   if (!await adjust('secondarySubtitle',id) || revision!==generation || rendition.value) {
@@ -1090,7 +1131,7 @@ async function chooseSecondary(id:number) {
     localStorage.setItem(progressKey('secondaryFile'),JSON.stringify(external))
     return
   }
-  if (track && !Object.values(mountedSubs.value).includes(id)) {
+  if (track) {
     localStorage.setItem(progressKey('secondarySubtitle'),JSON.stringify(subtitlePreference(track)))
   }
 }
@@ -1138,7 +1179,7 @@ function adjustDelay(seconds:number) {
 
 /** 恢复文字样式、字号与垂直位置，同时只清零当前版本的时间偏移。 */
 function resetSubtitles() {
-  if (subPreset.value!=='standard') {
+  if (!bitmapSub.value && subPreset.value!=='standard') {
     void adjust('subPreset','standard')
   }
   scale.value=1
@@ -1253,16 +1294,96 @@ function clearIntro() {
   localIntro.value=undefined
 }
 
-/** 不改变当前播放项；列表缩短后及时撤销已隐藏的过滤条件。 */
-function changeQueue(index:number,offset:-1|0|1) {
+/** 翻页后只滚动目录，不触发播放器音量、章节或实际播放选择。 */
+async function focusQueue(position:number) {
+  queueCursor.value=Math.max(0,Math.min(position,page.value.count-1))
+  await nextTick()
+  const entry=queueList.value?.querySelector<HTMLElement>('[data-position="'+queueCursor.value+'"]')
+  if (!entry) {
+    const fallback=queueSearch.value??undoButton.value
+    fallback?.focus()
+    return
+  }
+  entry.focus({preventScroll:true})
+  entry.scrollIntoView({block:'nearest'})
+}
+
+/** 从搜索框进入结果，不接管输入法候选、文本撤销和光标移动。 */
+function enterQueue(event:KeyboardEvent) {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !page.value.count) {
+    return
+  }
+  if (event.key==='ArrowDown' || event.key==='Enter') {
+    event.preventDefault()
+    void focusQueue(0)
+  }
+}
+
+/** 只在条目获得焦点时接管方向键，输入框仍可移动光标。 */
+function navigateQueue(event:KeyboardEvent,position:number) {
+  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.code==='KeyZ' && removals.value.length) {
+    event.preventDefault()
+    if (!event.repeat) {
+      undoRemoval()
+    }
+    return
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return
+  }
+  if (event.key==='Delete') {
+    event.preventDefault()
+    const row=page.value.rows[position-page.value.start]
+    if (row && !event.repeat) {
+      changeQueue(row.index,0,position)
+    }
+    return
+  }
+  const targets:Record<string,number>={
+    Home:0,End:page.value.count-1,ArrowUp:position-1,ArrowDown:position+1,
+    PageUp:position-queuePageSize,PageDown:position+queuePageSize
+  }
+  if (Object.hasOwn(targets,event.key)) {
+    event.preventDefault()
+    void focusQueue(targets[event.key])
+  }
+}
+
+/** 不改变当前播放项，删除后将焦点交给相邻结果。 */
+function changeQueue(index:number,offset:-1|0|1,position:number) {
   const edit=editQueue(queue.value,queueEdit.value?.removed,index,offset,activeIndex.value)
   if (!edit) {
     return
   }
+  if (!offset) {
+    removals.value=[...removals.value.slice(-19),{key:queueKey(queue.value[index]),index}]
+  }
   queueEdit.value=edit
   if (queue.value.length<=12) {
     queueFilter.value=''
+    position=index
   }
+  void focusQueue(position+offset)
+}
+
+/** 恢复最近移除的条目，原来的筛选条件不再匹配时才清空。 */
+function undoRemoval() {
+  const removal=removals.value.pop()
+  if (!removal || !queueEdit.value) {
+    return
+  }
+  queueEdit.value=restoreQueue(queue.value,queueEdit.value,removal)
+  const index=queue.value.findIndex(entry=>queueKey(entry)===removal.key)
+  if (index<0) {
+    return
+  }
+  const position=matches.value?.indexOf(index)??index
+  if (position<0) {
+    queueFilter.value=''
+    void focusQueue(index)
+    return
+  }
+  void focusQueue(position)
 }
 
 /** 取消连播或重新定位时立即释放待用的播放描述和首段。 */
@@ -2051,6 +2172,24 @@ async function keydown(event:KeyboardEvent) {
     case 'ArrowUp': void action('volume',state.value.volume+5); break
     case 'ArrowDown': void action('volume',state.value.volume-5); break
     case 'miniWindow': void switchMini(); break
+    case 'contents': {
+      if (!event.repeat && !mini.value) {
+        showPanel('contents')
+        if (panel.value==='contents' && activeIndex.value>=0 && queue.value.length>1) {
+          void focusQueue(activeIndex.value)
+        }
+      }
+      break
+    }
+    case 'addBookmark': {
+      if (!event.repeat && canBookmark.value) {
+        updateBookmark()
+        if (bookmarkFailed.value && !panel.value && !mini.value) {
+          showPanel('contents')
+        }
+      }
+      break
+    }
     case 'settings.loop': {
       if (!event.repeat) {
         void markLoop()
@@ -2184,6 +2323,10 @@ watch([()=>panel.value==='tracks' && tab.value==='audio',playbackId,()=>state.va
   })
 })
 watch(panel,current=>{
+  if (current==='contents') {
+    queueCursor.value=activeIndex.value
+    void nextTick(()=>queueList.value?.querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'}))
+  }
   if (current==='speed' || current==='picture') {
     alignQuickMenu()
   }
@@ -2193,7 +2336,7 @@ watch(panel,current=>{
 },{flush:'post'})
 watch(panel,async current=>{
   const session=playbackId.value
-  if (current!=='picture' || !session || !syncEnabled.value || !['idle','unavailable','denied'].includes(qualityStatus.value)) {
+  if (current!=='picture' || !session || !syncEnabled.value || !['idle','unavailable','denied','incompatible'].includes(qualityStatus.value)) {
     return
   }
   qualityStatus.value='loading'
@@ -2206,7 +2349,7 @@ watch(panel,async current=>{
   } catch (error) {
     if (session===playbackId.value) {
       renditions.value=[]
-      qualityStatus.value=error==='qualityAuthorization'?'denied':'unavailable'
+      qualityStatus.value=qualityFailure(error)
     }
   }
 })
@@ -2273,7 +2416,7 @@ onBeforeUnmount(()=>{
       <small v-if="dragging">{{t('dropSubtitle')}}</small>
       <div v-if="!failure" class="row player-tools">
       <button data-testid="mini-window" :disabled="changing || !ready" :data-tip="miniLabel+' · P'" :aria-label="miniLabel" @click="switchMini"><ArrowUpLeft v-if="mini"/><PictureInPicture2 v-else/></button>
-      <button v-if="!mini" data-testid="contents" :aria-label="t('contents')" :aria-pressed="panel==='contents'||loopStart!==undefined||sleepMode!=='off'" @click="showPanel('contents')"><ListVideo/></button>
+      <button v-if="!mini" data-testid="contents" :aria-label="t('contents')" :data-key="shortcuts.contents" :aria-pressed="panel==='contents'||loopStart!==undefined||sleepMode!=='off'" @click="showPanel('contents')"><ListVideo/></button>
       <button v-if="!mini" data-testid="stats" :aria-label="t('stats')" :data-tip="t('stats')+' · I / ⇧ I'" :aria-pressed="panel==='stats'" @click="showPanel('stats')"><ChartNoAxesColumn/></button>
       </div>
       <WindowButtons v-if="!full && !mini"/>
@@ -2323,24 +2466,44 @@ onBeforeUnmount(()=>{
       <aside v-if="panel==='contents'" class="track-panel contents" data-testid="contents-panel">
         <div class="panel-head">
           <strong class="spacer">{{t('contents')}}</strong>
+          <button v-if="removals.length" ref="undoButton" class="queue-undo" data-testid="queue-undo" :title="t('undoRemoval')" @click="undoRemoval"><RotateCcw/>{{t('undoRemoval')}}</button>
           <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
         </div>
-        <input v-if="activeIndex>=0 && queue.length>12" type="search" v-model="queueFilter" :placeholder="t('search')"/>
-        <div class="track-scroll">
+        <input v-if="activeIndex>=0 && queue.length>12" ref="queueSearch" data-testid="queue-filter" type="search" v-model="queueFilter" :placeholder="t('search')" @keydown="enterQueue" @input="queueCursor=0; queueList?.scrollTo(0,0)"/>
+        <div v-if="activeIndex>=0 && page.count>queuePageSize" class="row queue-pages">
+          <button :disabled="!page.start" :aria-label="t('prevPage')" :title="t('prevPage')" data-testid="queue-page-prev" @click="focusQueue(page.start-queuePageSize)"><ChevronUp/></button>
+          <span aria-live="polite">{{page.start+1}}–{{page.start+page.rows.length}} / {{page.count}}</span>
+          <button :disabled="page.start+page.rows.length===page.count" :aria-label="t('nextPage')" :title="t('nextPage')" data-testid="queue-page-next" @click="focusQueue(page.start+queuePageSize)"><ChevronDown/></button>
+        </div>
+        <div ref="queueList" class="track-scroll">
           <template v-if="activeIndex>=0 && queue.length>1">
-            <div v-for="{entry,index} in nearby" :key="queueKey(entry)" class="row queue-item">
-              <button class="spacer" data-testid="queue-entry" :aria-pressed="index===activeIndex" :title="entry.name" @click="index!==activeIndex && step(index-activeIndex)">
+            <small v-if="!page.count" data-testid="queue-empty">{{t('emptyQueueSearch')}}</small>
+            <div v-for="{entry,index,position} in page.rows" :key="queueKey(entry)" class="row queue-item">
+              <button class="spacer" data-testid="queue-entry" :data-position="position" :aria-pressed="index===activeIndex" :title="entry.name" @keydown="navigateQueue($event,position)" @click="index!==activeIndex && step(index-activeIndex)">
                 <span class="cut">{{entry.name}}</span>
               </button>
               <div v-if="index!==activeIndex" class="row queue-actions">
                 <template v-if="!queueFilter.trim()">
-                  <button :disabled="!index" :aria-label="t('moveUp')" data-testid="queue-up" @click="changeQueue(index,-1)"><ChevronUp/></button>
-                  <button :disabled="index===queue.length-1" :aria-label="t('moveDown')" data-testid="queue-down" @click="changeQueue(index,1)"><ChevronDown/></button>
+                  <button :disabled="!index" :aria-label="t('moveUp')" :title="t('moveUp')" data-testid="queue-up" @click="changeQueue(index,-1,position)"><ChevronUp/></button>
+                  <button :disabled="index===queue.length-1" :aria-label="t('moveDown')" :title="t('moveDown')" data-testid="queue-down" @click="changeQueue(index,1,position)"><ChevronDown/></button>
                 </template>
-                <button :aria-label="t('unqueue')" data-testid="queue-remove" @click="changeQueue(index,0)"><Minus/></button>
+                <button :aria-label="t('unqueue')" :title="t('unqueue')" data-testid="queue-remove" @click="changeQueue(index,0,position)"><Minus/></button>
               </div>
             </div>
           </template>
+          <button data-testid="bookmark-add" :disabled="!canBookmark" :title="t('addBookmark')+' · '+shortcuts.addBookmark" @click="updateBookmark()">
+            <BookmarkPlus/>{{t(bookmarked?'bookmarked':bookmarksFull?'bookmarksFull':'addBookmark')}}
+            <time class="bookmark-time">{{clock(currentPosition)}}</time>
+          </button>
+          <small v-if="bookmarkFailed" role="alert">{{t('bookmarkFailed')}}</small>
+          <div v-if="bookmarks.length" class="bookmark-list">
+            <div v-for="time in bookmarks" :key="time" class="row bookmark">
+              <button data-testid="bookmark-jump" :disabled="!canSeek" :title="t('jumpBookmark',{time:clock(time)})" @click="jumpBookmark(time)">
+                <Bookmark/><time>{{clock(time)}}</time>
+              </button>
+              <button data-testid="bookmark-remove" :aria-label="t('removeBookmark',{time:clock(time)})" :title="t('removeBookmark',{time:clock(time)})" @click="updateBookmark(time)"><X/></button>
+            </div>
+          </div>
           <small v-if="chapters.length">{{t('chapters')}}</small>
           <button v-for="(chapter,index) in chapters" :key="index" data-testid="chapter" :aria-pressed="index===activeChapter" @click="jumpChapter(index)">
             <time>{{clock(chapter.time)}}</time><span class="cut">{{chapter.title||t('chapter',{number:index+1})}}</span>
@@ -2353,7 +2516,7 @@ onBeforeUnmount(()=>{
             <button class="spacer" data-testid="loop-range" :disabled="!ready || looping || !!resumeAt" :aria-pressed="loopStart!==undefined" @click="markLoop()">
               <Repeat/>{{t(loopStart===undefined?'markA':loopEnd===undefined?'markB':'clearLoop')}}
               <time v-if="loopStart!==undefined">{{clock(loopStart)}}{{loopEnd===undefined?'':' – '+clock(loopEnd)}}</time>
-              <kbd v-else>L</kbd>
+              <kbd v-else>{{shortcuts['settings.loop']}}</kbd>
             </button>
             <button v-if="loopStart!==undefined && loopEnd===undefined" :aria-label="t('clearLoop')" @click="markLoop(true)"><X/></button>
           </div>
@@ -2408,11 +2571,12 @@ onBeforeUnmount(()=>{
             <ChoiceMenu v-if="renditions.length || rendition" test-id="quality" :options="qualityOptions" :model-value="automaticQuality?'auto':rendition?profileId(rendition):'direct'" :label="t('quality')+' · '+t('bitrate')" @update:model-value="chooseQuality" @opened="menuOpen=$event">
               <span class="spacer">{{t('quality')}}</span>
             </ChoiceMenu>
-            <div v-else class="row direct-quality" :data-tip="qualityStatus==='unavailable'?t('qualityUnavailable'):undefined">
+            <div v-else class="row direct-quality" data-testid="direct-quality" :data-state="qualityStatus" :data-tip="qualityStatus==='unavailable'?t('qualityUnavailable'):undefined">
               <span class="spacer">{{t('quality')}}</span><span>{{t('directQuality')}}</span>
             </div>
             <small data-testid="quality-current">{{currentQuality}}</small>
             <small v-if="qualityStatus==='denied'" role="status" data-testid="quality-denied">{{t('qualityDenied')}}</small>
+            <small v-if="qualityStatus==='incompatible'" role="status" data-testid="quality-incompatible">{{t('qualityIncompatible')}}</small>
             <small v-if="qualityStatus==='rejected'" role="status" data-testid="quality-rejected">{{t('qualityRejected')}}</small>
             <small v-if="qualityStatus==='switching'" role="status">{{t('loading')}}</small>
             <ChoiceMenu v-if="versions.length>1" test-id="versions" :options="versionOptions" :model-value="version" :label="t('version')" @update:model-value="switchVersion" @opened="menuOpen=$event">
@@ -2441,30 +2605,43 @@ onBeforeUnmount(()=>{
             <div class="panel-head">
               <button data-testid="style-back" :aria-label="t('goBack')" @click="styling=false"><ArrowLeft/></button>
               <strong class="spacer">{{t('subStyle')}}</strong>
+              <button data-testid="sub-reset" :aria-label="t('resetSub')" :disabled="(!!bitmapSub || subPreset==='standard') && scale===1 && subPosition===100 && !state?.subDelay" @click="resetSubtitles"><RotateCcw/></button>
               <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
             </div>
-            <div class="style-pane panel-scroll">
-              <div class="row">
-                <span class="spacer">{{t('subPreset')}}</span>
-                <ChoiceMenu test-id="sub-preset" :label="t('subPreset')" :model-value="subPreset" :options="presetOptions" @opened="menuOpen=$event" @update:model-value="adjust('subPreset',$event)"/>
+            <div class="style-pane panel-scroll subtitle-style">
+              <div v-if="!bitmapSub" class="sub-samples" data-testid="sub-preset" :data-value="subPreset" role="group" :aria-label="t('subPreset')">
+                <button v-for="option in presetOptions" :key="option.value" :data-testid="'sub-preset-'+option.value" :class="option.value"
+                  :aria-pressed="subPreset===option.value" @click="adjust('subPreset',option.value)">
+                  <span aria-hidden="true">Aa</span>
+                  {{option.label}}
+                </button>
               </div>
-              <div class="row">
-                <label class="spacer" for="offset">{{t('delay')}}</label>
-                <button data-testid="delay-minus" :aria-label="t('earlierSub')" @click="adjustDelay((state?.subDelay??0)-0.1)">−</button>
-                <input id="offset" data-testid="delay" type="number" min="-60" max="60" step="0.1" :value="state?.subDelay" @change="adjustDelay(value($event))"/>
-                <button data-testid="delay-plus" :aria-label="t('laterSub')" @click="adjustDelay((state?.subDelay??0)+0.1)">+</button>
+              <label class="sub-slider">{{t(bitmapSub?'subZoom':'subSize')}}
+                <input data-testid="sub-scale" type="range" min="0.5" max="2.5" step="0.1" :style="{'--fill':(scale-0.5)*50+'%'}" v-model.number="scale" @input="action('scale',value($event))"/>
+                <span>{{scale.toFixed(1)}}×</span>
+              </label>
+              <label class="sub-slider">{{t('subPlacement')}}
+                <input data-testid="sub-position" type="range" min="0" max="100" :style="{'--fill':subPosition+'%'}" v-model.number="subPosition" @input="action('subPosition',value($event))"/>
+                <span>{{subPosition}}%</span>
+              </label>
+              <div class="sub-timing">
+                <button data-testid="delay-minus" :aria-label="t('earlierSub')" @click="adjustDelay((state?.subDelay??0)-0.1)"><ArrowLeft/>{{t('subEarlier')}}</button>
+                <label>
+                  <input data-testid="delay" :aria-label="t('delay')" type="number" min="-60" max="60" step="0.1" :value="(state?.subDelay??0).toFixed(1)" @change="adjustDelay(value($event))"/>
+                  {{t('secondUnit')}}
+                </label>
+                <button data-testid="delay-plus" :aria-label="t('laterSub')" @click="adjustDelay((state?.subDelay??0)+0.1)">{{t('subLater')}}<ArrowRight/></button>
               </div>
-              <div v-if="selectedSub" class="row line-jump">
+              <div v-if="selectedSub" class="line-jump">
                 <button data-testid="previous-line" @click="jumpLine(false)"><SkipBack/>{{t('previousLine')}}</button>
                 <button data-testid="next-line" @click="jumpLine(true)">{{t('nextLine')}}<SkipForward/></button>
               </div>
-              <label class="row">{{t('scale')}}<input data-testid="sub-scale" type="range" min="0.5" max="2.5" step="0.1" :style="{'--fill':(scale-0.5)*50+'%'}" v-model.number="scale" @change="action('scale',value($event))"/>{{scale.toFixed(1)}}×</label>
-              <label class="row">{{t('subPosition')}}<input data-testid="sub-position" type="range" min="0" max="100" :style="{'--fill':subPosition+'%'}" v-model.number="subPosition" @change="action('subPosition',value($event))"/>{{subPosition}}%</label>
-              <button data-testid="sub-reset" @click="resetSubtitles"><RotateCcw/>{{t('resetSub')}}</button>
-              <div v-if="displayedSub && secondaryOptions.length>1" class="row">
+              <div v-if="displayedSub && secondaryOptions.length>1" class="row second-track">
                 <small class="spacer">{{t('secondSub')}}</small>
-                <ChoiceMenu test-id="secondary-sub" :label="t('secondSub')" :model-value="String(state?.secondarySubtitle||0)" :options="secondaryOptions" @opened="menuOpen=$event" @update:model-value="chooseSecondary(Number($event))"/>
+                <ChoiceMenu test-id="secondary-sub" :label="t('secondSub')" :model-value="secondaryValue" :options="secondaryOptions" @opened="menuOpen=$event" @update:model-value="chooseSecondary"/>
               </div>
+              <small v-if="applying" role="status">{{t('loading')}}</small>
+              <small v-else-if="sourceError && displayedSub" role="status">{{t('subtitleUnavailable')}}</small>
             </div>
           </div>
           <div v-else-if="editingDefaults" class="track-root">
@@ -2487,11 +2664,9 @@ onBeforeUnmount(()=>{
           <TabsRoot v-else v-model="tab" class="track-root">
             <div class="panel-head">
               <TabsList class="track-tabs" :aria-label="t('trackSettings')">
-                <TabsIndicator class="indicator">
-                  <LiquidGlass class="lens" :radius="11" :depth="8" :strength="6" :resolution="160" :specular=".4" :shadow="false"/>
-                </TabsIndicator>
-                <TabsTrigger value="audio" data-testid="audio-tab"><AudioLines/>{{t('audio')}}</TabsTrigger>
-                <TabsTrigger value="subtitle" data-testid="subtitle-tab"><Captions/>{{t('subtitle')}}</TabsTrigger>
+                <TabsIndicator class="indicator"/>
+                <TabsTrigger value="audio" data-testid="audio-tab">{{t('audio')}}</TabsTrigger>
+                <TabsTrigger value="subtitle" data-testid="subtitle-tab">{{t('subtitle')}}</TabsTrigger>
               </TabsList>
               <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
             </div>
@@ -2520,21 +2695,25 @@ onBeforeUnmount(()=>{
             <TabsContent value="subtitle" class="track-entries">
               <div class="track-scroll">
               <button v-if="subtitles.length" data-testid="subtitle-0" :aria-pressed="!displayedSub" @click="chooseSubtitle(0)"><span class="spacer">{{t('off')}}</span><Check v-if="!displayedSub"/></button>
-              <button v-for="track in visibleSubs" :key="track.id" :data-testid="'subtitle-'+track.id" :aria-pressed="displayedSub===track.id" @click="chooseSubtitle(track.id)">
-                <span class="cut spacer">{{trackLabel(track,t('subtitle')+' '+track.id)}}</span><small v-if="track.title && trackLanguage(track,names)!==trackLabel(track,'')">{{trackLanguage(track,names)}}</small><Check v-if="displayedSub===track.id"/>
+              <button v-for="{track,title,format} in subtitleEntries" :key="track.id" :data-testid="'subtitle-'+track.id" :aria-pressed="displayedSub===track.id" @click="chooseSubtitle(track.id)">
+                <span class="cut spacer">{{title||t('subtitle')+' '+track.id}}</span>
+                <small v-if="track.forced">{{t('forcedSub')}}</small>
+                <small v-else-if="format">{{format}}</small>
+                <Check v-if="displayedSub===track.id"/>
               </button>
               <small v-if="matching">{{t('matchingSubs')}}</small>
               <small v-if="checkingSource">{{t('loading')}}</small>
               <small v-if="sourceError">{{t('subtitleUnavailable')}}</small>
+              <small v-if="!subtitles.length && !serverSubs.length && !matching && !checkingSource && !sourceError">{{t('noTracks')}}</small>
               <button v-for="(track,index) in serverSubs" :key="'source:'+index" :data-testid="'server-subs-'+index" :disabled="applying" :aria-pressed="mountedSubs[index]===displayedSub" @click="applySource(index)">
                 <span class="cut spacer">{{trackLabel(track,t('subtitle')+' '+(index+1))}}</span><small>{{t('sourceSubtitles')}}</small><Check v-if="mountedSubs[index]===displayedSub"/>
               </button>
               </div>
               <div class="track-actions">
-                <button data-testid="find-subs" :title="t('subNotice')" @click="online=true"><Search/><span class="spacer">{{t('findSubs')}}</span><ChevronRight/></button>
-                <button @click="attach"><FilePlus2/>{{t('subFile')}}</button>
-                <button data-testid="sub-style" @click="styling=true"><SlidersHorizontal/><span class="spacer">{{t('subStyle')}}</span><ChevronRight/></button>
-                <button data-testid="playback-defaults" @click="editingDefaults=true"><History/><span class="spacer">{{t('playbackDefaults')}}</span><ChevronRight/></button>
+                <button data-testid="find-subs" :data-tip="t('subNotice')" @click="online=true"><Search/>{{t('findSubs')}}</button>
+                <button data-testid="sub-file" :aria-label="t('subFile')" @click="attach"><FilePlus2/></button>
+                <button data-testid="sub-style" :aria-label="t('subStyle')" @click="styling=true"><SlidersHorizontal/></button>
+                <button data-testid="playback-defaults" :aria-label="t('playbackDefaults')" @click="editingDefaults=true"><Settings/></button>
               </div>
             </TabsContent>
           </TabsRoot>
@@ -2549,6 +2728,7 @@ onBeforeUnmount(()=>{
         <time v-if="mini">{{clock(currentPosition)}}</time>
         <div class="seek-track">
         <span v-for="tick in chapterTicks" :key="tick" class="chapter-mark" :style="{left:tick}"></span>
+        <span v-for="time in bookmarks" :key="'bookmark-'+time" class="bookmark-mark" :style="{left:100*time/timelineDuration+'%'}" aria-hidden="true"></span>
         <span v-if="dragStart!==undefined" class="drag-origin" :style="{left:100*dragStart/(timelineDuration||1)+'%'}"></span>
         <output v-if="previewTime!==undefined" :style="{'--position':100*previewTime/(timelineDuration||1)+'%'}">
           <span v-if="!mini && (previewPending || previewFrame)" class="preview-picture" :aria-busy="previewPending">
@@ -2633,6 +2813,4 @@ onBeforeUnmount(()=>{
 .sound-delay { gap: 3px; font-size: 13px }
 .sound-delay input { width: 44px; border: 0; background: #ffffff0c; border-radius: 10px; text-align: center; padding: 6px; font-variant-numeric: tabular-nums }
 .sound-delay input::-webkit-inner-spin-button { appearance: none }
-.line-jump button { flex: 1; font-size: 13px; background: #ffffff0c }
-.line-jump svg { width: 15px; height: 15px }
 </style>

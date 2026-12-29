@@ -2,6 +2,7 @@
 
 #[cfg(all(test, windows))]
 mod fn_progress_test;
+mod pgs;
 mod preview;
 mod progress;
 mod subtitle_choice;
@@ -105,11 +106,13 @@ struct Session {
     preview: preview::Reader,
     sidecars: Vec<Sidecar>,
     online: HashMap<PublicProvider, PublicSearch>,
-    version: Option<String>,
+    version: Option<Version>,
     remote: Vec<RemoteSubtitle>,
     remote_revision: u64,
     files: HashMap<usize, (i32, tempfile::NamedTempFile)>,
     external: HashMap<PathBuf, i32>,
+    bitmap_files: Vec<tempfile::NamedTempFile>,
+    pending_bitmap: Vec<(PathBuf, tempfile::NamedTempFile)>,
     subtitle_choice: subtitle_choice::SubtitleChoice,
 }
 
@@ -875,7 +878,7 @@ async fn play(
             if previous != state.generation.load(Ordering::SeqCst)
                 || session.owner != id
                 || session.media_key != key
-                || session.version != version
+                || session.version.as_ref().map(|entry| &entry.id) != version.as_ref()
             {
                 return Err("cancelled".into());
             }
@@ -923,18 +926,30 @@ async fn play(
             Target::File(key.clone())
         }
     };
-    let (path, relay, sidecars, versions) = match target {
-        Target::File(path) => (path, None, Vec::new(), Vec::new()),
+    let (path, relay, sidecars, versions, pending_bitmap) = match target {
+        Target::File(path) => {
+            let movie = PathBuf::from(&path);
+            let pending = tokio::task::spawn_blocking(move || pgs::siblings(&movie))
+                .await
+                .unwrap_or_default();
+            (path, None, Vec::new(), Vec::new(), pending)
+        }
         Target::Network(request, sidecars, versions) => {
             if let Some(stream) = &transcode {
-                (stream.address.clone(), None, sidecars, versions)
+                (stream.address.clone(), None, sidecars, versions, Vec::new())
             } else {
                 let relay = if prefetched {
                     Relay::with_opening(*request, opening).await?
                 } else {
                     Relay::start(*request).await?
                 };
-                (relay.address.clone(), Some(relay), sidecars, versions)
+                (
+                    relay.address.clone(),
+                    Some(relay),
+                    sidecars,
+                    versions,
+                    Vec::new(),
+                )
             }
         }
     };
@@ -949,6 +964,7 @@ async fn play(
     let network = relay.is_some() || transcode.is_some();
     player.buffer_limit(buffer_mib.filter(|_| network))?;
     player.open_with_pause(&path, hold.unwrap_or_default())?;
+    session.pending_bitmap = pending_bitmap;
     session.relay = relay;
     let transcoding = transcode.is_some();
     session.transcode = transcode;
@@ -956,10 +972,7 @@ async fn play(
         session.tracker = state.reports.track(owner, &key, &versions, transcoding);
     }
     session.owner = id;
-    session.version = versions
-        .iter()
-        .find(|entry| entry.active)
-        .map(|entry| entry.id.clone());
+    session.version = versions.iter().find(|entry| entry.active).cloned();
     session.preview = preview::Reader::new(path);
     session.media_key = key;
     session.sidecars = sidecars;
@@ -967,8 +980,8 @@ async fn play(
 }
 
 /// 画质请求只使用当前会话的来源与媒体标识，不接受前端指定的地址。
-fn quality_context(state: &Desktop, generation: u64) -> Result<(Source, String, String)> {
-    let (owner, key) = {
+fn quality_context(state: &Desktop, generation: u64) -> Result<(Source, String, String, Version)> {
+    let (owner, key, version) = {
         let session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
             return Err("cancelled".into());
@@ -976,10 +989,11 @@ fn quality_context(state: &Desktop, generation: u64) -> Result<(Source, String, 
         (
             session.owner.clone().ok_or("missing")?,
             session.media_key.clone(),
+            session.version.clone().ok_or("missing")?,
         )
     };
     let (source, secret) = state.catalog.get(&owner)?;
-    Ok((source, secret, key))
+    Ok((source, secret, key, version))
 }
 
 /// 切档前先取得并校验清单；协商失败不停止原播放，也不结束进度会话。
@@ -991,22 +1005,18 @@ async fn prepare_quality(
     stereo: bool,
     sdr: bool,
 ) -> Result<()> {
-    let (source, secret, key) = quality_context(&state, generation)?;
+    let (source, secret, key, version) = quality_context(&state, generation)?;
     if source.kind != Kind::Fn {
         return Err("invalid".into());
     }
-    let version = {
-        let session = state.session.lock().map_err(|_| "storage")?;
-        if generation != state.generation.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        session.version.clone().ok_or("missing")?
-    };
-    let target = source.resolve(&secret, &key, Some(&version)).await?;
-    if !matches!(&target, Target::Network(_, _, versions) if versions.iter().any(|entry|entry.active && entry.id==version))
-    {
+    let target = source.resolve(&secret, &key, Some(&version.id)).await?;
+    let Target::Network(_, _, versions) = &target else {
         return Err("missing".into());
-    }
+    };
+    let refreshed = versions
+        .iter()
+        .find(|entry| entry.active)
+        .ok_or("missing")?;
     let (current, seconds, output) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
@@ -1025,12 +1035,21 @@ async fn prepare_quality(
             output,
         )
     };
-    let stream = match current {
-        Some(active) => {
-            fn_quality::change(&source, &secret, &key, &active, &quality, seconds).await?
-        }
-        None => fn_quality::start(&source, &secret, &key, &quality, seconds, &output).await?,
-    };
+    let stream = fn_quality::prepare(
+        &source,
+        &secret,
+        &key,
+        fn_quality::Selection {
+            previous: &version,
+            refreshed,
+            current: current.as_ref(),
+            quality: &quality,
+            seconds,
+            output: &output,
+        },
+    )
+    .await
+    .inspect_err(|error| quality_warning("prepare", error))?;
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("cancelled".into());
@@ -1042,12 +1061,30 @@ async fn prepare_quality(
 /// 只查询当前媒体的清晰度和目标码率，旧会话的结果不进入新面板。
 #[tauri::command]
 async fn quality_choices(state: State<'_, Desktop>, generation: u64) -> Result<Vec<Quality>> {
-    let (source, secret, key) = quality_context(&state, generation)?;
-    let choices = fn_quality::choices(&source, &secret, &key).await?;
+    let (source, secret, key, version) = quality_context(&state, generation)?;
+    let choices = fn_quality::version_choices(&source, &secret, &key, &version)
+        .await
+        .inspect_err(|error| quality_warning("choices", error))?;
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
     Ok(choices)
+}
+
+/// 画质失败只记录阶段和固定原因，不输出服务地址、影片信息或响应正文。
+fn quality_warning(stage: &'static str, error: &str) {
+    let reason = match error {
+        "cancelled" => return,
+        "qualityIncompatible" => "Incompatible",
+        "qualityAuthorization" => "Denied",
+        "qualityUnavailable" => "Unavailable",
+        "qualityRejected" => "Rejected",
+        "qualityRollback" => "Rollback",
+        "network" => "Network",
+        "track" => "Track",
+        _ => "Protocol",
+    };
+    log::warn!(target: "waveflow::quality", "quality_failed {stage} {reason}");
 }
 
 /// 片段查询绑定当前播放会话；切片后拒绝返回旧时间轴。
@@ -1111,7 +1148,9 @@ async fn source_subtitle_apply(
     generation: u64,
     index: usize,
     automatic: bool,
+    secondary: Option<bool>,
 ) -> Result<i32> {
+    let secondary = secondary.unwrap_or_default();
     let (owner, sidecar, choice) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
@@ -1120,11 +1159,12 @@ async fn source_subtitle_apply(
         let sidecar = session.sidecars.get(index).ok_or("invalid")?.clone();
         let choice = session.subtitle_choice.begin(automatic)?;
         if let Some(&(track, _)) = session.files.get(&index) {
-            session
-                .player
-                .as_mut()
-                .ok_or("playback")?
-                .control(Control::Subtitle(track))?;
+            let action = if secondary {
+                Control::SecondarySubtitle(track)
+            } else {
+                Control::Subtitle(track)
+            };
+            session.player.as_mut().ok_or("playback")?.control(action)?;
             return Ok(track);
         }
         (session.owner.clone().ok_or("missing")?, sidecar, choice)
@@ -1137,11 +1177,13 @@ async fn source_subtitle_apply(
     {
         return Err("cancelled".into());
     }
-    let track = session.player.as_mut().ok_or("playback")?.attach_named(
-        file.path().to_str().ok_or("storage")?,
-        &sidecar.title,
-        &sidecar.lang,
-    )?;
+    let player = session.player.as_mut().ok_or("playback")?;
+    let path = file.path().to_str().ok_or("storage")?;
+    let track = if secondary {
+        player.attach_secondary(path, &sidecar.title, &sidecar.lang)?
+    } else {
+        player.attach_named(path, &sidecar.title, &sidecar.lang)?
+    };
     session.files.insert(index, (track, file));
     Ok(track)
 }
@@ -1163,7 +1205,7 @@ async fn remote_subtitles(
         (
             session.owner.clone().ok_or("missing")?,
             session.media_key.clone(),
-            session.version.clone().ok_or("missing")?,
+            session.version.as_ref().ok_or("missing")?.id.clone(),
             session.remote_revision,
         )
     };
@@ -1473,6 +1515,9 @@ async fn control(
     if matches!(action, Control::Subtitle(_)) {
         session.subtitle_choice.begin(restore == Some(true))?;
     }
+    if matches!(action, Control::SecondarySubtitle(_)) {
+        session.subtitle_choice.cancel_pending();
+    }
     session.player.as_mut().ok_or("playback")?.control(action)?;
     Ok(None)
 }
@@ -1497,16 +1542,41 @@ async fn attach(
     {
         return Err("invalid".into());
     }
-    let mut session = state.session.lock().map_err(|_| "storage")?;
-    if generation.is_some_and(|id| id != state.generation.load(Ordering::SeqCst)) {
-        return Err("cancelled".into());
-    }
     let name = file
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("invalid")?;
-    session.subtitle_choice.begin(restore == Some(true))?;
-    session.select_file(file, name)
+    let (revision, choice) = {
+        let mut session = state.session.lock().map_err(|_| "storage")?;
+        let revision = state.generation.load(Ordering::SeqCst);
+        if generation.is_some_and(|id| id != revision) {
+            return Err("cancelled".into());
+        }
+        let choice = session.subtitle_choice.begin(restore == Some(true))?;
+        if ext != "sup" || session.external.contains_key(file) {
+            return session.select_file(file, name);
+        }
+        (revision, choice)
+    };
+    let original = file.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || pgs::prepare(&original))
+        .await
+        .map_err(|_| "storage")?;
+    let mut session = state.session.lock().map_err(|_| "storage")?;
+    if revision != state.generation.load(Ordering::SeqCst)
+        || !session.subtitle_choice.current(choice)
+    {
+        return Err("cancelled".into());
+    }
+    let Ok(indexed) = prepared else {
+        return session.select_file(file, name);
+    };
+    let Ok(track) = session.select_file(indexed.path(), name) else {
+        return session.select_file(file, name);
+    };
+    session.external.insert(file.to_owned(), track);
+    session.bitmap_files.push(indexed);
+    Ok(track)
 }
 
 /// 章节仅在当前代次准备好后读取，不缓存上一部影片的目录。
@@ -1547,15 +1617,30 @@ async fn snapshot(
     let mut status = session
         .player
         .as_mut()
-        .map(|player| {
-            let mut status = player.snapshot();
-            if details == Some(true) && status.loaded {
-                status.signal = Some(player.signal());
-            }
-            status
-        })
+        .map(Player::snapshot)
         .unwrap_or_default();
+    if status.loaded && !session.pending_bitmap.is_empty() {
+        for (original, indexed) in std::mem::take(&mut session.pending_bitmap) {
+            let player = session.player.as_mut().ok_or("playback")?;
+            if let Ok(id) = player.index_sidecar(&original, indexed.path()) {
+                session.external.insert(original, id);
+                session.bitmap_files.push(indexed);
+            }
+        }
+        status = session.player.as_mut().ok_or("playback")?.snapshot();
+    }
+    if details == Some(true) && status.loaded {
+        status.signal = session.player.as_ref().map(Player::signal);
+    }
     status.network = session.relay.is_some() || session.transcode.is_some();
+    if session
+        .transcode
+        .as_ref()
+        .is_some_and(|stream| stream.exceeds_profile(&status))
+    {
+        status.failed = true;
+        return Ok(status);
+    }
     if session.relay.as_ref().is_some_and(Relay::stale_opening) {
         status.stale_opening = true;
         return Ok(status);
@@ -1594,7 +1679,8 @@ fn local_logger(dir: &Path) -> Option<LoggerHandle> {
     let file = FileSpec::default()
         .directory(dir.join("logs"))
         .basename("waveflow");
-    Logger::try_with_str("off,waveflow::progress=warn,waveflow::background=warn")
+    let filter = "off,waveflow::progress=warn,waveflow::background=warn,waveflow::quality=warn";
+    Logger::try_with_str(filter)
         .ok()?
         .log_to_file(file)
         .append()

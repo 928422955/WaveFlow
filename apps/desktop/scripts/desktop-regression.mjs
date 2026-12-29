@@ -9,6 +9,7 @@ env.WAVEFLOW_TEST_PORT='1431'
 env.TAURI_CONFIG=JSON.stringify({build:{devUrl:'http://127.0.0.1:'+env.WAVEFLOW_TEST_PORT}})
 const smokeP0=[
   ['dual-ass',{WAVEFLOW_DUAL_ASS:'1'}],
+  ['bitmap-subs',{WAVEFLOW_SUB_BITMAP:'1'}],
   ['subtitle-editions',{WAVEFLOW_SUB_EDITIONS:'1'}],
   ['progress',{WAVEFLOW_SHELF_SYNC:'1'}],
   ['replay',{WAVEFLOW_SHELF_SYNC:'replay'}],
@@ -16,6 +17,8 @@ const smokeP0=[
   ['full',{}]
 ]
 const smokeP1=[
+  ['long-queue',{WAVEFLOW_LONG_QUEUE:'1'}],
+  ['bookmarks',{WAVEFLOW_BOOKMARKS:'1'}],
   ['settings',{WAVEFLOW_SETTINGS:'1'}],
   ['specials',{WAVEFLOW_MOVIE_GROUPS:'special'}],
   ['limited',{WAVEFLOW_BENCH_NEXT:'limited'}],
@@ -26,6 +29,8 @@ const smokeP1=[
 const p0=[
   ...smokeP0,
   ['quality',{WAVEFLOW_QUALITY:'1'}],
+  ['quality-hd',{WAVEFLOW_QUALITY:'1',WAVEFLOW_QUALITY_HD:'1'}],
+  ['fn-hls',{WAVEFLOW_QUALITY:'1',WAVEFLOW_FN_HLS:'1'}],
   ['reopen',{WAVEFLOW_REOPEN:'1'}],
   ['long-pause',{WAVEFLOW_NETWORK_ROUNDS:'6',WAVEFLOW_LONG_PAUSE:'1'}],
   ['network-cuts',{WAVEFLOW_NETWORK_ROUNDS:'12',WAVEFLOW_NETWORK_CUTS:'3'}],

@@ -1,6 +1,45 @@
 import type { Selection } from './domain'
 
 export type QueueEdit={ order:string[], removed:Set<string> }
+export type Removal={key:string,index:number}
+export const queuePageSize=20
+
+/** 只在队列或搜索词变化时重算命中下标，翻页和键盘移动复用结果。 */
+export function queueMatches(queue:Selection[],filter:string) {
+  const query=filter.trim().toLocaleLowerCase()
+  if (!query) {
+    return
+  }
+  const matches:number[]=[]
+  for (const [index,entry] of queue.entries()) {
+    if (entry.name.toLocaleLowerCase().includes(query)) {
+      matches.push(index)
+    }
+  }
+  return matches
+}
+
+/** 只为可见页生成行，过滤时保留原队列下标用于播放与移除。 */
+export function queuePage(queue:Selection[],matches:number[]|undefined,cursor:number) {
+  const count=matches?.length??queue.length
+  const start=Math.floor(Math.max(0,Math.min(cursor,count-1))/queuePageSize)*queuePageSize
+  const rows=[]
+  for (let position=start;position<Math.min(start+queuePageSize,count);position++) {
+    const index=matches?.[position]??position
+    rows.push({entry:queue[index],index,position})
+  }
+  return {rows,start,count}
+}
+
+/** 按原位置恢复单项，保留其他移除、后续调序与新追加的集数。 */
+export function restoreQueue(queue:Selection[],edit:QueueEdit,removal:Removal):QueueEdit {
+  const removed=new Set(edit.removed)
+  const order=queue.map(queueKey)
+  if (removed.delete(removal.key)) {
+    order.splice(removal.index,0,removal.key)
+  }
+  return {order,removed}
+}
 
 /** 各媒体服务器的内部文件编号可能相同，队列按来源隔离。 */
 export function queueKey(entry:Selection) {

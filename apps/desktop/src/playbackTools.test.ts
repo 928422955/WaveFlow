@@ -1,7 +1,28 @@
 import { expect, it } from 'vitest'
-import { editQueue, orderedQueue, sleepElapsed } from './playbackTools'
+import { editQueue, orderedQueue, queueKey, queueMatches, queuePage, restoreQueue, sleepElapsed } from './playbackTools'
 
 const items=['one','two','three','four'].map(key=>({key,name:key,id:null}))
+
+it('长队列的末页、过滤后的原始下标和空结果都能正确定位',()=>{
+  const queue=Array.from({length:245},(_,index)=>({key:String(index),name:index%2?'Film':'Other',id:null}))
+  const last=queuePage(queue,queueMatches(queue,' FILM '),200)
+  expect(last.count).toBe(122)
+  expect(last.rows.map(row=>row.index)).toEqual([241,243])
+  expect(queuePage(queue,queueMatches(queue,''),244).rows.at(-1)?.entry).toBe(queue[244])
+  expect(queuePage(queue,queueMatches(queue,'none'),200)).toEqual({count:0,start:0,rows:[]})
+})
+
+it('撤销移除保留后续调序与新加入的剧集，重复撤销不复制条目',()=>{
+  const edit=editQueue(items,undefined,1,0,0)!
+  const after=orderedQueue(items,edit)
+  const moved=editQueue(after,edit.removed,2,-1,0)!
+  const expanded=[...items,{key:'next',name:'next',id:null}]
+  const removal={key:queueKey(items[1]),index:1}
+  const restored=restoreQueue(orderedQueue(expanded,moved),moved,removal)
+  const result=orderedQueue(expanded,restored)
+  expect(result.map(entry=>entry.key)).toEqual(['one','two','four','three','next'])
+  expect(restoreQueue(result,restored,removal)).toEqual(restored)
+})
 
 it('会话内移动和移除后仍可追加下一季，不修改原片库',()=>{
   const queue=items.slice(0,3)

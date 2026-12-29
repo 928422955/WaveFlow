@@ -11,6 +11,18 @@ export interface Source {
   kind:SourceKind
   endpoint:string
 }
+
+/** 本地来源显示目录，网络来源只显示主机和端口，不带账号和请求参数。 */
+export function sourceLocation(source:Pick<Source,'kind'|'endpoint'>) {
+  if (source.kind==='local') {
+    return source.endpoint
+  }
+  try {
+    return new URL(source.endpoint).host
+  } catch {
+    return ''
+  }
+}
 export interface Credit {
   name:string
   role:string
@@ -98,6 +110,21 @@ export interface CachedSubtitle {
   name:string
 }
 
+/** 服务器可能重排字幕；仅恢复唯一匹配的名称、语言及强制标记。 */
+export function savedSidecar(entries:SourceSubtitle[],saved:string|null) {
+  if (!saved) {
+    return
+  }
+  try {
+    const wanted=JSON.parse(saved) as SourceSubtitle
+    const matches=entries.flatMap((entry,index)=>
+      entry.title===wanted.title && entry.lang===wanted.lang && entry.forced===wanted.forced?[index]:[])
+    return matches.length===1?matches[0]:undefined
+  } catch {
+    return
+  }
+}
+
 /** 复用内嵌轨的语言偏好，显式关闭时不自动选择远端字幕。 */
 export function preferredSidecar(entries:SourceSubtitle[],saved:string|null,tracks:Track[],language='zh') {
   if (language==='off' || preferredSubtitle(tracks,language) || savedSubtitle(tracks,saved)!==undefined) {
@@ -119,7 +146,6 @@ export interface Snapshot {
     audioRate:number|null
     cacheEnd:number|null
     cacheSeconds:number|null
-    cacheIdle:boolean
     network:boolean
     transcoding:boolean
     fps:number|null
@@ -300,12 +326,78 @@ export function languageName(code:string,names:Intl.DisplayNames) {
   return names.of([languageAliases[base]??base,...area].join('-'))??code
 }
 
-/** 识别只有地区名称的常见葡语轨道，其余自定义标题保留原样。 */
+/** 封装常把粤语和简繁字幕都标成 zh，优先读取标题里的明确标记。 */
+function chineseVariant(track:SourceSubtitle) {
+  const title=track.title
+  if (/\bcantonese\b|粤语|粵語|广东话|廣東話/i.test(title)) {
+    return 'yue'
+  }
+  if (/\b(?:simplified|chs|hans)\b|简体|簡體/i.test(title)) {
+    return 'zh-Hans'
+  }
+  if (/\b(?:traditional|cht|hant)\b|繁体|繁體/i.test(title)) {
+    return 'zh-Hant'
+  }
+  const code=track.lang.toLowerCase().replaceAll('_','-')
+  if (/^(?:chs|zh-(?:hans|cn|sg))\b/.test(code)) {
+    return 'zh-Hans'
+  }
+  if (/^(?:cht|zht|zh-(?:hant|tw|hk|mo))\b/.test(code)) {
+    return 'zh-Hant'
+  }
+  return undefined
+}
+
+/** 将轨道语言和地区标记转换为当前界面的语言名。 */
 export function trackLanguage(track:SourceSubtitle,names:Intl.DisplayNames) {
+  const variant=chineseVariant(track)
+  if (variant && matchesLanguage(track,'zh')) {
+    return names.of(variant)??track.title
+  }
   if (/^(?:por|pt)(?:[-_]br)?$/i.test(track.lang) && /^(?:brazilian(?: portuguese)?|portuguese \(brazil\))$/i.test(track.title.trim())) {
     return names.of('pt-BR')??track.title
   }
   return languageName(track.lang,names)
+}
+
+/** 只替换纯语言标题，带字幕组、版本或评论信息的原名保留。 */
+export function trackTitle(track:SourceSubtitle,names:Intl.DisplayNames) {
+  const title=track.title.trim()
+  const language=trackLanguage(track,names)
+  if (!title || title.toLowerCase()===track.lang.toLowerCase()) {
+    return language
+  }
+  const simple=title.replace(/[()（）]/g,' ').replace(/\s+/g,' ').trim()
+  if (language && /^(?:cantonese|(?:chinese|mandarin)(?: (?:simplified|traditional))?|(?:simplified|traditional)(?: chinese| mandarin)?|chs|cht|(?:简体|簡體|繁体|繁體)(?:中文)?|粤语|粵語|brazilian(?: portuguese)?|portuguese brazil)$/i.test(simple)) {
+    return language
+  }
+  return title
+}
+
+const subtitleFormats:Record<string,string>={subrip:'SRT',srt:'SRT',ass:'ASS',ssa:'SSA',webvtt:'VTT',mov_text:'TX3G'}
+
+/** 图片字幕按位图缩放，不支持文字字体或描边预设。 */
+export function bitmapFormat(codec?:string) {
+  switch (codec?.toLowerCase()) {
+    case 'hdmv_pgs_subtitle': case 'pgssub': case 'pgs': return 'PGS'
+    case 'dvd_subtitle': case 'dvdsub': case 'vobsub': return 'VobSub'
+    case 'dvb_subtitle': case 'dvbsub': return 'DVB'
+  }
+}
+
+/** 同名字幕才补充格式，避免把内核的编解码器字段直接显示在菜单里。 */
+export function subtitleRows(tracks:Track[],names:Intl.DisplayNames) {
+  const counts=new Map<string,number>()
+  const rows=tracks.map(track=>{
+    const title=trackTitle(track,names)
+    counts.set(title,(counts.get(title)??0)+1)
+    return {track,title}
+  })
+  return rows.map(({track,title})=>{
+    const duplicate=title && (counts.get(title)??0)>1
+    const format=bitmapFormat(track.codec)??(duplicate?subtitleFormats[track.codec?.toLowerCase()??'']:undefined)
+    return {track,title,format}
+  })
 }
 
 /** 区分正片、评论和无障碍解说，不把同语种的解说轨当作普通配音。 */
@@ -389,12 +481,12 @@ export function followingAudio(tracks:Track[],stored:string|null) {
 }
 
 /** 兼容媒体文件常用的两位、三位语言码和标题，未知语种保持原片选择。 */
-function matchesLanguage(track:Track,language:string) {
+function matchesLanguage(track:SourceSubtitle,language:string) {
   const code=track.lang.toLowerCase().split(/[-_]/)[0]
   switch(language) {
     case 'zh':
     case 'zh-Hant':
-      return ['zh','zho','chi','cmn','chs','cht'].includes(code) || /简体|簡體|繁体|繁體|中文|中英|chs|cht|国语|國語|普通话|普通話/i.test(track.title)
+      return ['zh','zho','chi','cmn','chs','cht','zht','yue'].includes(code) || /简体|簡體|繁体|繁體|中文|中英|chs|cht|国语|國語|普通话|普通話|粤语|粵語|\b(?:chinese|mandarin|cantonese)\b/i.test(track.title)
     case 'en': return ['en','eng'].includes(code) || /english|英文|英语|英語/i.test(track.title)
     case 'ja': return ['ja','jpn'].includes(code) || /japanese|日本語|日语|日語/i.test(track.title)
     case 'ko': return ['ko','kor'].includes(code) || /korean|한국어|韩语|韓語/i.test(track.title)
@@ -410,8 +502,8 @@ export function preferredSubtitle(tracks:Track[],language='zh') {
   if (!language.startsWith('zh')) {
     return matches[0]
   }
-  const script=language==='zh-Hant'?/hant|繁体|繁體|cht|zh-tw|zh-hk/i:/hans|简体|簡體|chs|zh-cn/i
-  return matches.find(track=>script.test(track.lang+' '+track.title))??
+  const script=language==='zh-Hant'?'zh-Hant':'zh-Hans'
+  return matches.find(track=>chineseVariant(track)===script)??
     matches.find(track=>/双语|雙語|中英/.test(track.title))??matches[0]
 }
 
