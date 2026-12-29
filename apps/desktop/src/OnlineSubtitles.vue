@@ -3,14 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { subtitleDirectory } from './settings'
-import { ArrowLeft, LoaderCircle, Search, X } from 'lucide-vue-next'
+import { ArrowLeft, Eye, LoaderCircle, Search, X } from 'lucide-vue-next'
+import SubtitleTranscript from './SubtitleTranscript.vue'
+import { reviewed, reviewScope, rateSubtitle } from './subtitleReviews'
 import ChoiceMenu from './ChoiceMenu.vue'
 import { languageName, type CachedSubtitle, type Details, type Selection } from './domain'
 
 import { aggregateSubtitles, episodeTags, matchesEpisode, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, subtitleTerm, type SubtitleProfile, type SubtitleHit as Candidate } from './subtitleSearch'
 
 interface SubtitleFile { index:number; name:string }
-const props=defineProps<{generation:number,item:Selection,preferred:string,duration:number,profile:SubtitleProfile}>()
+const props=defineProps<{generation:number,item:Selection,preferred:string,duration:number,position:number,profile:SubtitleProfile}>()
 const emit=defineEmits<{back:[],close:[],applied:[choice:CachedSubtitle,track:number]}>()
 const {t,locale}=useI18n()
 const identity=subtitleIdentity(props.item)
@@ -21,6 +23,9 @@ const directory=subtitleDirectory(localStorage)
 const results=ref<Candidate[]>([])
 const files=ref<SubtitleFile[]>([])
 const selected=ref<Candidate>()
+const preview=ref<{entry:Candidate;file?:SubtitleFile;choice:CachedSubtitle}>()
+const page=ref<HTMLElement>()
+let scrollTop=0
 const matched=ref('')
 const applying=ref(false)
 const searching=ref(false)
@@ -33,7 +38,8 @@ const language=ref(searchLanguage(props.preferred,locale.value))
 const remote=ref<Candidate[]>([])
 const fetchingRemote=ref(false)
 const requestedEpisode=computed(()=>episodeTags(lastQuery.value)[0]??episode.value)
-const aggregate=computed(()=>aggregateSubtitles([...remote.value,...results.value],props.duration,requestedEpisode.value,props.profile))
+const scope=ref('')
+const aggregate=computed(()=>aggregateSubtitles(reviewed([...remote.value,...results.value],scope.value),props.duration,requestedEpisode.value,props.profile))
 const names=computed(()=>new Intl.DisplayNames([locale.value],{type:'language'}))
 const languages=computed(()=>{
   const codes=new Set(['zh','zh-Hant','en','ja','ko',...aggregate.value.flatMap(item=>item.codes)])
@@ -176,8 +182,35 @@ async function search() {
   searching.value=false
 }
 
+/** 从预览返回原来的候选，结果重新排序后仍按服务与文件定位焦点。 */
+async function back() {
+  const active=preview.value
+  if (!active) {
+    if (selected.value) {
+      selected.value=undefined
+      return
+    }
+    emit('back')
+    return
+  }
+  preview.value=undefined
+  await nextTick()
+  const list=page.value?.querySelector<HTMLElement>('.sub-results')
+  if (!list) {
+    return
+  }
+  list.scrollTop=scrollTop
+  const row=active.file?visibleFiles.value.findIndex(file=>file.index===active.file?.index)
+    :displayedResults.value.findIndex(item=>item.id===active.entry.id && item.provider===active.entry.provider)
+  const trigger=list.children[row]?.querySelector<HTMLButtonElement>('.cue-preview')
+  trigger?.focus({preventScroll:true})
+  trigger?.scrollIntoView({block:'nearest'})
+}
+
+defineExpose({back})
+
 /** 单文件一键加载，字幕包先选分集；只持久化缓存标识。 */
-async function choose(entry:Candidate,file?:SubtitleFile) {
+async function choose(entry:Candidate,file?:SubtitleFile,previewOnly=false) {
   if (applying.value) {
     return
   }
@@ -200,10 +233,16 @@ async function choose(entry:Candidate,file?:SubtitleFile) {
       return
     }
     const choice={id:entry.id,index:file?.index??0,name:file?.name??entry.name,provider:entry.provider}
+    if (previewOnly) {
+      scrollTop=page.value?.querySelector('.sub-results')?.scrollTop??0
+      preview.value={entry,file,choice}
+      return
+    }
     const [id,track]=await invoke<[number,number]>('subtitle_apply',{...choice,generation:props.generation})
     emit('applied',{...choice,id},track)
     emit('close')
   } catch (error) {
+    preview.value=undefined
     switch (error) {
       case 'cancelled': return
       case 'quota': applyError.value='error.quota'; break
@@ -262,7 +301,21 @@ async function autoSearch() {
   await search()
 }
 
-onMounted(autoSearch)
+/** 评价只影响本机同片排序，刷新当前候选，不再次请求服务器。 */
+function vote(value:-1|1) {
+  if (preview.value && scope.value) {
+    const item=preview.value.entry
+    item.vote=rateSubtitle(scope.value,item,value)
+    results.value=results.value.slice()
+  }
+}
+
+onMounted(()=>{
+  if (!directory) {
+    void reviewScope(props.generation).then(key=>{scope.value=key})
+  }
+  void autoSearch()
+})
 onBeforeUnmount(()=>{
   revision++
   remoteRevision++
@@ -278,9 +331,13 @@ watch(language,(current,previous)=>{
 </script>
 
 <template>
-    <section class="search-page" data-testid="online-panel" :aria-busy="busy">
+    <section ref="page" class="search-page" data-testid="online-panel" :aria-busy="busy">
+      <SubtitleTranscript v-if="preview" :candidate="preview.choice" :position="position" :language="language" :delay="0"
+        :generation="generation" :busy="applying" :can-rate="!!scope && !preview.file" :vote="preview.entry.vote"
+        @rate="vote" @apply="choose(preview.entry,preview.file)" @back="back" @close="emit('close')"/>
+      <template v-else>
       <div class="row panel-head">
-        <button :aria-label="t('goBack')" data-testid="back-subs" @click="selected?selected=undefined:emit('back')"><ArrowLeft/></button>
+        <button :aria-label="t('goBack')" data-testid="back-subs" @click="back"><ArrowLeft/></button>
         <strong class="spacer">{{t('findSubs')}}</strong>
         <small v-if="requestedEpisode">S{{requestedEpisode[0]}} · E{{requestedEpisode[1]}}</small>
         <button :aria-label="t('close')" data-testid="close-online" @click="emit('close')"><X/></button>
@@ -295,7 +352,10 @@ watch(language,(current,previous)=>{
       </div>
       <div v-if="selected" class="sub-results">
         <small v-if="!visibleFiles.length" role="status">{{t('noSub')}}</small>
-        <button v-for="file in visibleFiles" :key="file.index" :disabled="applying" class="candidate" :title="file.name" @click="choose(selected,file)"><span class="cut">{{file.name}}</span></button>
+        <div v-for="file in visibleFiles" :key="file.index" class="sub-hit">
+          <button :disabled="applying" class="candidate" :title="file.name" @click="choose(selected,file)"><span class="cut">{{file.name}}</span></button>
+          <button :disabled="applying" class="cue-preview" :aria-label="t('cuePreview')" :title="t('cuePreview')" @click="choose(selected,file,true)"><Eye/></button>
+        </div>
       </div>
       <template v-else-if="aggregate.length || lastQuery && !busy">
         <div class="row sub-filter">
@@ -305,12 +365,16 @@ watch(language,(current,previous)=>{
         </div>
         <div v-if="aggregate.length && !visibleResults.length" class="sub-status" data-testid="no-language" role="status">{{busy?t('loading'):t('noLanguage')}}</div>
         <div v-if="visibleResults.length" :key="language" class="sub-results">
-          <button v-for="result in displayedResults" :key="(result.provider??'assrt')+result.id" data-testid="sub-result" :data-languages="result.codes.join(' ')" :data-provider="result.provider??(result.path?'local':'assrt')" :disabled="applying" class="candidate" :title="result.name" @click="choose(result)">
-            <span class="row"><span class="cut spacer">{{result.title}}</span><small v-if="result.format" class="sub-format">{{result.format}}</small></span>
-            <small class="cut">{{attribution(result)}}</small>
-          </button>
+          <div v-for="result in displayedResults" :key="(result.provider??'assrt')+result.id" class="sub-hit">
+            <button data-testid="sub-result" :data-languages="result.codes.join(' ')" :data-provider="result.provider??(result.path?'local':'assrt')" :disabled="applying" class="candidate" :title="result.name" @click="choose(result)">
+              <span class="row"><span class="cut spacer">{{result.title}}</span><small v-if="result.format" class="sub-format">{{result.format}}</small></span>
+              <small class="cut">{{result.vote?t(result.vote===1?'cueGood':'cueBad')+' · ':''}}{{attribution(result)}}</small>
+            </button>
+            <button v-if="result.provider" :disabled="applying" class="cue-preview" data-testid="preview-sub" :aria-label="t('cuePreview')" :title="t('cuePreview')" @click="choose(result,undefined,true)"><Eye/></button>
+          </div>
         </div>
         <button v-if="limit<visibleResults.length" class="sub-more" :disabled="applying" @click="limit+=24">{{t('more')}}</button>
+      </template>
       </template>
     </section>
 </template>

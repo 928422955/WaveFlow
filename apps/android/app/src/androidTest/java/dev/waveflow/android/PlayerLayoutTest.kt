@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isDisplayed
@@ -26,6 +27,8 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -33,8 +36,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -57,6 +62,113 @@ class PlayerLayoutTest {
         }
         return screen.runOnUiThread {
             lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().first()
+        }
+    }
+
+    /** 在暂停的本地视频上交替双击与按钮定位，再检查长按取消和中途暂停时的速度恢复。 */
+    @Test
+    fun gestureShortcuts() {
+        assumeTrue(args.getString("isolated") == "true" && !external)
+        val host = activity()
+        val preferences = (host.application as WaveFlowApp).preferences
+        val previous = preferences.gestures
+        val clip = File.createTempFile("gestures-", ".mp4", host.cacheDir)
+        val fixture = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        ParcelFileDescriptor.AutoCloseInputStream(fixture).use { input ->
+            clip.outputStream().use { input.copyTo(it) }
+        }
+        val player = screen.runOnUiThread {
+            LocalPlayer(host, Uri.fromFile(clip), ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY), emptyList())
+        }
+        try {
+            screen.runOnUiThread {
+                preferences.changeGestures(GestureOptions(5, 15, 2.5))
+                host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false) }
+            }
+            screen.waitUntil(12000) { player.ready && player.duration > 50 }
+            screen.runOnIdle {
+                player.pause()
+                player.seek(8)
+            }
+            screen.waitUntil(5000) { player.seconds == 8 }
+            val surface = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
+            surface.performTouchInput { doubleClick(Offset(width * 0.85f, height * 0.32f)) }
+            screen.waitUntil(5000) { player.seconds == 23 }
+            surface.performTouchInput { doubleClick(Offset(width * 0.15f, height * 0.32f)) }
+            screen.waitUntil(5000) { player.seconds == 18 }
+            screen.onNodeWithContentDescription(host.getString(R.string.forward, 15)).performTouchInput { doubleClick() }
+            screen.onNodeWithText("+00:30").assertExists()
+            screen.waitUntil(5000) { player.seconds == 48 }
+            screen.onNodeWithContentDescription(host.getString(R.string.rewind, 5)).performClick()
+            screen.waitUntil(5000) { player.seconds == 43 }
+            screen.runOnIdle {
+                assertTrue(player.paused)
+                player.setRate(1.25)
+                player.toggle()
+            }
+            for (action in listOf("release", "cancel", "pause")) {
+                surface.performTouchInput { down(Offset(width * 0.5f, height * 0.32f)) }
+                try {
+                    screen.waitUntil(3000) { player.speed == 2.5 }
+                    if (action == "pause") {
+                        screen.runOnIdle { player.pause() }
+                        screen.waitUntil(2000) { player.speed == 1.25 }
+                    }
+                } finally {
+                    surface.performTouchInput {
+                        if (action == "release") { up() } else { cancel() }
+                    }
+                }
+                screen.waitUntil(2000) { player.speed == 1.25 }
+            }
+            screen.runOnIdle {
+                assertTrue(player.paused)
+                preferences.changeGestures(GestureOptions(5, 15, 1.5))
+                player.setRate(2.0)
+                player.seek(12)
+            }
+            screen.waitUntil(5000) { player.seconds == 12 }
+            screen.runOnIdle { player.toggle() }
+            surface.performTouchInput { down(Offset(width * 0.5f, height * 0.32f)) }
+            try {
+                screen.mainClock.advanceTimeBy(900)
+                screen.runOnIdle { assertEquals(2.0, player.speed, 0.001) }
+            } finally {
+                surface.performTouchInput { up() }
+            }
+            screen.waitUntil(5000) { host.pipAllowed }
+            val actions = screen.runOnIdle {
+                player.setRate(1.0)
+                val withNext = host.playbackActions(player, true)
+                assertEquals(3, withNext.size)
+                assertEquals(host.getString(R.string.next_episode), withNext.last().title)
+                val buttons = host.playbackActions(player, false)
+                assertEquals(host.getString(R.string.rewind, 5), buttons.first().title)
+                assertEquals(host.getString(R.string.forward, 15), buttons.last().title)
+                val params = android.app.PictureInPictureParams.Builder().setActions(buttons).build()
+                assertTrue(host.enterPictureInPictureMode(params))
+                buttons
+            }
+            screen.waitUntil(5000) { host.miniature }
+            actions[1].actionIntent.send()
+            screen.waitUntil(3000) { player.paused }
+            val start = screen.runOnIdle { player.seconds }
+            actions.last().actionIntent.send()
+            screen.waitUntil(5000) { player.seconds == start + 15 }
+            actions.first().actionIntent.send()
+            screen.waitUntil(5000) { player.seconds == start + 10 }
+            val transport = screen.runOnIdle { requireNotNull(host.mediaController).transportControls }
+            transport.rewind()
+            screen.waitUntil(5000) { player.seconds == start + 5 }
+            assertTrue(player.paused)
+        } finally {
+            screen.runOnUiThread {
+                preferences.changeGestures(previous)
+                player.close()
+                host.finish()
+            }
+            clip.delete()
         }
     }
 
@@ -91,15 +203,50 @@ class PlayerLayoutTest {
             }
             screen.onNodeWithText(host.getString(R.string.skip_intro)).performClick()
             screen.waitUntil(5000) { player.seconds in 11..13 }
+            val scrubArea = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
+            scrubArea.performTouchInput {
+                down(Offset(width * 0.73f, height * 0.32f))
+                moveTo(Offset(width * 0.6f, height * 0.32f))
+                moveTo(Offset(width * 0.43f, height * 0.32f))
+            }
+            try {
+                screen.waitUntil(3000) { screen.onNodeWithText("Opening").isDisplayed() }
+            } finally {
+                scrubArea.performTouchInput { cancel() }
+            }
+            screen.runOnIdle {
+                assertTrue(player.paused)
+                assertTrue(player.displaySeconds in 11..13)
+            }
             screen.onNodeWithContentDescription(host.getString(R.string.play_tools)).performClick()
             screen.onNodeWithText("Feature").assertExists()
             screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
             screen.onNodeWithText(host.getString(R.string.sleep_timer)).assertExists()
             screen.onNodeWithText(host.getString(R.string.timer_minutes, 15)).performClick()
-            screen.runOnIdle { assertEquals(15, host.sleep.minutes) }
+            screen.onNodeWithTag("sleep-remaining").assertExists()
+            val deadline = screen.runOnIdle {
+                assertEquals(15, host.sleep.minutes)
+                host.sleep.until
+            }
+            screen.onNodeWithText(host.getString(R.string.extend_timer)).performClick()
+            screen.runOnIdle { assertEquals(deadline + 600_000L, host.sleep.until) }
             screen.onNodeWithText(host.getString(R.string.sleep_off)).performClick()
+            screen.onNodeWithTag("sleep-remaining").assertDoesNotExist()
             screen.onNodeWithTag("tools-${R.string.chapter_list}").performClick()
-            screen.onNodeWithText("Feature").performClick()
+            if (player.chapters.size >= 8) {
+                screen.onNodeWithContentDescription(host.getString(R.string.search)).performClick()
+                val input = screen.onNodeWithContentDescription(host.getString(R.string.find_chapter))
+                input.performTextInput("00:00")
+                input.performImeAction()
+                screen.onNodeWithText("Feature").assertDoesNotExist()
+                screen.onNodeWithText("Opening").performClick()
+                screen.waitUntil(5000) { player.seconds in 0..1 }
+                screen.runOnIdle { assertTrue(player.paused) }
+                screen.onNodeWithText(host.getString(R.string.skip_intro)).performClick()
+                screen.waitUntil(5000) { player.seconds in 11..13 }
+            } else {
+                screen.onNodeWithText("Feature").performClick()
+            }
             screen.waitUntil(5000) { screen.onNodeWithContentDescription(host.getString(R.string.tracks)).isDisplayed() }
             screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
             screen.onNodeWithText(host.getString(R.string.secondary_caption)).performClick()
@@ -206,14 +353,88 @@ class PlayerLayoutTest {
         }
     }
 
-    /** 只使用一分钟样片，核验全幅遮罩、底栏边距、旋转、暂停保持及退出。 */
+    /** 在独立的 16:9 样片上核对触控区、实际输出和原片记忆，不播放片库文件。 */
+    private fun verifyFraming(activity: MainActivity, player: LocalPlayer, direction: String) {
+        val density = activity.resources.displayMetrics.density
+        val picker = screen.onNodeWithContentDescription(activity.getString(R.string.framing))
+        val rotation = screen.onNodeWithContentDescription(direction).fetchSemanticsNode().boundsInRoot
+        val aspect = picker.fetchSemanticsNode().boundsInRoot
+        val captions = screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).fetchSemanticsNode().boundsInRoot
+        assertEquals(rotation.center.y, aspect.center.y, 1f)
+        assertEquals(captions.center.y, aspect.center.y, 1f)
+        assertTrue(captions.right <= aspect.left && aspect.right <= rotation.left)
+        assertTrue(activity.window.decorView.width - rotation.right >= 12 * density - 1)
+        for (bounds in listOf(rotation, aspect, captions)) {
+            assertTrue(bounds.width >= 48 * density - 1 && bounds.height >= 48 * density - 1)
+        }
+        val history = activity.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
+        val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
+        val position = player.seconds
+        for (choice in listOf(VideoFrame.CLASSIC, VideoFrame.CINEMA, VideoFrame.WIDE, VideoFrame.FILL, VideoFrame.SMART, VideoFrame.ORIGINAL)) {
+            picker.performTouchInput { click() }
+            screen.waitUntil(3000) { screen.onNodeWithTag("frame-picker").isDisplayed() }
+            screen.waitForIdle()
+            assertTrue(screen.onNodeWithTag("gesture-sheet").isDisplayed())
+            for (option in VideoFrame.entries) {
+                assertTrue(screen.onNodeWithTag("frame-${option.key}").isDisplayed())
+            }
+            screen.onNodeWithTag("frame-${choice.key}").performTouchInput { click() }
+            screen.waitUntil(3000) { !screen.onNodeWithTag("frame-picker").isDisplayed() }
+            val expected = choice.ratio ?: (16.0 / 9)
+            screen.waitUntil(4000) {
+                val actual = engine.getPropertyDouble("video-out-params/aspect") ?: 0.0
+                abs(actual - expected) < 0.01
+            }
+            assertEquals(if (choice == VideoFrame.FILL) { 1.0 } else { 0.0 }, engine.getPropertyDouble("panscan") ?: -1.0, 0.001)
+            assertEquals(choice.key, history.getString("framing:${player.uri}", null))
+            assertEquals(16f / 9, history.getFloat("aspect:${player.uri}", 0f), 0.01f)
+            assertTrue(player.paused && player.seconds == position)
+        }
+        screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).performTouchInput { click() }
+        screen.waitUntil(4000) { screen.onNodeWithTag("subtitle-toggle").isDisplayed() }
+        assertTrue(screen.onNodeWithTag("gesture-sheet").isDisplayed())
+        screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(center.x, 12f)) }
+        screen.waitUntil(4000) { picker.isDisplayed() }
+        screen.waitForIdle()
+        screen.onNodeWithContentDescription(activity.getString(R.string.play_tools)).performTouchInput { click() }
+        screen.waitUntil(4000) { screen.onNodeWithTag("playback-directory").isDisplayed() }
+        screen.waitForIdle()
+        val bounds = screen.onNodeWithTag("gesture-sheet").fetchSemanticsNode().boundsInRoot
+        val window = activity.window.decorView
+        if (window.width > window.height) {
+            assertTrue("Panel covers video center: $bounds", bounds.left > window.width / 2f)
+            assertTrue("Panel missing safe margins: $bounds", bounds.right < window.width && bounds.bottom < window.height)
+        }
+        screen.onNodeWithText("Sample 5").assertExists()
+        screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
+        screen.waitUntil(4000) { screen.onNodeWithText(activity.getString(R.string.sleep_timer)).isDisplayed() }
+        screen.waitForIdle()
+        val timer = screen.onNodeWithTag("gesture-sheet").fetchSemanticsNode().boundsInRoot
+        for (minutes in listOf(15, 30, 45, 60)) {
+            val label = screen.onNodeWithText(activity.getString(R.string.timer_minutes, minutes))
+            val item = label.fetchSemanticsNode().boundsInRoot
+            assertTrue("Clipped timer: $item $timer", item.left >= timer.left && item.right <= timer.right &&
+                item.height >= 48 * density - 1 && item.bottom <= timer.bottom)
+        }
+        screen.onNodeWithTag("tools-${R.string.media_info}").performClick()
+        screen.waitUntil(4000) { screen.onNodeWithTag("media-section-${R.string.file_info}").isDisplayed() }
+        screen.onNodeWithText(activity.getString(R.string.resolution)).assertExists()
+        screen.waitForIdle()
+        screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(center.x, 12f)) }
+        screen.waitUntil(4000) { picker.isDisplayed() }
+        screen.waitForIdle()
+    }
+
+    /** 只使用本地样片，核验全幅遮罩、底栏边距、旋转、暂停保持及退出。 */
     @Test
     fun rotateAndReturn() {
         assumeTrue(args.getString("playerLayout") == "true")
         val activity = activity()
         val clip = File(activity.cacheDir, "layout-" + UUID.randomUUID() + ".mp4")
         val sample = args.getString("frameSample") == "true" && !external
+        val ratios = args.getString("frameRatios") == "true"
         val fixture = when {
+            ratios -> "/data/local/tmp/waveflow-ratio-29.mkv"
             external -> "/data/local/tmp/waveflow-layout-test.mp4"
             sample -> "/sdcard/Download/WaveFlow-ManyTracks.mkv"
             else -> "/sdcard/Download/WaveFlow-fixture.mp4"
@@ -233,8 +454,14 @@ class PlayerLayoutTest {
             screen.runOnUiThread {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 bars.hide(WindowInsetsCompat.Type.systemBars())
+                val queue = if (ratios) {
+                    (1..46).map { number -> QueueEntry("#${number.toString().padStart(2, '0')}  Sample $number",
+                        number == 5, false, number) {} }
+                } else {
+                    emptyList()
+                }
                 activity.setContent {
-                    Playback(player, activity.window, "山海之间", { returned = true }, null, null, {}, false)
+                    Playback(player, activity.window, "山海之间", { returned = true }, null, null, {}, false, queue = queue)
                 }
             }
             screen.waitUntil(12_000) { player.ready }
@@ -248,7 +475,8 @@ class PlayerLayoutTest {
             val landscape = activity.getString(R.string.player_landscape)
             val portrait = activity.getString(R.string.player_portrait)
             val density = activity.resources.displayMetrics.density
-            for (label in listOf(landscape, portrait, landscape, portrait)) {
+            val directions = if (ratios) { listOf(landscape, portrait) } else { listOf(landscape, portrait, landscape, portrait) }
+            for (label in directions) {
                 screen.waitUntil(8_000) {
                     screen.onNodeWithContentDescription(label).isDisplayed() &&
                         screen.onNodeWithTag("player-transport").isDisplayed()
@@ -267,6 +495,11 @@ class PlayerLayoutTest {
                 assertTrue("Playback resumed before $label", player.paused)
                 if (label == portrait) {
                     assertEquals(shade.center.y, transport.center.y, 1f)
+                }
+                if (ratios) {
+                    verifyFraming(activity, player, label)
+                    screen.onNodeWithContentDescription(label).performTouchInput { click() }
+                    continue
                 }
                 screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).performClick()
                 screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-action").isDisplayed() }
@@ -298,6 +531,10 @@ class PlayerLayoutTest {
                 player.close()
                 activity.requestedOrientation = orientation
                 bars.show(WindowInsetsCompat.Type.systemBars())
+                val history = activity.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
+                val cleanup = history.edit()
+                history.all.keys.filter { it.endsWith(uri.toString()) }.forEach { cleanup.remove(it) }
+                cleanup.apply()
             }
             clip.delete()
         }

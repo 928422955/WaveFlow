@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor
 import android.view.SurfaceHolder
 import android.text.format.Formatter
 import java.util.Locale
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -36,6 +37,15 @@ internal data class PlaybackTrack(
     val identity get() = "$id:$codec:$name"
 }
 
+internal enum class VideoFrame(val key: String, val label: Int? = null, val ratio: Double? = null) {
+    ORIGINAL("fit", R.string.fit),
+    SMART("auto", R.string.smart_frame),
+    FILL("fill", R.string.fill),
+    WIDE("16:9", ratio = 16.0 / 9),
+    CLASSIC("4:3", ratio = 4.0 / 3),
+    CINEMA("2.35:1", ratio = 2.35),
+}
+
 internal class LocalPlayer(
     context: Context,
     val uri: Uri,
@@ -61,13 +71,16 @@ internal class LocalPlayer(
     private var softwareOnly = policy.codecs.isEmpty()
     val streamForPreview get() = stream
     val season = stream?.origin?.season ?: history.episode(uri.toString())?.season
-    private val mode = history.getString("framing:${season ?: uri}", null)
-    var smartFrame by mutableStateOf(mode == "auto")
+    private val framingKey = "framing:${season ?: uri}"
+    private val savedFrame = history.getString(framingKey, null)
+    var framing by mutableStateOf(VideoFrame.entries.firstOrNull { it.key == savedFrame } ?: VideoFrame.ORIGINAL)
         private set
+    val smartFrame get() = framing == VideoFrame.SMART
+    val cropped get() = framing == VideoFrame.FILL
     var zoom by mutableFloatStateOf(1f)
         private set
-    var chapters by mutableStateOf(emptyList<PlaybackChapter>())
-        private set
+    private var chapterSource by mutableStateOf(emptyList<PlaybackChapter>())
+    val chapters by derivedStateOf { orderedChapters(chapterSource, duration) }
     var secondaryId by mutableStateOf<Int?>(null)
         private set
     var secondarySize by mutableIntStateOf(history.getInt("second-size", 90))
@@ -94,22 +107,21 @@ internal class LocalPlayer(
         private set
     var ready by mutableStateOf(false)
         private set
+    var onPausePlayback: (() -> Unit)? = null
     var paused by mutableStateOf(false)
         private set
     var failed by mutableStateOf(false)
         private set
     var completed by mutableStateOf(false)
         private set
+    var verifiedEnd = false
+        private set
     var seconds by mutableIntStateOf(0)
         private set
     var duration by mutableIntStateOf(0)
         private set
-    private var videoWidth = 0
-    private var videoHeight = 0
-    var aspect by mutableFloatStateOf(history.getFloat("aspect:$uri", 0f))
-        private set
-    var cropped by mutableStateOf(mode == "fill")
-        private set
+    private var sourceAspect by mutableFloatStateOf(history.getFloat("aspect:$uri", 0f))
+    val aspect get() = framing.ratio?.toFloat() ?: sourceAspect
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
     private var onlineTrack: Int? = null
@@ -167,6 +179,7 @@ internal class LocalPlayer(
     }
     private var trackCount = 0
     private val app = context.applicationContext as WaveFlowApp
+    val gestures get() = app.preferences.gestures
     val preferredLanguage = app.preferences.language
         .preferred(context.resources.configuration.locales[0])
     var captionLookupStarted = false
@@ -226,6 +239,7 @@ internal class LocalPlayer(
         engine.setOptionString("secondary-sub-scale", (secondarySize / 100.0).toString())
         engine.setOptionString("secondary-sub-pos", secondaryPosition.toString())
         engine.setOptionString("speed", speed.toString())
+        engine.setOptionString("video-aspect-override", framing.ratio?.toString() ?: "no")
         engine.setOptionString("panscan", if (cropped) { "1" } else { "0" })
         engine.setOptionString("start", seekTarget.toString())
         if (online) {
@@ -393,14 +407,28 @@ internal class LocalPlayer(
         }
         val fields = listOf(
             R.string.file_format to "file-format",
-            R.string.video_format to "video-format",
-            R.string.audio to "audio-codec-name",
+            R.string.video_codec to "video-format",
+            R.string.audio_codec to "audio-codec-name",
             R.string.decode_type to "hwdec-current",
         )
         for ((label, property) in fields) {
             val value = engine.getPropertyString(property)?.takeIf { it.isNotBlank() } ?: continue
             val text = if (property == "hwdec-current" && value == "no") { "CPU" } else { value }
             rows.add(label to text)
+        }
+        audio.firstOrNull { it.selected }?.let { track ->
+            val description = listOf(track.name, track.attributes).filter { it.isNotBlank() }.joinToString(" · ")
+            if (description.isNotBlank()) {
+                rows.add(R.string.audio_track to description)
+            }
+        }
+        if (subtitlesEnabled) {
+            val captions = subtitles.filter { it.selected || it.id == secondaryId }.map { track ->
+                listOf(track.name, track.codec).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            if (captions.isNotEmpty()) {
+                rows.add(R.string.subtitle_track to captions.joinToString("\n"))
+            }
         }
         engine.getPropertyDouble("container-fps")?.takeIf { it.isFinite() && it > 0 }?.let {
             rows.add(R.string.frame_rate to String.format(Locale.ROOT, "%.3f fps", it))
@@ -615,7 +643,8 @@ internal class LocalPlayer(
 
     /** 同一季只保存明确选择的播放速度，长按临时加速不改变偏好。 */
     fun setRate(rate: Double, temporary: Boolean = false) {
-        if (closed || rate !in 0.5..2.0 || speed == rate) {
+        val maximum = if (temporary) { 3.0 } else { 2.0 }
+        if (closed || closing || rate !in 0.5..maximum || speed == rate) {
             return
         }
         engine.setPropertyDouble("speed", rate)
@@ -634,24 +663,23 @@ internal class LocalPlayer(
         engine.setPropertyDouble("volume", volume.toDouble())
     }
 
-    /** 画幅按季保存，手势缩放只对当前播放生效。 */
-    fun frame(fill: Boolean = false, smart: Boolean = false, temporary: Boolean = false) {
+    /** 固定比例只改变显示宽高比，填满才裁切。手势临时还原不改按季记忆。 */
+    fun frame(choice: VideoFrame = VideoFrame.ORIGINAL, temporary: Boolean = false) {
         if (closed || !loaded) {
             return
         }
-        engine.setPropertyDouble("panscan", if (fill) { 1.0 } else { 0.0 })
-        cropped = fill
-        smartFrame = smart
-        if (temporary) {
-            return
+        val changed = framing != choice
+        if (changed) {
+            engine.setPropertyString("video-aspect-override", choice.ratio?.toString() ?: "no")
+            engine.setPropertyDouble("panscan", if (choice == VideoFrame.FILL) { 1.0 } else { 0.0 })
+            framing = choice
         }
-        scale(1f)
-        val choice = when {
-            smart -> "auto"
-            fill -> "fill"
-            else -> "fit"
+        if (!temporary) {
+            if (changed || !smartFrame) {
+                scale(1f)
+            }
+            history.edit { putString(framingKey, choice.key) }
         }
-        history.edit { putString("framing:${season ?: uri}", choice) }
     }
 
     /** 对同一渲染表面调整倍率，不靠重建 Surface 缩放。 */
@@ -720,7 +748,7 @@ internal class LocalPlayer(
                 restoreTiming()
                 val second = history.getString("second:$uri", null)
                 subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
-                chapters = readChapters()
+                chapterSource = readChapters()
                 return@post
             }
             if (!loaded || (pendingSeek != null && (interrupted || engine.getPropertyBoolean("seeking") == true))) {
@@ -767,6 +795,7 @@ internal class LocalPlayer(
                 }
                 when (reason) {
                     MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF -> {
+                        verifiedEnd = verified
                         completed = true
                         seconds = duration
                         if (verified) {
@@ -780,14 +809,19 @@ internal class LocalPlayer(
         }
     }
 
-    /** 使用解码器报告的显示尺寸修正封面估值，忽略取帧时的像素舍入差。 */
+    /** 同时读取宽高，避免切换时将临时比例或新旧尺寸的组合写回原片。 */
     private fun updateAspect() {
-        if (videoWidth <= 0 || videoHeight <= 0) {
+        if (framing.ratio != null) {
             return
         }
-        val ratio = videoWidth.toFloat() / videoHeight
-        if (ratio in 0.1f..10f && abs(ratio - aspect) > 0.005f) {
-            aspect = ratio
+        val width = engine.getPropertyInt("dwidth") ?: return
+        val height = engine.getPropertyInt("dheight") ?: return
+        if (width <= 0 || height <= 0) {
+            return
+        }
+        val ratio = width.toFloat() / height
+        if (ratio in 0.1f..10f && abs(ratio - sourceAspect) > 0.005f) {
+            sourceAspect = ratio
             history.edit { putFloat("aspect:$uri", ratio) }
         }
     }
@@ -819,14 +853,7 @@ internal class LocalPlayer(
                         refreshTracks()
                     }
                 }
-                "dwidth" -> {
-                    videoWidth = number
-                    updateAspect()
-                }
-                "dheight" -> {
-                    videoHeight = number
-                    updateAspect()
-                }
+                "dwidth", "dheight" -> updateAspect()
                 "duration" -> {
                     if (number > 0) {
                         duration = number
@@ -915,6 +942,7 @@ internal class LocalPlayer(
         }
         engine.setPropertyBoolean("pause", true)
         paused = true
+        onPausePlayback?.invoke()
         playbackAudio.release()
         updateClock()
         savePosition()
@@ -934,6 +962,7 @@ internal class LocalPlayer(
         }
         if (completed) {
             ready = false
+            verifiedEnd = false
             completed = false
             seconds = 0
             seekTarget = 0

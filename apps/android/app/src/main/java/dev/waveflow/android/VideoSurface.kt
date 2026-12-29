@@ -109,12 +109,18 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
     val surface = remember(player) {
         SurfaceView(requireNotNull(activity)).apply { holder.addCallback(player) }
     }
-    AndroidView(factory = { surface }, modifier = Modifier.fillMaxSize().onSizeChanged { size = it })
+    AndroidView(
+        factory = { surface },
+        modifier = Modifier.fillMaxSize().onSizeChanged { size = it },
+        update = { view ->
+            view.keepScreenOn = !player.paused && !player.completed && !player.failed && !player.closing
+        },
+    )
     val aspect = player.aspect
     val area = remember(size, aspect) { contentRect(size.width, size.height, aspect) }
     val enabled = allowPip && player.ready && !player.paused && !player.completed && !player.failed && !player.closing
     val advance by rememberUpdatedState(next)
-    val action = remember(player) { "dev.waveflow.android.pip." + System.identityHashCode(player) }
+    val action = player.pipActionName()
     DisposableEffect(activity, player) {
         val host = requireNotNull(activity)
         val receiver = object : BroadcastReceiver() {
@@ -125,29 +131,29 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
                 }
                 when (intent.getIntExtra("command", 0)) {
                     1 -> player.toggle()
-                    2 -> player.seek(player.displaySeconds + 10)
+                    2 -> player.seek(player.displaySeconds + player.gestures.forward)
                     3 -> advance?.invoke()
+                    4 -> player.seek(player.displaySeconds - player.gestures.rewind)
                 }
             }
         }
         ContextCompat.registerReceiver(host, receiver, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+        player.onPausePlayback = {
+            if (host.pipAllowed && !host.miniature) {
+                host.configurePip(false, player.aspect, Rect())
+            }
+        }
         onDispose {
+            player.onPausePlayback = null
             host.unregisterReceiver(receiver)
             host.configurePip(false, 1f, Rect())
         }
     }
-    LaunchedEffect(enabled, aspect, area, miniature, player.cropped, player.paused, next != null, player.completed) {
+    val gestures = player.gestures
+    LaunchedEffect(enabled, aspect, area, miniature, player.cropped, player.paused, next != null, player.completed, gestures) {
         if (activity != null && !area.isEmpty) {
-            val actions = buildList {
-                val stopped = player.paused || player.completed
-                add(activity.pipAction(action, 1, if (stopped) { R.drawable.ic_play } else { R.drawable.ic_pause },
-                    if (stopped) { R.string.play } else { R.string.pause }))
-                add(activity.pipAction(action, 2, R.drawable.ic_replay10, R.string.forward))
-                if (next != null) {
-                    add(activity.pipAction(action, 3, R.drawable.ic_next, R.string.next_episode))
-                }
-            }
-            activity.configurePip(enabled, aspect, if (player.cropped) { Rect(0, 0, size.width, size.height) } else { area }, actions)
+            val actions = activity.playbackActions(player, next != null)
+            activity.configurePip(enabled && !player.paused, aspect, if (player.cropped) { Rect(0, 0, size.width, size.height) } else { area }, actions)
         }
     }
     LaunchedEffect(player.ready, player.smartFrame, area, miniature) {
@@ -193,9 +199,31 @@ internal fun MainActivity.configurePip(enabled: Boolean, aspect: Float, area: Re
     }
 }
 
+/** 每个播放实例使用独立的动作名称，旧小窗按钮不会控制新影片。 */
+private fun LocalPlayer.pipActionName(): String = "dev.waveflow.android.pip." + System.identityHashCode(this)
+
+/** 小窗最多放三个常用操作，有下一集时优先保留换集；完播后不提供无效的跳转。 */
+internal fun MainActivity.playbackActions(player: LocalPlayer, hasNext: Boolean): List<RemoteAction> {
+    val action = player.pipActionName()
+    val stopped = player.paused || player.completed
+    return buildList {
+        if (!hasNext && !player.completed) {
+            add(pipAction(action, 4, R.drawable.ic_replay10, getString(R.string.rewind, player.gestures.rewind)))
+        }
+        add(pipAction(action, 1, if (stopped) { R.drawable.ic_play } else { R.drawable.ic_pause },
+            getString(if (stopped) { R.string.play } else { R.string.pause })))
+        if (!player.completed) {
+            add(pipAction(action, 2, R.drawable.ic_forward, getString(R.string.forward, player.gestures.forward)))
+        }
+        if (hasNext) {
+            add(pipAction(action, 3, R.drawable.ic_next, getString(R.string.next_episode)))
+        }
+    }
+}
+
 /** 广播绑定当前包与不可变操作号，不向外部暴露播放地址和标题。 */
-private fun MainActivity.pipAction(action: String, code: Int, icon: Int, label: Int): RemoteAction {
+private fun MainActivity.pipAction(action: String, code: Int, icon: Int, label: String): RemoteAction {
     val intent = Intent(action).setPackage(packageName).putExtra("command", code)
     val pending = PendingIntent.getBroadcast(this, code, intent, PendingIntent.FLAG_IMMUTABLE)
-    return RemoteAction(Icon.createWithResource(this, icon), getString(label), getString(label), pending)
+    return RemoteAction(Icon.createWithResource(this, icon), label, label, pending)
 }

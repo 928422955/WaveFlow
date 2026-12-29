@@ -9,6 +9,8 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,11 +60,13 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -117,7 +121,7 @@ internal fun EpisodePlay(episode: EpisodeState, source: MediaSource, modifier: M
             Icon(painterResource(R.drawable.ic_play), null, Modifier.size(18.dp))
         }
         Text(stringResource(label) + " · " + episode.numberLabel(), Modifier.padding(start = 8.dp),
-            fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -126,11 +130,24 @@ internal fun EpisodePlay(episode: EpisodeState, source: MediaSource, modifier: M
 internal fun SeriesScreen(
     source: MediaSource, folder: Folder, back: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
     play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, dismissNotice: () -> Unit,
+    pending: HomeTitle?,
 ) {
     val show = folder.show
-    val details by produceState<SeriesDetails?>(null, show?.key, source.provider) {
+    val listState = remember(show?.key ?: folder.key) { folder.listState }
+    var stage by remember(folder) { mutableIntStateOf(0) }
+    LaunchedEffect(folder) {
+        if (pending == null) {
+            if (folder.listState !== listState) {
+                listState.requestScrollToItem(0)
+            }
+            for (step in 1..5) {
+                withFrameNanos { stage = step }
+            }
+        }
+    }
+    val details by produceState<SeriesDetails?>(null, show?.key, source.provider, pending == null) {
         value = null
-        if (show != null) {
+        if (show != null && pending == null) {
             value = try {
                 source.seriesDetails(show)
             } catch (_: MediaException) {
@@ -155,7 +172,9 @@ internal fun SeriesScreen(
     val season = folder.seasons.firstOrNull { it.key == folder.key }
     val entry = details?.entry ?: show ?: season
     val overview = entry?.overview.orEmpty().ifBlank { show?.overview.orEmpty() }
-    val summary = entry?.info()?.summary.orEmpty().ifBlank { show?.info()?.summary.orEmpty() }
+    val summary = remember(entry, show) {
+        entry?.titleSummary().orEmpty().ifBlank { show?.titleSummary().orEmpty() }
+    }
     val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }
     val watch = rememberTransferAction(playing = true)
     var panel by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
@@ -166,7 +185,7 @@ internal fun SeriesScreen(
     val glassHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 56.dp
     val barHeight = with(LocalDensity.current) { glassHeight.roundToPx() }
     val fadeDistance = with(LocalDensity.current) { 48.dp.toPx() }
-    val compact by remember(folder, barHeight) { derivedStateOf { folder.listState.heroBottom() <= barHeight } }
+    val compact by remember(folder, barHeight) { derivedStateOf { listState.heroBottom() <= barHeight } }
     val open: (SeriesPanel, Int) -> Unit = { target, index ->
         dismissNotice()
         focused = index
@@ -191,20 +210,58 @@ internal fun SeriesScreen(
     val behind = if (target == null) { Modifier } else { Modifier.clearAndSetSemantics {} }
     Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail").then(behind)) {
         LazyColumn(Modifier.frostedTop(glassHeight) {
-            1f - (folder.listState.heroBottom() - barHeight) / fadeDistance
-        }, state = folder.listState, contentPadding = PaddingValues(bottom = 28.dp)) {
-            item {
+            1f - (listState.heroBottom() - barHeight) / fadeDistance
+        }, state = listState, contentPadding = PaddingValues(bottom = 28.dp)) {
+            item("hero") {
                 val artwork = listOfNotNull(entry, show, season).firstOrNull {
                     it.backdropTag.isNotBlank() || it.coverTag.isNotBlank()
                 }
-                SeriesHero(source, artwork, folder.title, summary, episodes.size)
-                val alternatives = show?.let { source.sourcesOf(it, null) }.orEmpty()
+                val logo = titleArtwork(
+                    source, entry, details?.logo, feed = pending?.feed,
+                    resolved = details != null, wait = details == null && pending == null,
+                )
+                SeriesHero(source, artwork, show?.name ?: folder.title, logo, pending)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.Bottom) {
+                    val count = if (episodes.isEmpty()) { "" } else {
+                        pluralStringResource(R.plurals.series_count, episodes.size, episodes.size)
+                    }
+                    Column(Modifier.weight(1f).clickable(enabled = watching != null, onClickLabel = stringResource(R.string.media_info)) {
+                        open(SeriesPanel.INFO, current)
+                    }
+                    .padding(vertical = 5.dp)) {
+                        TitleMetadata(summary, count, library, entry?.rating)
+                    }
+                    if (watching != null) {
+                        Row(Modifier.testTag("series-tracks").clickable { open(SeriesPanel.TRACKS, current) }
+                            .padding(start = 8.dp, top = 12.dp, bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(painterResource(R.drawable.ic_cc), null, Modifier.size(16.dp), Muted)
+                            Text(stringResource(R.string.tracks), Modifier.padding(start = 4.dp), Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                            Icon(painterResource(R.drawable.ic_down), null, Modifier.size(13.dp), Muted)
+                        }
+                    }
+                }
+                val alternatives = remember(show, pending, source.catalog.allTitles, source.artworkOwner) {
+                    show?.let { source.sourcesOf(it, pending) }.orEmpty()
+                }
                 if (alternatives.size > 1) {
                     SourceChoices(source, alternatives)
                 }
             }
+            if (pending != null) {
+                if (!source.loading && source.openingTitle == pending) {
+                    item {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = { source.openTitle(pending) }) { Text(stringResource(R.string.retry)) }
+                        }
+                    }
+                }
+                return@LazyColumn
+            }
+            if (stage < 1) {
+                return@LazyColumn
+            }
             if (watching != null) {
-                item {
+                item("play") {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -221,26 +278,16 @@ internal fun SeriesScreen(
                             ) { source.toggleTitle(show.key) }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f).clickable { open(SeriesPanel.INFO, current) }.padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Icon(painterResource(R.drawable.ic_library), stringResource(R.string.media_info), Modifier.size(16.dp), Muted)
-                            Text(library, Modifier.padding(start = 7.dp), Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Row(Modifier.testTag("series-tracks").clickable { open(SeriesPanel.TRACKS, current) }.padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Icon(painterResource(R.drawable.ic_cc), null, Modifier.size(19.dp), Muted)
-                            Text(stringResource(R.string.tracks), Modifier.padding(start = 6.dp), Muted, fontSize = 13.sp)
-                            Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(14.dp), Muted)
-                        }
-                    }
                 }
             }
+            if (stage < 2) {
+                return@LazyColumn
+            }
             if (overview.isNotBlank()) {
-                item {
+                item("overview") {
                     Column(Modifier.padding(horizontal = 20.dp).animateContentSize().clickable { expanded = !expanded }) {
                         var overflow by remember(overview) { mutableStateOf(false) }
-                        Text(overview, color = Color(0xFFD1D2D8), fontSize = 14.sp, lineHeight = 22.sp,
+                        Text(overview, color = Color(0xFFD1D2D8), fontSize = 13.sp, lineHeight = 20.sp,
                             maxLines = if (expanded) { Int.MAX_VALUE } else { 2 }, overflow = TextOverflow.Ellipsis,
                             onTextLayout = { if (!expanded) { overflow = it.hasVisualOverflow } })
                         if (expanded || overflow) {
@@ -250,10 +297,13 @@ internal fun SeriesScreen(
                     }
                 }
             }
-            item {
+            if (stage < 3) {
+                return@LazyColumn
+            }
+            item("season") {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.series_choose), color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.series_choose), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     if (folder.seasons.size > 1 && season != null) {
                         SeasonMenu(source, folder, season)
                     }
@@ -267,29 +317,29 @@ internal fun SeriesScreen(
                 }
                 if (watching == null) {
                     Text(stringResource(R.string.series_no_episodes), Modifier.padding(20.dp), Muted)
-                } else {
-                    if (episodes.size > 1) {
-                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
-                            for (group in listOf(LibraryGroup.ALL, LibraryGroup.STARTED, LibraryGroup.UNWATCHED, LibraryGroup.WATCHED)) {
-                                item {
-                                    TextButton(onClick = { filter = group }) {
-                                        Text(stringResource(if (group == LibraryGroup.ALL) { R.string.start_filter } else { group.label }),
-                                            color = if (filter == group) { Orange } else { Muted })
-                                    }
-                                }
+                }
+                if (episodes.size > 1) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp)) {
+                        for (group in listOf(LibraryGroup.ALL, LibraryGroup.STARTED, LibraryGroup.UNWATCHED, LibraryGroup.WATCHED)) {
+                            Box(Modifier.height(48.dp).clip(CircleShape).clickable { filter = group }
+                                .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                                Text(stringResource(if (group == LibraryGroup.ALL) { R.string.start_filter } else { group.label }),
+                                    fontSize = 12.sp, color = if (filter == group) { Orange } else { Muted })
                             }
                         }
                     }
+                }
+            }
+            if (stage < 4) {
+                return@LazyColumn
+            }
+            if (watching != null) {
+                item("rail") {
                     if (selection.isEmpty()) {
                         Text(stringResource(R.string.results_empty), Modifier.padding(20.dp), color = Muted)
                     }
                     val offset = selection.indexOfFirst { it.index == current }.coerceAtLeast(0)
-                    val rail = rememberLazyListState(initialFirstVisibleItemIndex = offset)
-                    LaunchedEffect(folder, current, filter) {
-                        if (selection.isNotEmpty()) {
-                            rail.scrollToItem(offset)
-                        }
-                    }
+                    val rail = key(folder, filter, current) { rememberLazyListState(initialFirstVisibleItemIndex = offset) }
                     LazyRow(state = rail, contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         itemsIndexed(selection, key = { _, row -> row.value.entry.key }) { _, row ->
@@ -299,30 +349,25 @@ internal fun SeriesScreen(
                                     .clickable(enabled = !source.loading) { start(episode, false) }, playIcon = true)
                                 Column(Modifier.fillMaxWidth().clickable { open(SeriesPanel.EPISODE, index) }.padding(top = 8.dp)) {
                                     Text(episode.numberLabel(), color = if (index == current) { Orange } else { Color.White },
-                                        fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     val caption = if (hidden && !episode.finished && episode.position == 0) {
                                         stringResource(R.string.series_episode)
                                     } else {
                                         episode.entry.name
                                     }
-                                    Text(caption, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(caption, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
                     }
                 }
             }
+            if (stage < 5) {
+                return@LazyColumn
+            }
             val people = details?.people.orEmpty()
             if (people.isNotEmpty()) {
                 item { TitlePeople(source, people) }
-            }
-            if (watching != null) {
-                item {
-                    Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp).clip(RoundedCornerShape(18.dp)).background(Panel)) {
-                        SettingsRow(R.drawable.ic_info, R.string.media_info, watching.numberLabel()) { open(SeriesPanel.INFO, current) }
-                        SettingsRow(R.drawable.ic_cc, R.string.tracks, null) { open(SeriesPanel.TRACKS, current) }
-                    }
-                }
             }
         }
         Row(Modifier.fillMaxWidth().statusBarsPadding()
@@ -337,7 +382,7 @@ internal fun SeriesScreen(
                 }
             }
         }
-        if (source.loading) {
+        if (source.loading && pending == null && source.quickPlayKey == null && panel == null) {
             LinearProgressIndicator(Modifier.fillMaxWidth().statusBarsPadding())
         }
         source.error?.takeIf { panel == null }?.let {
@@ -369,49 +414,26 @@ private fun CollapsedSeriesTitle(title: String, compact: Boolean) {
     }
 }
 
-/** 剧集首屏直接显示已知剧名和海报，加载失败在原位重试。 */
-@Composable
-internal fun OpeningSeries(source: MediaSource, title: HomeTitle, back: () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Ink)) {
-        Column {
-            SeriesHero(source, title.entry, title.entry.name, title.entry.info().summary, 0, title)
-            if (source.loading) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp))
-            } else {
-                TextButton(onClick = { source.openTitle(title) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                    Text(stringResource(R.string.retry))
-                }
-            }
-        }
-        Box(Modifier.statusBarsPadding().padding(horizontal = 10.dp, vertical = 4.dp)) {
-            RoundIcon(R.drawable.ic_back, R.string.back, click = back)
-        }
-    }
-}
-
 /** 海报和横幅使用服务端图片，缺图时保留标题和真实元数据。 */
 @Composable
 private fun SeriesHero(
-    source: MediaSource, artwork: LibraryEntry?, title: String, summary: String, count: Int, pending: HomeTitle? = null,
+    source: MediaSource, artwork: LibraryEntry?, title: String, logo: TitleLogo,
+    pending: HomeTitle?,
 ) {
     val image = heroImage(source, artwork, pending)
-    val alpha by animateFloatAsState(if (image == null) { 0f } else { 1f }, tween(250), label = "series-art")
+    val alpha = animateFloatAsState(if (image == null) { 0f } else { 1f }, tween(250), label = "series-art")
     val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heightIn(max = 360.dp).aspectRatio(1.25f) }
     Box(Modifier.fillMaxWidth().then(size).background(Panel)) {
         image?.let {
-            Image(it, null, Modifier.matchParentSize().posterBounds().testTag("series-art"), contentScale = ContentScale.Crop, alpha = alpha)
+            Image(it, null, Modifier.matchParentSize().graphicsLayer { this.alpha = alpha.value }.testTag("series-art"),
+                contentScale = ContentScale.Crop)
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
             0f to Color.Black.copy(alpha = 0.45f), 0.36f to Color.Transparent,
             0.65f to Ink.copy(alpha = 0.35f), 1f to Ink,
         )))
-        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, color = Color.White, fontSize = 30.sp, lineHeight = 35.sp, fontWeight = FontWeight.Bold,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val parts = listOfNotNull(summary.takeIf { it.isNotBlank() }, count.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.series_count, it, it) })
-            Text(parts.joinToString("  ·  "), color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        TitleHeading(title, logo, "series-logo", Modifier.align(Alignment.BottomStart)
+            .padding(horizontal = 20.dp, vertical = 7.dp))
     }
 }
 
@@ -449,9 +471,13 @@ internal fun EpisodeImage(source: MediaSource, episode: EpisodeState, modifier: 
                     fontWeight = FontWeight.Bold, fontSize = 30.sp)
             }
             if (playIcon) {
-                Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play),
-                    Modifier.align(Alignment.BottomStart).padding(8.dp).size(24.dp).background(Color.Black.copy(alpha = 0.65f), CircleShape).padding(5.dp),
-                    Color.White)
+                val badge = Modifier.align(Alignment.BottomStart).padding(8.dp).size(24.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), CircleShape).padding(5.dp)
+                if (source.quickPlayKey == entry.key) {
+                    CircularProgressIndicator(badge, color = Color.White, strokeWidth = 2.dp)
+                } else {
+                    Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play), badge, Color.White)
+                }
             }
             if (episode.copy != null) {
                 DownloadMark(Modifier.align(Alignment.TopEnd).padding(7.dp))
@@ -484,7 +510,7 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
     var focused by remember(actors) { mutableStateOf<Int?>(null) }
     if (actors.isNotEmpty()) {
         Text(stringResource(R.string.series_cast), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 14.dp),
-            Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(actors) { index, actor ->
                 val image by produceState<ImageBitmap?>(null, actor) {
@@ -494,9 +520,9 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                         value = source.artwork("person:$id", tag)?.asImageBitmap()
                     }
                 }
-                Column(Modifier.width(88.dp).clip(RoundedCornerShape(14.dp)).clickable { focused = index },
+                Column(Modifier.width(78.dp).clip(RoundedCornerShape(14.dp)).clickable { focused = index },
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(68.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(62.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
                         val photo = image
                         if (photo != null) {
                             Image(photo, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
@@ -504,10 +530,11 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                             Text(actor.name.take(1), color = Muted, fontSize = 22.sp)
                         }
                     }
-                    Text(actor.name, Modifier.padding(top = 7.dp), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(actor.name, Modifier.padding(top = 7.dp), Color.White, fontSize = 12.sp, lineHeight = 17.sp,
+                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
                     if (role.isNotBlank()) {
-                        Text(role, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(role, color = Muted, fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -535,7 +562,7 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                             Text(actor.name.take(1), color = Muted, fontSize = 34.sp)
                         }
                     }
-                    Text(actor.name, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(actor.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
                     if (role.isNotBlank()) {
                         Text(role, color = Muted)

@@ -131,6 +131,7 @@ internal class MediaSource(
     var listingServers by mutableStateOf(true)
         private set
     val posters = PosterCache(downloader.transport, app.cacheDir)
+    val titleResources = TitleResources(posters, homeCache)
     val catalog = HomeCatalog(scope, accounts, posters, homeCache) { offline }
     val awaitingLibrary get() = restoring || listingServers || catalog.awaitingTitles
     val artworkOwner get() = owner
@@ -378,14 +379,27 @@ internal class MediaSource(
         }
         accounts.remove(server)
         servers = servers.filterNot { it.id == server.id }
+        titleResources.clear()
         refreshHome()
         scope.launch {
             homeCache.replace(server.id, emptyMap())
             homeCache.replace("index:${server.id}", emptyMap())
+            homeCache.removeLogos(server.id)
             withContext(Dispatchers.IO) { posters.removeAccount(server.id) }
         }
         if (recentAddress(server.type) == server.address) {
             forgetAddress(server.type)
+        }
+    }
+
+    /** 清空在线图片与字标标签，保留片架快照、下载文件和本机记录。 */
+    suspend fun clearArtworkCache(): Long {
+        titleResources.clear()
+        homeCache.removeLogos()
+        return withContext(Dispatchers.IO) {
+            val removed = posters.allocatedBytes + posters.removeAccount()
+            posters.clear()
+            removed
         }
     }
 
@@ -460,6 +474,28 @@ internal class MediaSource(
             artwork(entry.key, entry.backdropTag, true)?.let { return it }
         }
         return artwork(entry.key, entry.coverTag)
+    }
+
+    /** 字标按当前详情或首页片架的账号取图，只使用媒体库提供的字标。 */
+    suspend fun titleImage(entry: LibraryEntry, tag: String?, feed: ServerFeed?): Bitmap? {
+        if (offline || (!entry.key.startsWith("video:") && !entry.key.startsWith("series:"))) {
+            return null
+        }
+        val connection = if (feed == null) { session } else { feed.connection }
+        val identity = if (feed == null) { owner } else { feed.owner }
+        val account = if (feed == null) { activeServer?.id } else { feed.server?.id }
+        if (connection == null || identity == null) {
+            return null
+        }
+        return titleResources.load(connection, identity, account, entry.key, tag)
+    }
+
+    /** 同步查看内存中的字标缓存，供首帧直接显示而不先露出普通片名。 */
+    fun titlePeek(owner: String, account: String?, entry: LibraryEntry): TitlePeek {
+        if (offline || (!entry.key.startsWith("video:") && !entry.key.startsWith("series:"))) {
+            return TitlePeek.Absent
+        }
+        return titleResources.peek(owner, account, entry.key)
     }
 
     /** 人物与剧照共用当前会话的图片缓存，切换来源时取消加载。 */

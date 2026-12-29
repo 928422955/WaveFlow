@@ -2,6 +2,17 @@ import { describe, expect, it } from 'vitest'
 import { restoredEpisodes, selectionFor } from './domain'
 import { autoSubtitleCandidate, aggregateSubtitles, searchLanguage, serverLanguage, subtitleDisplay, subtitleGroup, subtitleIdentity, subtitleLanguages, subtitleProfile, subtitleTerm } from './subtitleSearch'
 
+it('个人评价不越过季集和版本约束，不合适的候选仍可手选但不会自动挂载',()=>{
+  const item={id:'test',key:'film',name:'Harbour'}
+  const source={name:'Harbour.chs.srt',release:'',language:'简体',durationMs:5400000,provider:'xunlei' as const}
+  const bad={...source,id:1,vote:-1 as const}
+  const good={...source,id:2,name:'Harbour.1080p.chs.srt',vote:1 as const}
+  expect(aggregateSubtitles([bad,good],5400).map(hit=>hit.id)).toEqual([2,1])
+  expect(autoSubtitleCandidate([bad],item,'zh',5400)).toBeUndefined()
+  expect(autoSubtitleCandidate([bad,good],item,'zh',5400)?.id).toBe(2)
+  expect(autoSubtitleCandidate([{...good,name:'Harbour.S01E03.srt'}],item,'zh',5400)).toBeUndefined()
+})
+
 it('帧率和剪辑冲突只允许手动选择，23.98 与 23.976 可匹配',()=>{
   const item={id:'demo',name:'Harbour',key:'video:1'}
   const profile=subtitleProfile('Director’s Cut · 1080p',23.976)

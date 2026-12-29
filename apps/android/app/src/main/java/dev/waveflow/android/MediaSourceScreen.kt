@@ -136,16 +136,21 @@ internal fun MediaSourceScreen(
     val movie = editions?.video ?: pendingMovie?.entry
     if (movie != null) {
         key(movie.key) {
-            MovieScreen(source, movie, pendingMovie, editions, back, downloads, queued, dismissNotice, play, stream)
+            val initial = remember { pendingMovie }
+            val entered = movieEntranceComplete()
+            val preview = if (entered) { pendingMovie } else { initial }
+            MovieScreen(source, preview?.entry ?: movie, preview, editions.takeIf { entered }, back, downloads, queued,
+                dismissNotice, play, stream, entered)
         }
         return
     }
-    if (pending != null) {
-        OpeningSeries(source, pending, back)
-        return
-    }
-    if (folder != null && frame.detail) {
-        SeriesScreen(source, folder, back, downloads, queued, play, stream, dismissNotice)
+    if (frame.detail && (pending != null || folder != null)) {
+        val series = if (pending == null) {
+            requireNotNull(folder)
+        } else {
+            remember(pending) { Folder(pending.entry.name, emptyList(), pending.entry.key, show = pending.entry) }
+        }
+        SeriesScreen(source, series, back, downloads, queued, play, stream, dismissNotice, pending)
         return
     }
     val title = folder?.title?.ifBlank { null } ?: stringResource(type.label)

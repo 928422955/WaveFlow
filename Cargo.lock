@@ -4448,10 +4448,12 @@ dependencies = [
 
 [[package]]
 name = "waveflow"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flexi_logger",
  "log",
+ "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",
@@ -4467,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "waveflow-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

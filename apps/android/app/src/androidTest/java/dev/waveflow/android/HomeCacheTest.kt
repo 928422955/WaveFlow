@@ -82,4 +82,31 @@ class HomeCacheTest {
             }
         }
     }
+
+    /** 字标标签跨数据库重开仍可复用，缺图结果和各账号之间互不串用。 */
+    @Test
+    fun persistLogoByAccount() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val first = UUID.randomUUID().toString()
+        val second = UUID.randomUUID().toString()
+        try {
+            HomeCache(context).use { cache ->
+                cache.saveLogo(first, "video:one", "tag-one")
+                cache.saveLogo(first, "video:two", null)
+                assertEquals("tag-one", cache.readLogo(first, "video:one")?.tag)
+                assertNull(cache.readLogo(first, "video:two")?.tag)
+                assertNull(cache.readLogo(second, "video:one"))
+            }
+            HomeCache(context).use { cache ->
+                assertEquals("tag-one", cache.readLogo(first, "video:one")?.tag)
+                cache.removeLogos(first)
+                assertNull(cache.readLogo(first, "video:one"))
+            }
+        } finally {
+            HomeCache(context).use { cache ->
+                cache.removeLogos(first)
+                cache.removeLogos(second)
+            }
+        }
+    }
 }

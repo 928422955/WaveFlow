@@ -5,6 +5,10 @@ use url::Url;
 
 mod sources;
 
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../../../crates/waveflow-core/src/fnos/client.rs"]
+mod fnos;
+
 type Result<T, E = String> = std::result::Result<T, E>;
 
 uniffi::setup_scaffolding!();
@@ -67,6 +71,16 @@ pub struct SeriesCast {
 pub struct SeriesDetails {
     pub entry: LibraryEntry,
     pub people: Vec<SeriesCast>,
+    pub logo: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MediaTrack {
+    pub label: String,
+    pub language: String,
+    pub codec: String,
+    pub profile: String,
+    pub channels: Option<i32>,
 }
 
 #[derive(uniffi::Record)]
@@ -74,9 +88,16 @@ pub struct EpisodeMedia {
     pub title: String,
     pub format: String,
     pub video: String,
+    pub file_name: String,
+    pub added_date: String,
+    pub resolution: String,
+    pub video_codec: String,
+    pub dynamic_range: String,
+    pub frame_rate: Option<f64>,
+    pub video_bitrate: Option<i64>,
     pub bytes: Option<i64>,
-    pub audio: Vec<String>,
-    pub subtitles: Vec<String>,
+    pub audio: Vec<MediaTrack>,
+    pub subtitles: Vec<MediaTrack>,
 }
 
 #[derive(uniffi::Record)]
@@ -241,6 +262,7 @@ pub struct TransferRequest {
 pub struct MediaLibrary {
     source: Source,
     secret: String,
+    logos: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// 网络来源复用桌面协议，设备文件由 Android 系统选择器授权。
@@ -279,7 +301,11 @@ pub async fn connect_source(
             .unwrap_or("HTTP")
             .to_owned();
     }
-    Ok(Arc::new(MediaLibrary { source, secret }))
+    Ok(Arc::new(MediaLibrary {
+        source,
+        secret,
+        logos: Default::default(),
+    }))
 }
 
 /// 只接受 Android 解密后的媒体会话，保留登录时的设备标识。
@@ -295,7 +321,11 @@ pub fn restore_source(
     if secret.is_empty() {
         return Err(MediaError::Invalid);
     }
-    Ok(Arc::new(MediaLibrary { source, secret }))
+    Ok(Arc::new(MediaLibrary {
+        source,
+        secret,
+        logos: Default::default(),
+    }))
 }
 
 /// 指定文件版本必须仍存在且确实被选中，不能接受在线播放的首版本回退。
@@ -365,6 +395,24 @@ fn acknowledged(local: &LocalWatch, remote: &RemoteProgress) -> Option<String> {
 }
 
 impl MediaLibrary {
+    /// 记录飞牛原生字标路径，供后续图片请求直接复用而不重复查询详情。
+    fn cache_logo(&self, key: &str, logo: Option<&sources::Logo>) {
+        let Some(path) = logo.and_then(|logo| logo.native.as_deref()) else {
+            return;
+        };
+        if let Ok(mut logos) = self.logos.lock() {
+            logos.insert(key.to_owned(), path.to_owned());
+        }
+    }
+
+    /// 只读取当前账号已查到的原生字标路径，缺失时由调用方重新查询。
+    fn cached_logo(&self, key: &str) -> Option<String> {
+        self.logos
+            .lock()
+            .ok()
+            .and_then(|logos| logos.get(key).cloned())
+    }
+
     /// 旧飞牛下载沿用原标识，其余协议即使共用地址和账号也不能串用断点。
     fn scope_server(&self) -> String {
         let endpoint = &self.source.endpoint;
@@ -423,30 +471,51 @@ impl MediaLibrary {
     pub fn download_scope(&self) -> String {
         format!("{}\0{}", self.scope_server(), self.source.account)
     }
+}
 
+#[uniffi::export(async_runtime = "tokio")]
+impl MediaLibrary {
     /// 只接收片库条目标识和图片版本，不接收任意 URL。
-    pub fn poster(
+    pub async fn poster(
         &self,
         key: String,
         tag: String,
         wide: bool,
     ) -> Result<TransferRequest, MediaError> {
         let request = match key.strip_prefix("logo:") {
-            Some(id) => sources::movie_logo(&self.source, &self.secret, id, &tag)?,
+            Some(key) => {
+                let mut native = self.cached_logo(key);
+                if self.source.kind == Kind::Fn && native.is_none() {
+                    let logo = sources::lookup_logo(&self.source, &self.secret, key)
+                        .await
+                        .ok()
+                        .flatten();
+                    self.cache_logo(key, logo.as_ref());
+                    native = logo.and_then(|logo| logo.native);
+                }
+                match native {
+                    Some(path) => fnos::native_image_request(&self.source, &self.secret, &path)?,
+                    None => sources::title_logo(&self.source, &self.secret, key, &tag)?,
+                }
+            }
             None => self
                 .source
                 .artwork_request(&self.secret, &key, wide, &tag)?,
         };
         self.authorized(request, Vec::new())
     }
-}
 
-#[uniffi::export(async_runtime = "tokio")]
-impl MediaLibrary {
     /// 以空键打开根目录，子层只传已返回的条目键。
     pub async fn children(&self, key: String) -> Result<Vec<LibraryEntry>, MediaError> {
         let entries = self.source.browse(&self.secret, &key).await?;
         Ok(entries.into_iter().map(LibraryEntry::from).collect())
+    }
+
+    /// 只在字标缺失时查询当前作品的图片目录，不请求整部影片。
+    pub async fn logo_tag(&self, key: String) -> Result<Option<String>, MediaError> {
+        let logo = sources::lookup_logo(&self.source, &self.secret, &key).await?;
+        self.cache_logo(&key, logo.as_ref());
+        Ok(logo.map(|logo| logo.tag))
     }
 
     /// 剧级简介、背景与演职人员按需补齐，缺失时由客户端保留片架信息。
@@ -456,7 +525,13 @@ impl MediaLibrary {
         if body["Id"] != id || body["Type"] != "Series" {
             return Err(MediaError::Invalid);
         }
-        Ok(sources::series_details(&body, key)?)
+        let logo = sources::series_logo(&self.source, &self.secret, id, &body).await;
+        self.cache_logo(&key, logo.as_ref());
+        Ok(sources::series_details(
+            &body,
+            key,
+            logo.map(|logo| logo.tag),
+        )?)
     }
 
     /// 仅用户展开分集资料时读取原片参数，不向界面传递文件路径和认证信息。
@@ -519,8 +594,15 @@ impl MediaLibrary {
         if body["Id"] != id {
             return Err(MediaError::Server);
         }
+        let logo = sources::movie_logo(&self.source, &self.secret, &body).await;
+        self.cache_logo(&key, logo.as_ref());
         let versions = original_versions(&body)?;
-        Ok(sources::movie_details(&body, key, versions))
+        Ok(sources::movie_details(
+            &body,
+            key,
+            versions,
+            logo.map(|logo| logo.tag),
+        ))
     }
 
     /// 用户主动同步时重新取会话，写入前核对进度，写后回读确认；冲突返回空值。
@@ -630,6 +712,7 @@ mod tests {
                 secured: true,
             },
             secret: "fixture".into(),
+            logos: Default::default(),
         };
         let data = library.session_data().unwrap();
         let first = restore_source("emby".into(), address.into(), data.clone()).unwrap();
@@ -721,10 +804,10 @@ mod tests {
             ]
         });
         let versions = original_versions(&body).unwrap();
-        let info = sources::movie_details(&body, "video:demo".into(), versions);
+        let info = sources::movie_details(&body, "video:demo".into(), versions, None);
         assert_eq!(info.versions.len(), 2);
         assert_eq!(info.media["one"].format, "MKV");
-        assert_eq!(info.media["two"].audio, ["AAC"]);
+        assert_eq!(info.media["two"].audio[0].label, "AAC");
         assert_eq!(info.logo.as_deref(), Some("tag_1"));
         assert_eq!(info.people[0].role, "Lead");
         assert!(!info.entry.unwrap().folder);

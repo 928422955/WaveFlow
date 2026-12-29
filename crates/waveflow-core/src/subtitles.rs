@@ -20,6 +20,11 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+mod retime;
+mod transcript;
+pub use retime::{Shift, retime};
+pub use transcript::{Cue, transcript};
+
 const SERVICE: &str = "assrt-api";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 

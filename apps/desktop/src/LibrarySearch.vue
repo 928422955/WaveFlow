@@ -47,7 +47,7 @@ const rows=computed(()=>{
       const label=bundled?t('copyCount',{count:group.copies.length}):source
       const details=[label,hit.item.detail,saved?clock(saved.position):''].filter(Boolean).join(' · ')
       const filename=hit.item.key.split(/[\\/]/).at(-1)
-      const title=expanded.value && !hit.item.key.startsWith('video:')?filename:hit.item.name
+      const title=expanded.value && !/^(video|dlna):/.test(hit.item.key)?filename:hit.item.name
       return {hit,group,bundled,split,details,title,version:saved?.version}
     })
   })

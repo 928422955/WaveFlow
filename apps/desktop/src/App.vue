@@ -4,7 +4,8 @@ import { useI18n } from 'vue-i18n'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { ArrowDownWideNarrow, Bell, Check, ChevronLeft, ChevronRight, HardDrive, Layers, LayoutGrid } from 'lucide-vue-next'
+import { ArrowDownWideNarrow, Bell, Cast, Check, ChevronLeft, ChevronRight, HardDrive, Layers, LayoutGrid, Network } from 'lucide-vue-next'
+import { sharedFolder, sourceProtocol, type ProviderKind } from './sharedFolder'
 import AppTooltip from './AppTooltip.vue'
 import { directoryTitles, sortModes, sortTitles, type SortMode } from './collections'
 import ChoiceMenu from './ChoiceMenu.vue'
@@ -22,7 +23,7 @@ import { forgetArt, loadArtChoices } from './customArt'
 import { mergeShelf, progressBatch, rememberProgress, remoteWins } from './progress'
 import type { Card, Details } from './domain'
 import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, CloudOff, Eye, EyeOff, FolderOpen, Settings, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
-import { nextSeason, sourceLocation, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
+import { nextSeason, sourceLocation, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection } from './domain'
 import { clearHistory, forgetSource, personalShelf, saveFavorites, saveTitle } from './history'
 import { favoriteFor, fileKey } from './movieGroups'
 import { moviePosters, useMovieLibrary } from './movieLibrary'
@@ -50,14 +51,15 @@ const sources=ref<Source[]>([])
 const active=ref<Source>()
 const expandedSource=computed(()=>managedId.value??active.value?.id??sources.value[0]?.id)
 const sourceGroups=computed(()=>[
-  {key:'servers',items:sources.value.filter(source=>isMediaServer(source.kind))},
-  {key:'network',items:sources.value.filter(source=>source.kind==='dav' || source.kind==='http')},
-  {key:'local',items:sources.value.filter(source=>source.kind==='local')}
+  {key:'servers',items:sources.value.filter(source=>isMediaServer(source.kind) || source.kind==='dlna')},
+  {key:'network',items:sources.value.filter(source=>['dav','http','smb'].includes(sourceProtocol(source)))},
+  {key:'local',items:sources.value.filter(source=>sourceProtocol(source)==='local')}
 ].filter(group=>group.items.length))
 
 /** 同名协议不重复显示，网络地址仅用主机区分不同服务器。 */
 function sourceSubtitle(source:Source) {
-  const kind=t(source.kind==='local'?'folders':source.kind==='http'?'urlSource':source.kind)
+  const protocol=sourceProtocol(source)
+  const kind=t(protocol==='local'?'folders':protocol==='http'?'urlSource':protocol)
   return [kind,sourceLocation(source)].filter(label=>label && label.toLowerCase()!==source.name.toLowerCase()).join(' · ')
 }
 const trail=ref<Item[]>([])
@@ -86,7 +88,10 @@ const editError=ref('')
 const correcting=ref(false)
 const metadata=ref<HTMLDialogElement>()
 const metadataKey=ref('')
+const metadataSource=ref('')
+const metadataSaving=ref(false)
 const metadataEnabled=ref(false)
+const metadataProvider=ref<'tmdb'|'bangumi'>('tmdb')
 const metadataError=ref('')
 const scraping=ref(false)
 const scrapeProgress=ref('')
@@ -210,13 +215,14 @@ const future=shallowRef<Page[]>([])
 let navigation=0
 const restoredQueue=ref<Selection[]>()
 const shelfGate=requestGate()
-const providers:{label:string,kinds:SourceKind[]}[]=[
-  {label:'mediaServers',kinds:['fn','emby','jellyfin']},
-  {label:'fileSources',kinds:['local','dav','http']}
+const providers:{label:string,kinds:ProviderKind[]}[]=[
+  {label:'mediaServers',kinds:['fn','emby','jellyfin','dlna']},
+  {label:'fileSources',kinds:['local','smb','dav','http']}
 ]
-const icons={fn:Server,emby:Diamond,jellyfin:Triangle,local:FolderOpen,dav:Cloud,http:Link2}
-const examples={emby:'http://nas.local:8096/emby',jellyfin:'http://nas.local:8096',fn:'http://nas.local:8005',dav:'https://nas.local/dav/',http:'https://example.org/video.mkv',local:'D:\\Movies'}
+const icons={fn:Server,emby:Diamond,jellyfin:Triangle,dlna:Cast,local:FolderOpen,smb:Network,dav:Cloud,http:Link2}
+const examples={emby:'http://nas.local:8096/emby',jellyfin:'http://nas.local:8096',fn:'http://nas.local:8005',dlna:'http://nas.local:8200/rootDesc.xml',dav:'https://nas.local/dav/',http:'https://example.org/video.mkv',local:'D:\\Movies',smb:'\\\\NAS\\Movies'}
 const form=ref(newInput('fn'))
+const serverForm=computed(()=>form.value.kind!=='smb' && isMediaServer(form.value.kind))
 const begin=requestGate()
 const scrapeGate=requestGate()
 const smart=ref(false)
@@ -389,6 +395,19 @@ watch(active,source=>{
     void invoke('prepare_player').catch(()=>{})
   }
 },{once:true})
+
+watch([active,playing,scanning,settingsOpen,indexed],([source,item,busy,settings,entries],_,cleanup)=>{
+  if (source?.kind!=='local' || item || busy || settings || entries.length<3 || localStorage.getItem('localOpenings')!=='on') {
+    return
+  }
+  const timer=window.setTimeout(()=>{
+    void invoke('analyze_openings',{id:source.id}).catch(()=>backgroundFailure('scan'))
+  },10000)
+  cleanup(()=>{
+    window.clearTimeout(timer)
+    void invoke('analyze_openings',{id:null}).catch(()=>{})
+  })
+})
 
 watch(playing,item=>{
   if (item) {
@@ -737,7 +756,7 @@ watch(locale,language=>{
 },{immediate:true})
 
 /** 切换协议时重置地址与凭据，避免串用上一个来源的登录信息。 */
-function newInput(kind:SourceKind) {
+function newInput(kind:ProviderKind) {
   return {kind,name:'',endpoint:'',username:'',password:''}
 }
 
@@ -1133,7 +1152,7 @@ async function enrich(source:Source) {
   }
 
   try {
-    const enabled=await invoke<boolean>('metadata_status',{id:source.id})
+    const enabled=await invoke<string|null>('metadata_status',{id:source.id})
     if (!valid() || !enabled || playing.value) {
       return
     }
@@ -1215,7 +1234,14 @@ async function saveCorrection(reset=false) {
 
 /** 显示当前来源授权状态，不回填已保存的密钥。 */
 async function showMetadata(source:Source) {
-  metadataEnabled.value=await invoke<boolean>('metadata_status',{id:source.id})
+  const provider=await invoke<'tmdb'|'bangumi'|null>('metadata_status',{id:source.id})
+  if (active.value?.id!==source.id) {
+    return
+  }
+  metadataEnabled.value=!!provider
+  metadataSource.value=source.id
+  metadataProvider.value=provider??'tmdb'
+  metadataError.value=''
   metadataKey.value=''
   metadata.value?.showModal()
 }
@@ -1223,11 +1249,16 @@ async function showMetadata(source:Source) {
 /** 保存后刷新当前来源；失败时保持片库可用并允许修正密钥。 */
 async function configureMetadata() {
   const source=active.value
-  if (!source) {
+  if (!source || source.id!==metadataSource.value || metadataSaving.value) {
     return
   }
+  metadataSaving.value=true
   try {
-    await invoke('metadata_configure',{id:source.id,token:metadataEnabled.value?'':metadataKey.value})
+    const provider=metadataEnabled.value?null:metadataProvider.value
+    await invoke('metadata_configure',{id:source.id,provider,token:provider==='tmdb'?metadataKey.value:''})
+    if (source.id!==active.value?.id || metadataSource.value!==source.id) {
+      return
+    }
     metadata.value?.close()
     metadataError.value=''
     if (metadataEnabled.value) {
@@ -1237,8 +1268,9 @@ async function configureMetadata() {
     }
     await enableLibrary(source)
   } catch {
-    metadataError.value='metadataFailed'
+    metadataError.value=metadataProvider.value==='bangumi'?'bangumiFailed':'metadataFailed'
   } finally {
+    metadataSaving.value=false
     metadataKey.value=''
   }
 }
@@ -1327,7 +1359,7 @@ function refreshSource(source:Source) {
     }
     return
   }
-  if (!smart.value && (isMediaServer(source.kind) || source.kind==='dav')) {
+  if (!smart.value && (isMediaServer(source.kind) || source.kind==='dav' || source.kind==='dlna')) {
     return reloadDirectory(source)
   }
   invalidate(source.id)
@@ -1412,7 +1444,7 @@ function switchMode(source:Source) {
 }
 
 /** 进入具体连接页时只聚焦第一个必填项，不把旧协议的凭据带进来。 */
-async function chooseProvider(kind:SourceKind) {
+async function chooseProvider(kind:ProviderKind) {
   form.value=newInput(kind)
   requiresLogin.value=false
   revealPassword.value=false
@@ -1498,7 +1530,17 @@ async function add() {
       await selectSource(source)
       return
     }
-    const input={...form.value,name:form.value.name.trim()||t(form.value.kind)}
+    const input={...form.value,name:form.value.name.trim()||(form.value.kind==='dlna'?'':t(form.value.kind))}
+    if (input.kind==='smb') {
+      const path=sharedFolder(input.endpoint)
+      if (!path) {
+        failure.value='invalidShare'
+        return
+      }
+      input.kind='local'
+      input.endpoint=path
+      input.name=form.value.name.trim()||path.split('\\').at(-1)||t('smb')
+    }
     if (input.kind==='dav' && !requiresLogin.value) {
       input.username=''
       input.password=''
@@ -1510,6 +1552,10 @@ async function add() {
     editor.value?.close()
     await selectSource(source)
   } catch (error) {
+    if (form.value.kind==='dlna' && ['invalid','missing','protocol','auth'].includes(String(error))) {
+      failure.value='dlnaUnavailable'
+      return
+    }
     fail(error)
   } finally {
     saving.value=false
@@ -1929,7 +1975,7 @@ onBeforeUnmount(()=>{
           <small>{{t('sources')}}</small>
           <div v-for="source in sources" :key="source.id" class="source-entry">
             <button data-testid="source" :aria-current="!unified && source.id===active.id?'true':undefined" :title="source.name" @click="selectSource(source)">
-              <component :is="icons[source.kind]"/><span class="cut spacer">{{source.name}}</span>
+              <component :is="icons[sourceProtocol(source)]"/><span class="cut spacer">{{source.name}}</span>
             </button>
             <button class="remove-source" data-testid="remove" :aria-label="t('remove')+' · '+source.name" @click="requestRemoval(source)"><Trash2/></button>
           </div>
@@ -1951,14 +1997,8 @@ onBeforeUnmount(()=>{
         <button v-if="future.length" data-testid="nav-forward" :aria-label="t('goForward')" :data-tip="t('goForward')+' · Alt + →'" @click="travel(1)"><ChevronRight/></button>
       </nav>
       <strong class="cut spacer" data-tauri-drag-region>{{active?heading:t('home')}}</strong>
-      <button v-if="active && seasonPage && !detail" data-testid="up" :aria-label="t('returnTo')" @click="navigate(active,trail.slice(0,-2))"><Layers/></button>
-      <div v-if="active && !detail && !personal && !unavailable && !seasonPage && (isCatalog || unified) && section!=='genres'" class="poster-sizing" role="group" :aria-label="t('posterSize')">
-        <button v-for="(size,index) in posterSizes" :key="size" :data-testid="'poster-'+size" :aria-label="t('posterSizes.'+size)" :aria-pressed="size===posterSize" @click="posterSize=size">
-          <span aria-hidden="true" :style="{gridTemplateColumns:'repeat('+(4-index)+', 1fr)'}"><i v-for="cell in (4-index)**2" :key="cell"/></span>
-        </button>
-      </div>
       <div v-if="active && !detail && !personal && !unavailable" class="row tools">
-        <HomeLayout v-if="!settingsOpen && !search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" :unified="unified"/>
+        <HomeLayout v-if="!settingsOpen && !search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" v-model:posterSize="posterSize" :unified="unified"/>
         <button v-if="canIndex && !unified" data-testid="mode" :aria-label="t(smart?'switchFolders':'switchLibrary')" @click="switchMode(active)">
           <FolderOpen v-if="smart"/><LayoutGrid v-else/>
         </button>
@@ -2042,7 +2082,7 @@ onBeforeUnmount(()=>{
           <h2>{{t('sourceGroups.'+group.key)}} <span>{{group.items.length}}</span></h2>
           <article v-for="source in group.items" :key="source.id" class="source-card" data-testid="source-card">
             <button class="source-link" data-testid="manage-source" :aria-expanded="expandedSource===source.id" @click="managedId=expandedSource===source.id?'':source.id">
-              <component :is="icons[source.kind]" class="source-kind"/>
+              <component :is="icons[sourceProtocol(source)]" class="source-kind"/>
               <span class="cut spacer"><strong>{{source.name}}</strong><small class="cut">{{sourceSubtitle(source)}}</small></span>
               <span v-if="source.id===active?.id && !unified" class="source-current">{{t('sourceGroups.current')}}</span>
               <ChevronRight/>
@@ -2102,7 +2142,7 @@ onBeforeUnmount(()=>{
             <small>{{t(form.kind==='local'?'localSummary':form.kind+'Tip')}}</small>
           </template>
           <label v-if="form.kind==='dav'" class="auth-choice">{{t('requiresLogin')}}<input type="checkbox" role="switch" v-model="requiresLogin" @change="form.password='';revealPassword=false"/></label>
-          <template v-if="isMediaServer(form.kind)||(form.kind==='dav' && requiresLogin)">
+          <template v-if="serverForm||(form.kind==='dav' && requiresLogin)">
             <div class="input-group">
               <div class="connection-field">
                 <label for="account">{{t('user')}}</label>
@@ -2110,7 +2150,7 @@ onBeforeUnmount(()=>{
               </div>
               <div class="connection-field">
                 <label for="secret">{{t('password')}}</label>
-                <input id="secret" v-model="form.password" data-testid="password" :type="revealPassword?'text':'password'" :required="isMediaServer(form.kind)" autocomplete="off" spellcheck="false"/>
+                <input id="secret" v-model="form.password" data-testid="password" :type="revealPassword?'text':'password'" :required="serverForm" autocomplete="off" spellcheck="false"/>
                 <button type="button" :aria-label="t(revealPassword?'hidePassword':'showPassword')" @click="revealPassword=!revealPassword"><EyeOff v-if="revealPassword"/><Eye v-else/></button>
               </div>
             </div>
@@ -2122,7 +2162,7 @@ onBeforeUnmount(()=>{
           </details>
         </fieldset>
         <div v-if="failure" role="alert" class="error">{{t(failure)}}</div>
-        <button class="accent" type="submit" data-testid="save" :disabled="saving || !form.endpoint || (isMediaServer(form.kind) && (!form.username || !form.password))">
+        <button class="accent" type="submit" data-testid="save" :disabled="saving || !form.endpoint || (serverForm && (!form.username || !form.password))">
           <span v-if="saving" class="spinner"></span>{{t(saving?'connecting':reconnecting?'reconnect':form.kind==='http'?'saveAddress':'save')}}
         </button>
       </form>
@@ -2163,16 +2203,20 @@ onBeforeUnmount(()=>{
   </dialog>
   <dialog ref="metadata" @close="metadataKey=''">
     <h2>{{t('metadata')}} · {{active?.name}}</h2>
-    <p>{{t('metadataPrivacy')}}</p>
+    <p>{{t(metadataProvider==='bangumi'?'bangumiPrivacy':'metadataPrivacy')}}</p>
     <form @submit.prevent="configureMetadata">
-      <fieldset v-if="!metadataEnabled">
+      <div v-if="!metadataEnabled" class="row metadata-provider" role="group" :aria-label="t('metadata')">
+        <button type="button" :aria-pressed="metadataProvider==='tmdb'" @click="metadataProvider='tmdb';metadataError=''">TMDB</button>
+        <button type="button" data-testid="metadata-bangumi" :aria-pressed="metadataProvider==='bangumi'" @click="metadataProvider='bangumi';metadataKey='';metadataError=''">Bangumi</button>
+      </div>
+      <fieldset v-if="!metadataEnabled && metadataProvider==='tmdb'">
         <label>TMDB API Read Access Token<input v-model.trim="metadataKey" type="password" autocomplete="off" required minlength="16" maxlength="2048"/></label>
       </fieldset>
-      <small>This product uses the TMDB API but is not endorsed or certified by TMDB.</small>
+      <small v-if="metadataProvider==='tmdb'">This product uses the TMDB API but is not endorsed or certified by TMDB.</small>
       <small v-if="metadataError">{{t(metadataError)}}</small>
       <div class="row">
         <button type="button" @click="metadata?.close()">{{t('cancel')}}</button>
-        <button class="accent" :disabled="scanning">{{t(metadataEnabled?'forget':'enableMetadata')}}</button>
+        <button class="accent" :disabled="scanning || metadataSaving || active?.id!==metadataSource">{{t(metadataEnabled?'disableMetadata':'enableMetadata')}}</button>
       </div>
     </form>
   </dialog>

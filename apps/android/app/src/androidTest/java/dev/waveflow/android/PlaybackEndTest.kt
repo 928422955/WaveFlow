@@ -1,0 +1,130 @@
+package dev.waveflow.android
+
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.SurfaceView
+import android.view.ViewGroup
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.core.view.descendants
+import androidx.lifecycle.Lifecycle
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+class PlaybackEndTest {
+    @get:Rule
+    val screen = createAndroidComposeRule<MainActivity>()
+
+    /** 专用模拟器上只播放临时样片，记录换集次数，不打开下一集或改动真实片库。 */
+    @Test
+    fun endActions() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
+        val host = screen.activity
+        val preferences = (host.application as WaveFlowApp).preferences
+        val previous = preferences.autoplay
+        val clip = File.createTempFile("end-", ".mp4", host.cacheDir)
+        val fixture = instrumentation.uiAutomation.executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        ParcelFileDescriptor.AutoCloseInputStream(fixture).use { input ->
+            clip.outputStream().use { input.copyTo(it) }
+        }
+        var advances = 0
+        val player = screen.runOnUiThread {
+            LocalPlayer(host, Uri.fromFile(clip), ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY), emptyList())
+        }
+        try {
+            screen.runOnUiThread {
+                preferences.allowNext(true)
+                host.setContent {
+                    Playback(player, host.window, "First", {}, null, null, {}, false, onlineNext = { advances++ })
+                }
+            }
+            val card = screen.onNodeWithTag("next-card")
+            val replay = screen.onNodeWithContentDescription(host.getString(R.string.replay))
+            screen.waitUntil(10000) { player.ready && !player.paused }
+            screen.runOnIdle {
+                assertTrue(surface(host).keepScreenOn)
+                host.sleep.set(1, startedAt = SystemClock.elapsedRealtime() - 59_000L)
+            }
+            screen.waitUntil(4000) { player.paused && host.sleep.minutes == 0 }
+            screen.runOnIdle {
+                assertFalse(surface(host).keepScreenOn)
+                assertEquals(0, host.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                player.toggle()
+            }
+            finishClip(player, host)
+            screen.waitUntil(3000) { card.isDisplayed() }
+            val bounds = card.fetchSemanticsNode().boundsInRoot
+            assertTrue(replay.fetchSemanticsNode().boundsInRoot.bottom <= bounds.top)
+            screen.runOnIdle { assertFalse(surface(host).keepScreenOn) }
+            screen.onNodeWithText(host.getString(R.string.keep_position)).performClick()
+            card.assertDoesNotExist()
+            screen.mainClock.advanceTimeBy(5200)
+            assertEquals(0, advances)
+            replay.performClick()
+            finishClip(player, host)
+            screen.onNodeWithTag("next-now").performClick()
+            screen.mainClock.advanceTimeBy(5200)
+            assertEquals(1, advances)
+            replay.performClick()
+            finishClip(player, host)
+            screen.waitUntil(3000) { card.isDisplayed() }
+            screen.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
+            screen.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            screen.mainClock.advanceTimeBy(5200)
+            card.assertDoesNotExist()
+            assertEquals(1, advances)
+            replay.performClick()
+            screen.waitUntil(10000) { player.ready && !player.completed }
+            screen.runOnIdle { host.sleep.set(-1) }
+            finishClip(player, host)
+            screen.mainClock.advanceTimeBy(5200)
+            card.assertDoesNotExist()
+            assertEquals(1, advances)
+            screen.runOnIdle { assertEquals(0, host.sleep.minutes) }
+            replay.performClick()
+            finishClip(player, host)
+            screen.waitUntil(3000) { card.isDisplayed() }
+            screen.mainClock.advanceTimeBy(5200)
+            screen.waitUntil(6000) { advances == 2 }
+            screen.mainClock.advanceTimeBy(5200)
+            assertEquals(2, advances)
+            card.assertDoesNotExist()
+        } finally {
+            screen.runOnUiThread {
+                preferences.allowNext(previous)
+                player.close()
+                host.finish()
+            }
+            clip.delete()
+        }
+    }
+
+    /** 在实际解码后跳到片尾附近，等待内核自然报告结束，不能用手动回调代替完播。 */
+    private fun finishClip(player: LocalPlayer, host: MainActivity) {
+        screen.waitUntil(10000) { player.ready && !player.completed && player.duration > 3 }
+        screen.runOnIdle {
+            assertTrue(surface(host).keepScreenOn)
+            player.seek(player.duration - 2)
+        }
+        screen.waitUntil(8000) { player.completed }
+        screen.runOnIdle { assertTrue(player.verifiedEnd) }
+    }
+
+    /** 从当前播放窗口读取真实视频表面，不把测试框架的窗口标志当成播放器状态。 */
+    private fun surface(host: MainActivity): SurfaceView =
+        (host.window.decorView as ViewGroup).descendants.filterIsInstance<SurfaceView>().single()
+}

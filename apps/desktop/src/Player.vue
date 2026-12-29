@@ -13,7 +13,7 @@ import { RecoveryTimeline, StreamRecovery } from './recovery'
 import { chapterMatches, editQueue, orderedQueue, queueKey, queueMatches, queuePage, queuePageSize, restoreQueue, sleepElapsed, subtitleTiming, type QueueEdit, type Removal } from './playbackTools'
 import { preferenceKey, preferenceScopes, readPreference, type Preference, type Scope } from './preferences'
 import { bufferRate, byteSize, streamRate, type BufferSample } from './playbackStats'
-import { QualityMonitor, qualityRate, type Quality } from './autoQuality'
+import { QualityMonitor, profileId, qualityGroups, qualityName, qualityRate, type Quality } from './autoQuality'
 import { playbackCommand, readShortcuts } from './shortcuts'
 import { ContextMenuContent, ContextMenuItem, ContextMenuPortal, ContextMenuRoot, ContextMenuTrigger, ListboxContent, ListboxItem, ListboxRoot, TabsRoot, TabsList, TabsTrigger, TabsIndicator, TabsContent } from 'reka-ui'
 import ChoiceMenu from './ChoiceMenu.vue'
@@ -25,9 +25,11 @@ import type { Version } from './domain'
 import { activeSegment, canSkipIntro, customIntro, mergeSegments, type Chapter, type Segment } from './segments'
 import { autoSubtitleCandidate, searchLanguage, subtitleIdentity, subtitleProfile, type SubtitleHit } from './subtitleSearch'
 import OnlineSubtitles from './OnlineSubtitles.vue'
+import SubtitleTranscript from './SubtitleTranscript.vue'
+import { reviewed, reviewScope } from './subtitleReviews'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Bookmark, BookmarkPlus, LocateFixed, Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, ArrowRight, Settings, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Pause, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Trash2, Volume2, VolumeX, X, Gauge, MonitorPlay } from 'lucide-vue-next'
-import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, trackTitle, bitmapFormat, subtitleRows, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, savedSidecar, requestGate, resolveTrack, secondaryTrack, subtitleExtensions, subtitlePreference, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
+import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, trackTitle, bitmapFormat, subtitleRows, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, savedSidecar, requestGate, resolveTrack, secondaryTrack, subtitleExtensions, subtitlePreference, savedSubtitle, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
 
 const props=defineProps<{item:Selection,queue:Selection[],account:SavedTitle[],dragging?:'video'|'subtitle',intent?:'resume'|'restart'}>()
 const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[]}>()
@@ -104,6 +106,9 @@ let dismissOnly=false
 const nearTop=ref(false)
 const tab=ref('subtitle')
 const styling=ref(false)
+const dialogue=ref(false)
+const syncAnchor=ref<{start:number;offset:number}>()
+const onlinePanel=ref<InstanceType<typeof OnlineSubtitles>>()
 const editingDefaults=ref(false)
 const editingColors=ref(false)
 const colorButton=ref<HTMLButtonElement>()
@@ -264,12 +269,17 @@ const aspectOptions=computed(()=>[
   {value:'wide',label:'16:9'},{value:'classic',label:'4:3'},{value:'cinema',label:'2.39:1'}
 ])
 const sdr=ref(localStorage.getItem('sdr')==='true')
+const sdrTransfer=ref<'auto'|'off'>(localStorage.getItem('sdrTransfer')==='off'?'off':'auto')
 const adjustments=['brightness','contrast','saturation'] as const
 type Adjustment=typeof adjustments[number]
 const colors=ref({brightness:0,contrast:0,saturation:0})
 const stereo=ref(localStorage.getItem('stereo')==='true')
 const nightMode=ref(localStorage.getItem('nightMode')==='true')
+const profiles=['original','voice','bass','level']
+const soundProfile=ref(profiles.find(name=>name===localStorage.getItem('soundProfile'))??'original')
+const soundOptions=computed(()=>profiles.map(value=>({value,label:t('sound_'+value)})))
 const hdrOptions=computed(()=>[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}])
+const transferOptions=computed(()=>[{value:'auto',label:t('transferAuto')},{value:'off',label:t('transferDirect')}])
 const channelOptions=computed(()=>[{value:'auto',label:t('followSystem')},{value:'stereo',label:t('stereo')}])
 const adjustmentFailed=ref(false)
 let lastDiagnostic=0
@@ -371,22 +381,69 @@ function qualityFailure(error:unknown) {
     default: return 'unavailable'
   }
 }
-const qualityOptions=computed(()=>{
+const qualityChoices=computed(()=>{
   const current=rendition.value
-  const choices=current && !renditions.value.some(entry=>profileId(entry)===profileId(current))
+  return current && !renditions.value.some(entry=>profileId(entry)===profileId(current))
     ?[current,...renditions.value]:renditions.value
+})
+const qualityGroupsList=computed(()=>qualityGroups(qualityChoices.value))
+const activeQualityGroup=computed(()=>{
+  const current=rendition.value
+  if (!current) {
+    return undefined
+  }
+  const id=profileId(current)
+  return qualityGroupsList.value.find(group=>group.entries.some(entry=>profileId(entry)===id))
+})
+const resolutionValue=computed(()=>{
+  if (automaticQuality.value) {
+    return 'auto'
+  }
+  if (!rendition.value) {
+    return 'direct'
+  }
+  return activeQualityGroup.value?.label??'direct'
+})
+const bitrateValue=computed(()=>{
+  if (automaticQuality.value) {
+    return 'auto'
+  }
+  return rendition.value?String(rendition.value.bitrate):'direct'
+})
+const originalQuality=computed(()=>{
   const original=versions.value.find(entry=>entry.active)
-  return [
-    {value:'direct',label:t('directQuality'),detail:resolutionLabel(original)||t('notice.original')},
-    {value:'auto',label:t('autoQuality'),detail:t('notice.qualityAuto')},
-    ...[...choices].sort((left,right)=>right.bitrate-left.bitrate).map(entry=>({
-      value:profileId(entry),label:entry.resolution,detail:qualityRate(entry,choices)
-    }))
-  ]
+  const rate=original?.bitrate
+  return [resolutionLabel(original),rate && rate>0?Number((rate/1000000).toFixed(1))+' Mbps':''].filter(Boolean).join(' · ')
+})
+/** 分辨率选择器只列原画、聚合后的分辨率档和自动，码率折叠到独立选择器。 */
+const resolutionOptions=computed(()=>{
+  const options=[{value:'direct',label:t('directQuality'),detail:originalQuality.value}]
+  for (const group of qualityGroupsList.value) {
+    options.push({value:group.label,label:group.label,detail:''})
+  }
+  options.push({value:'auto',label:t('autoQuality'),detail:''})
+  return options
+})
+/** 码率选择器跟随当前分辨率；原画与自动模式仅展示不可切换的状态。 */
+const bitrateOptions=computed(()=>{
+  if (automaticQuality.value) {
+    return [{value:'auto',label:t('autoQuality'),detail:''}]
+  }
+  if (!rendition.value) {
+    const original=versions.value.find(entry=>entry.active)
+    const rate=original?.bitrate
+    const label=rate && rate>0?Number((rate/1000000).toFixed(1))+' Mbps':t('directQuality')
+    return [{value:'direct',label,detail:''}]
+  }
+  const group=activeQualityGroup.value
+  if (!group) {
+    return [{value:String(rendition.value.bitrate),label:qualityRate(rendition.value,qualityChoices.value),detail:''}]
+  }
+  return group.entries.map(entry=>({value:String(entry.bitrate),label:qualityRate(entry,qualityChoices.value),detail:''}))
 })
 const currentQuality=computed(()=>{
   if (rendition.value) {
-    return [qualityLabel(undefined,state.value),qualityRate(rendition.value,renditions.value)].filter(Boolean).join(' · ')
+    return [qualityLabel(undefined,state.value),qualityRate(rendition.value,qualityChoices.value)].filter(Boolean).join(' · ')
   }
   return qualityLabel(versions.value.find(entry=>entry.active),state.value)
 })
@@ -412,7 +469,7 @@ const versionOptions=computed(()=>versions.value.map(entry=>{
   const quality=qualityLabel(entry)
   return {value:entry.id,label:quality?quality+'  ·  '+entry.title.replace(/ · \d+p$/,''):entry.title}
 }))
-let switching:{position:number;paused:boolean;audio?:string;qualityId?:string}|undefined
+let switching:{position:number;paused:boolean;audio?:string;qualityId?:string;subHidden?:boolean;picture?:boolean}|undefined
 let recovery=new StreamRecovery()
 let recoveryVersion:string|undefined
 const windowApi=getCurrentWindow()
@@ -461,6 +518,7 @@ function showPanel(name:Panel) {
   detailed.value=name==='stats'
   adjustmentFailed.value=false
   queueFilter.value=''
+  dialogue.value=false
   styling.value=false
   editingDefaults.value=false
   editingColors.value=false
@@ -603,11 +661,6 @@ function progressKey(field='position') {
   return playbackKey(field,props.item.id,props.item.key,version.value)
 }
 
-/** 分辨率相同的多个码率不能合并为一个选项。 */
-function profileId(entry:Quality) {
-  return entry.resolution+':'+entry.bitrate
-}
-
 /** 原画起播，按本次播放显式启用；手选任意档位即停止自动调整。 */
 function chooseQuality(id:string) {
   if (qualityStatus.value==='switching') {
@@ -616,25 +669,70 @@ function chooseQuality(id:string) {
   automaticQuality.value=id==='auto'
   qualityMonitor=new QualityMonitor()
   if (automaticQuality.value || id===(rendition.value?profileId(rendition.value):'direct')) {
-    notice.value?.show(MonitorPlay,t('quality'),qualityOptions.value.find(entry=>entry.value===id)?.label)
+    notice.value?.show(MonitorPlay,t('quality'),automaticQuality.value?t('autoQuality'):rendition.value?qualityName(rendition.value):t('directQuality'))
     return
   }
   void switchQuality(id)
 }
 
-/** 轨道切换、拖动、外挂字幕与暂停期间不主动重开，自动调整不改变用户保存的原画偏好。 */
+/** 切换分辨率时优先沿用同码率档，没有对应档位就取该分辨率的最高码率。 */
+function chooseResolution(value:string) {
+  if (value==='direct' || value==='auto') {
+    chooseQuality(value)
+    return
+  }
+  const group=qualityGroupsList.value.find(entry=>entry.label===value)
+  if (!group) {
+    return
+  }
+  const current=rendition.value
+  const target=current?group.entries.find(entry=>entry.bitrate===current.bitrate)??group.entries[0]:group.entries[0]
+  if (target) {
+    chooseQuality(profileId(target))
+  }
+}
+
+/** 只在当前分辨率组内切换码率档位。 */
+function chooseBitrate(value:string) {
+  const target=activeQualityGroup.value?.entries.find(entry=>String(entry.bitrate)===value)
+  if (target) {
+    chooseQuality(profileId(target))
+  }
+}
+
+/** 只自动重开能按文件标识恢复的外挂轨，避免把临时轨号带到另一条流。 */
+function resumableSubtitles(snap:Snapshot) {
+  if (snap.tracks.some(track=>track.calibrated)) {
+    return false
+  }
+  for (const [id,field] of [[selectedSub.value,'assrt'],[snap.secondarySubtitle,'secondaryFile']] as const) {
+    if (!id) {
+      continue
+    }
+    const file=externalSubs.get(id)
+    if (file && localStorage.getItem(progressKey(field))===JSON.stringify(file)) {
+      continue
+    }
+    if (field==='secondaryFile' || file || Object.values(mountedSubs.value).includes(id) || primarySubtitle.value?.external) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 轨道切换、拖动与暂停期间不主动重开，自动调整不改变用户保存的原画偏好。 */
 function monitorQuality(snap:Snapshot,now:number) {
   const signal=snap.signal
   if (!signal || !automaticQuality.value || now<nextQualitySample || !ready.value || snap.seeking ||
-    snap.paused || snap.ended || snap.position<3 || snap.duration-snap.position<10 || snap.secondarySubtitle ||
-    externalSubs.has(selectedSub.value) || Object.values(mountedSubs.value).includes(selectedSub.value) ||
+    snap.paused || snap.ended || snap.position<3 || snap.duration-snap.position<10 ||
+    applying.value || matching.value || !resumableSubtitles(snap) ||
     qualityStatus.value==='switching' || panel.value || scrubbing.value!==undefined || seekClock.value.target!==undefined) {
     return
   }
   const currentRate=rendition.value?.bitrate || versions.value.find(entry=>entry.active)?.bitrate ||
     (signal.videoBitrate??0)+(signal.audioBitrate??0)
   const target=qualityMonitor.next(now,renditions.value,{
-    currentRate,cache:snap.cache,buffering:snap.buffering,speed:snap.speed,decoderDropped:snap.decoderDropped,
+    currentRate,transcoding:!!rendition.value,cache:snap.cache,buffering:snap.buffering,speed:snap.speed,decoderDropped:snap.decoderDropped,
     bytesPerSecond:signal.bytesPerSecond??0,edge:Math.min(snap.width,snap.height),
     display:Math.round(Math.min(screen.width,screen.height)*window.devicePixelRatio)
   })
@@ -660,7 +758,7 @@ async function switchQuality(id:string) {
       if (session===playbackId.value && !closing) {
         automaticQuality.value=false
         if (error==='qualityRollback' && state.value) {
-          void start(version.value,{position:currentPosition.value,paused:state.value.paused,qualityId:id})
+          void start(version.value,{position:currentPosition.value,paused:state.value.paused,qualityId:id,subHidden:!state.value.subEnabled,picture:panel.value==='picture'})
           return
         }
         if (error==='qualityAuthorization' || error==='qualityUnavailable' || error==='qualityIncompatible') {
@@ -677,7 +775,7 @@ async function switchQuality(id:string) {
     }
   }
   remember()
-  void start(version.value,{position:currentPosition.value,paused:state.value.paused,qualityId:id},choice)
+  void start(version.value,{position:currentPosition.value,paused:state.value.paused,qualityId:id,subHidden:!state.value.subEnabled,picture:panel.value==='picture'},choice)
 }
 
 /** 切换剪辑时仅传递已手选的配音特征，不复制数字轨号到其他剪辑。 */
@@ -770,7 +868,8 @@ async function action(type:string,value?:number|boolean,rememberChoice=false) {
     if (revision!==generation) {
       return
     }
-    if (rememberChoice && (!rendition.value || type!=='audio' && type!=='subtitle')) {
+    const fileSelection=type==='subtitle' && typeof value==='number' && (!value || externalSubs.has(value))
+    if (rememberChoice && (!rendition.value || fileSelection || type!=='audio' && type!=='subtitle')) {
       if (type==='subtitle' && typeof value==='number') {
         rememberSubtitle(value)
       } else {
@@ -849,6 +948,15 @@ function announceControl(type:string,value?:number|boolean) {
   }
 }
 
+/** 不将未报告的色阶猜成全范围，保留播放器实际反馈。 */
+function colorRange(levels?:string) {
+  switch (levels) {
+    case 'full': return t('rangeFull')
+    case 'limited': return t('rangeLimited')
+    default: return ''
+  }
+}
+
 /** 只在查看信息时格式化原生 OSD；分开显示源帧率、解码估计值和显示器刷新率。 */
 function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
   const rows:[string,string][]=[]
@@ -890,8 +998,8 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
   add('bitrate',streamRate(signal.videoBitrate))
   add('rate',signal.fps && Number(signal.fps.toFixed(3))+' fps',signal.displayHz && signal.displayHz.toFixed(2)+' Hz')
   add('fpsEstimate',signal.estimatedFps && signal.estimatedFps.toFixed(2)+' fps')
-  add('signal',signal.primaries,signal.transfer,signal.pixelFormat)
-  add('targetColor',signal.targetPrimaries,signal.targetTransfer)
+  add('signal',signal.primaries,signal.transfer,signal.pixelFormat,colorRange(signal.inputLevels))
+  add('targetColor',signal.targetPrimaries,signal.sdrShader?'sRGB':signal.targetTransfer,colorRange(signal.outputLevels))
   add('decode',snap.decoder==='no'?t('soft'):snap.decoder,snap.renderer)
   add('frameLoss',snap.decoderDropped+' / '+snap.dropped)
   if (audioTrack) {
@@ -908,7 +1016,7 @@ function diagnosticRows(snap:Snapshot,signal:NonNullable<Snapshot['signal']>) {
 }
 
 /** 非必要的画面、声道和 OSD 操作失败时保留播放，不进入开片失败页。 */
-async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'stereo'|'nightMode'|'audioDelay'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null) {
+async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'sdrTransfer'|'stereo'|'nightMode'|'soundProfile'|'audioDelay'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null) {
   const revision=generation
   if (!playbackId.value || closing) {
     return false
@@ -946,7 +1054,12 @@ async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'subPres
       case 'audioDelay': localStorage.setItem(progressKey(type),String(value)); break
       case 'stereo': stereo.value=Boolean(value); localStorage.setItem(type,String(value)); break
       case 'nightMode': nightMode.value=Boolean(value); localStorage.setItem(type,String(value)); break
+      case 'soundProfile':
+        soundProfile.value=String(value)
+        localStorage.setItem(type,soundProfile.value)
+        break
       case 'sdr': sdr.value=Boolean(value); localStorage.setItem(type,String(value)); break
+      case 'sdrTransfer': sdrTransfer.value=value==='off'?'off':'auto'; localStorage.setItem(type,sdrTransfer.value); break
     }
     return true
   } catch {
@@ -1003,7 +1116,7 @@ async function applySource(index:number,automatic=false,secondary=false) {
         notice.value?.show(Captions,t(secondary?'secondSub':'subtitle'),trackLabel(entry,String(index+1)))
       }
       if (secondary) {
-        if (!automatic && !rendition.value) {
+        if (!automatic) {
           clearSecondary()
           localStorage.setItem(progressKey('secondarySidecar'),JSON.stringify(serverSubs.value[index]))
         }
@@ -1067,7 +1180,9 @@ async function restoreOnline(revision:number,field='assrt') {
     return track
   } catch (error) {
     if (revision===generation && error!=='cancelled' && localStorage.getItem(key)===raw) {
-      localStorage.removeItem(key)
+      if (error!=='playback') {
+        localStorage.removeItem(key)
+      }
     }
   }
 }
@@ -1092,7 +1207,11 @@ async function matchSubtitle(revision:number,snap:Snapshot) {
     if (revision!==generation || !current() || online.value || !autoSubs.value || language!==preferredSub.value) {
       return
     }
-    const hits=entries.map(entry=>({...entry,provider:'xunlei' as const}))
+    const scope=localStorage.getItem('subtitleReviews')?await reviewScope(session):''
+    if (revision!==generation || !current()) {
+      return
+    }
+    const hits=reviewed(entries.map(entry=>({...entry,provider:'xunlei' as const})),scope)
     matchStatus.value='matching'
     let best=autoSubtitleCandidate(hits,item,language,snap.duration,undefined,subtitleVersion.value)
     if (!best && hits.length && syncEnabled.value) {
@@ -1169,7 +1288,7 @@ async function discover(revision:number,snap:Snapshot,saved:string|null,pendingS
         return
       }
     }
-    if (rendition.value || saved==='0') {
+    if (saved==='0') {
       return
     }
     const secondary=savedSidecar(entries,localStorage.getItem(progressKey('secondarySidecar')))
@@ -1210,7 +1329,7 @@ async function chooseSecondary(value:string) {
     return
   }
   subtitleNotice(id,true)
-  if (rendition.value) {
+  if (rendition.value && id && !externalSubs.has(id)) {
     return
   }
   clearSecondary()
@@ -1311,7 +1430,22 @@ function adjustDelay(seconds:number) {
 }
 
 /** 恢复文字样式、字号与垂直位置，同时只清零当前版本的时间偏移。 */
-function resetSubtitles() {
+async function resetSubtitles() {
+  syncAnchor.value=undefined
+  if (primarySubtitle.value?.calibrated) {
+    const session=playbackId.value
+    try {
+      await invoke('subtitle_calibrate',{track:selectedSub.value,generation:session,language:preferredSub.value,edit:'reset'})
+    } catch {
+      if (session===playbackId.value) {
+        notice.value?.show(Captions,t('adjustError'))
+      }
+      return
+    }
+    if (session!==playbackId.value) {
+      return
+    }
+  }
   if (!bitmapSub.value && subPreset.value!=='standard') {
     void adjust('subPreset','standard')
   }
@@ -1824,7 +1958,7 @@ async function poll(revision:number) {
       lastPosition=checkpoint(last.position,snap.duration)
       const savedSub=localStorage.getItem(progressKey('subtitle'))
       const originalSub=selectedSub.value
-      const fileSub=!rendition.value && savedSub!=='0'?await restoreOnline(revision,'secondaryFile'):undefined
+      const fileSub=savedSub!=='0'?await restoreOnline(revision,'secondaryFile'):undefined
       if (revision!==generation) {
         return
       }
@@ -1832,7 +1966,9 @@ async function poll(revision:number) {
       if (revision!==generation) {
         return
       }
-      const subtitle=rendition.value || cached || localStorage.getItem(progressKey('sidecar'))?undefined:resolveTrack(snap.tracks,'sub',savedSub,preferredSub.value)
+      const subtitle=cached || localStorage.getItem(progressKey('sidecar'))?undefined:
+        rendition.value?savedSubtitle(snap.tracks,savedSub,true):
+        resolveTrack(snap.tracks,'sub',savedSub,preferredSub.value)
       const profile=profileKey.value?localStorage.getItem(profileKey.value):null
       const previous=switching?.audio && !localStorage.getItem(preferenceKey(scopes.value,'file','preferredAudio'))?switching.audio:undefined
       const audioId=rendition.value?undefined:resolveTrack(snap.tracks,'audio',localStorage.getItem(progressKey('audio')),preferredAudio.value,profile,previous)
@@ -1844,13 +1980,23 @@ async function poll(revision:number) {
         return
       }
       const secondary=fileSub??secondaryTrack(snap.tracks,localStorage.getItem(progressKey('secondarySubtitle')),primary)
-      if (!rendition.value && primary && secondary && primary!==secondary) {
+      if (primary && secondary && primary!==secondary) {
         await adjust('secondarySubtitle',secondary)
         if (revision!==generation) {
           return
         }
       }
-      void discover(revision,snap,savedSub,primary?undefined:secondary)
+      const discovered=discover(revision,snap,savedSub,primary?undefined:secondary)
+      if (switching?.subHidden) {
+        await discovered
+        if (revision!==generation) {
+          return
+        }
+        await action('subEnabled',false)
+        if (revision!==generation) {
+          return
+        }
+      }
       if (audioId!==undefined && audioId!==selectedAudio.value) {
         await action('audio',audioId)
       }
@@ -1864,6 +2010,12 @@ async function poll(revision:number) {
         }
       }
       const soundOffset=Number(localStorage.getItem(progressKey('audioDelay')))
+      if (audio.value.length && localStorage.getItem('soundProfile')!==null) {
+        await adjust('soundProfile',soundProfile.value)
+        if (revision!==generation) {
+          return
+        }
+      }
       if (localStorage.getItem('nightMode')!==null && audio.value.length) {
         await adjust('nightMode',nightMode.value)
         if (revision!==generation) {
@@ -1919,7 +2071,7 @@ async function poll(revision:number) {
       ready.value=true
       if (carry?.qualityId && !failure.value && !closing) {
         const current=rendition.value
-        const label=current?current.resolution+' · '+qualityRate(current):t(carry.qualityId==='direct'?'directQuality':'notice.restored')
+        const label=current?qualityName(current)+' · '+qualityRate(current):t(carry.qualityId==='direct'?'directQuality':'notice.restored')
         notice.value?.show(MonitorPlay,t('quality'),label)
       }
     }
@@ -1954,11 +2106,17 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality,
   }
   const preparedFor=quality?[playbackId.value,quality]:undefined
   switching=carry
-  rendition.value=undefined
+  if (!carry?.picture) {
+    rendition.value=undefined
+  }
   if (!quality || !automaticQuality.value) {
     automaticQuality.value=false
-    renditions.value=[]
-    qualityStatus.value='idle'
+    if (carry?.picture) {
+      qualityStatus.value=quality?'switching':'ready'
+    } else {
+      renditions.value=[]
+      qualityStatus.value='idle'
+    }
   } else {
     qualityStatus.value='ready'
   }
@@ -2004,7 +2162,9 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality,
   externalSubs.clear()
   aspect.value='fit'
   adjustmentFailed.value=false
-  panel.value=undefined
+  if (!carry?.picture) {
+    panel.value=undefined
+  }
   chapters.value=[]
   localIntro.value=undefined
   failure.value=''
@@ -2022,6 +2182,11 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality,
       editScope.value=scopes.value.has('series')?'series':'global'
       if (transcoding) {
         rendition.value=quality
+      } else if (carry?.picture) {
+        rendition.value=undefined
+      }
+      if (carry?.picture) {
+        qualityStatus.value='ready'
       }
       if (version.value) {
         localStorage.setItem(versionKey,version.value)
@@ -2046,6 +2211,9 @@ async function start(requested?:string,carry?:typeof switching,quality?:Quality,
       }
       if (localStorage.getItem('sdr')!==null && revision===generation) {
         await adjust('sdr',sdr.value)
+      }
+      if (localStorage.getItem('sdrTransfer')!==null && revision===generation) {
+        await adjust('sdrTransfer',sdrTransfer.value)
       }
       if (localStorage.getItem('stereo')!==null && revision===generation) {
         await adjust('stereo',stereo.value)
@@ -2330,7 +2498,15 @@ async function keydown(event:KeyboardEvent) {
       return
     }
     if (panel.value==='tracks' && online.value) {
+      if (onlinePanel.value) {
+        void onlinePanel.value.back()
+        return
+      }
       online.value=false
+      return
+    }
+    if (panel.value==='tracks' && dialogue.value) {
+      dialogue.value=false
       return
     }
     if (panel.value==='tracks' && (styling.value || editingDefaults.value)) {
@@ -2518,14 +2694,15 @@ watch([playbackId,ready,()=>!!state.value?.paused || !!state.value?.ended,active
 })
 watch([playbackId,community,ready],([session,allowed,loaded],_,onCleanup)=>{
   markers.value=[]
-  if (!loaded || !session || !syncEnabled.value) {
+  const local=!!props.item.id && !syncEnabled.value && localStorage.getItem('localOpenings')==='on'
+  if (!loaded || !session || !syncEnabled.value && !local) {
     return
   }
   let current=true
   onCleanup(()=>{current=false})
-  void invoke<Segment[]>('media_segments',{generation:session,community:allowed}).then(result=>{
+  void invoke<Segment[]>('media_segments',{generation:session,community:allowed,local}).then(result=>{
     if (current) {
-      markers.value=result
+      markers.value=local?result.map(segment=>({...segment,inferred:true})):result
     }
   }).catch(()=>{})
 })
@@ -2536,6 +2713,9 @@ watch(()=>seekClock.value.target,target=>{
   }
 })
 watch([online,preferredSub],cancelMatch)
+watch([playbackId,selectedSub,()=>state.value?.subDelay],()=>{
+  syncAnchor.value=undefined
+})
 watch([()=>panel.value==='tracks' && tab.value==='audio',playbackId,()=>state.value?.audioRevision],([visible,session,revision],_,onCleanup)=>{
   const preference=localStorage.getItem('audioDevice')
   if (!session || revision===undefined || !visible && (!preference || preference==='auto')) {
@@ -2798,23 +2978,35 @@ onBeforeUnmount(()=>{
           </ListboxContent>
         </ListboxRoot>
         <template v-else>
-        <div v-if="editingColors" class="panel-head">
-          <button ref="colorBack" data-testid="color-back" :aria-label="t('goBack')" @click="showColors(false)"><ArrowLeft/></button>
-          <strong class="spacer">{{t('colorSettings')}}</strong>
-          <button v-if="adjustments.some(key=>colors[key])" data-testid="reset-picture" :aria-label="t('resetPicture')" @click="resetPicture"><RotateCcw/></button>
-        </div>
-        <div v-if="editingColors" class="panel-scroll style-pane color-adjustments">
-          <label v-for="key in adjustments" :key="key">
-            <span>{{t(key)}}</span><output>{{colors[key]}}</output>
-            <input type="range" :data-testid="key" min="-100" max="100" :value="colors[key]" :style="{'--fill':(100+colors[key])/2+'%'}" @input="adjust(key,value($event))"/>
-          </label>
-          <small v-if="adjustmentFailed" role="status">{{t('adjustError')}}</small>
-        </div>
+        <template v-if="editingColors">
+          <div class="panel-head">
+            <button ref="colorBack" data-testid="color-back" :aria-label="t('goBack')" @click="showColors(false)"><ArrowLeft/></button>
+            <strong class="spacer">{{t('colorSettings')}}</strong>
+            <button v-if="adjustments.some(key=>colors[key])" data-testid="reset-picture" :aria-label="t('resetPicture')" @click="resetPicture"><RotateCcw/></button>
+          </div>
+          <div class="panel-scroll style-pane color-adjustments">
+            <label v-for="key in adjustments" :key="key">
+              <span>{{t(key)}}</span><output>{{colors[key]}}</output>
+              <input type="range" :data-testid="key" min="-100" max="100" :value="colors[key]" :style="{'--fill':(100+colors[key])/2+'%'}" @input="adjust(key,value($event))"/>
+            </label>
+            <small v-if="adjustmentFailed" role="status">{{t('adjustError')}}</small>
+          </div>
+        </template>
         <div v-else class="panel-scroll picture-options">
           <div class="quality" :aria-busy="qualityStatus==='loading' || qualityStatus==='switching'">
-            <ChoiceMenu v-if="renditions.length || rendition" test-id="quality" :options="qualityOptions" :model-value="automaticQuality?'auto':rendition?profileId(rendition):'direct'" :disabled="qualityStatus==='switching'" :label="t('quality')+' · '+t('bitrate')" @update:model-value="chooseQuality" @opened="menuOpen=$event">
-              <span class="spacer">{{qualityStatus==='switching'?t('notice.switching'):t('quality')}}</span>
-            </ChoiceMenu>
+            <template v-if="renditions.length || rendition">
+              <ChoiceMenu test-id="quality" :options="resolutionOptions"
+                :model-value="resolutionValue" :label="t('resolution')" :disabled="qualityStatus==='switching'"
+                @update:model-value="chooseResolution" @opened="menuOpen=$event">
+                <span class="spacer">{{t(qualityStatus==='switching'?'notice.switching':'resolution')}}</span>
+              </ChoiceMenu>
+              <ChoiceMenu test-id="quality-bitrate" :options="bitrateOptions"
+                :model-value="bitrateValue" :label="t('bitrate')"
+                :disabled="qualityStatus==='switching' || automaticQuality || !rendition"
+                @update:model-value="chooseBitrate" @opened="menuOpen=$event">
+                <span class="spacer">{{t('bitrate')}}</span>
+              </ChoiceMenu>
+            </template>
             <div v-else class="row direct-quality" data-testid="direct-quality" :data-state="qualityStatus" :data-tip="qualityStatus==='unavailable'?t('qualityUnavailable'):undefined">
               <span class="spacer">{{t('quality')}}</span>
               <span v-if="qualityStatus==='loading'" class="loading-quality" :aria-label="t('loading')"></span>
@@ -2834,6 +3026,9 @@ onBeforeUnmount(()=>{
           <ChoiceMenu test-id="hdr" :options="hdrOptions" :model-value="sdr?'sdr':'auto'" :label="t('hdrMode')" @opened="menuOpen=$event" @update:model-value="adjust('sdr',$event==='sdr')">
             <span class="spacer">{{t('hdrMode')}}</span>
           </ChoiceMenu>
+          <ChoiceMenu test-id="sdr-transfer" :options="transferOptions" :model-value="sdrTransfer" :label="t('sdrTransfer')" @opened="menuOpen=$event" @update:model-value="adjust('sdrTransfer',$event)">
+            <span class="spacer">{{t('sdrTransfer')}}</span>
+          </ChoiceMenu>
           <button ref="colorButton" data-testid="picture-colors" @click="showColors(true)">
             <span class="spacer">{{t('colorSettings')}}</span><ChevronRight/>
           </button>
@@ -2844,12 +3039,16 @@ onBeforeUnmount(()=>{
       </Transition>
       <Transition name="sheet">
       <aside v-if="panel==='tracks'" class="track-panel track-dialog" :class="{'online-panel':online}" data-testid="track-panel" @contextmenu="!($event.target as Element).closest('input') && $event.preventDefault()">
-          <OnlineSubtitles v-if="online && playbackId && state?.loaded" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :profile="subtitleVersion" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="chooseExternal"/>
+          <OnlineSubtitles v-if="online && playbackId && state?.loaded" ref="onlinePanel" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :position="currentPosition" :profile="subtitleVersion" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="chooseExternal"/>
+          <SubtitleTranscript v-else-if="dialogue && primarySubtitle?.external && state" :key="playbackId+':'+selectedSub" :track="selectedSub"
+            :generation="playbackId" :position="currentPosition" :delay="state.subDelay" :language="primarySubtitle.lang || preferredSub"
+            v-model:anchor="syncAnchor" :calibrated="primarySubtitle.calibrated" @feedback="notice?.show(Captions,t($event))"
+            @back="dialogue=false" @close="panel=undefined" @seek="seek($event,t('dialogue'))" @delay="adjustDelay"/>
           <div v-else-if="styling" class="track-root">
             <div class="panel-head">
               <button data-testid="style-back" :aria-label="t('goBack')" @click="styling=false"><ArrowLeft/></button>
               <strong class="spacer">{{t('subStyle')}}</strong>
-              <button data-testid="sub-reset" :aria-label="t('resetSub')" :disabled="(!!bitmapSub || subPreset==='standard') && scale===1 && subPosition===100 && !state?.subDelay" @click="resetSubtitles"><RotateCcw/></button>
+              <button data-testid="sub-reset" :aria-label="t('resetSub')" :disabled="(!!bitmapSub || subPreset==='standard') && scale===1 && subPosition===100 && !state?.subDelay && !primarySubtitle?.calibrated" @click="resetSubtitles"><RotateCcw/></button>
               <button :aria-label="t('close')" @click="panel=undefined"><X/></button>
             </div>
             <div class="style-pane panel-scroll subtitle-style">
@@ -2880,6 +3079,9 @@ onBeforeUnmount(()=>{
                 <button data-testid="previous-line" @click="jumpLine(false)"><SkipBack/>{{t('previousLine')}}</button>
                 <button data-testid="next-line" @click="jumpLine(true)">{{t('nextLine')}}<SkipForward/></button>
               </div>
+              <button v-if="primarySubtitle?.external && !bitmapSub" data-testid="dialogue" @click="dialogue=true">
+                <span class="spacer">{{t('dialogue')}}</span><ChevronRight/>
+              </button>
               <div v-if="displayedSub && secondaryOptions.length>1" class="row second-track">
                 <small class="spacer">{{t('secondSub')}}</small>
                 <ChoiceMenu test-id="secondary-sub" :label="t('secondSub')" :model-value="secondaryValue" :options="secondaryOptions" @opened="menuOpen=$event" @update:model-value="chooseSecondary"/>
@@ -2921,6 +3123,10 @@ onBeforeUnmount(()=>{
                 <small>{{[track.codec,track.channels?t('channelCount',{count:track.channels}):''].filter(Boolean).join(' · ')}}</small>
                 <Check v-if="selectedAudio===track.id"/>
               </button>
+              <div v-if="audio.length" class="row">
+                <small class="spacer">{{t('soundProfile')}}</small>
+                <ChoiceMenu test-id="sound-profile" :label="t('soundProfile')" :options="soundOptions" :model-value="soundProfile" @opened="menuOpen=$event" @update:model-value="adjust('soundProfile',$event)"/>
+              </div>
               <label v-if="audio.length" class="row playback-switch night-mode">
                 <span class="spacer">{{t('nightMode')}}<small>{{t('nightModeHelp')}}</small></span>
                 <input type="checkbox" role="switch" data-testid="night-mode" :checked="nightMode" @click.prevent="adjust('nightMode',!nightMode)"/>
@@ -3057,9 +3263,11 @@ onBeforeUnmount(()=>{
 .picture-options :deep(.cut) { color: #fffb; max-width: 65% }
 .picture-options :deep(svg) { width: 14px; height: 14px; color: #fff9 }
 .quality { margin-bottom: 5px; padding-bottom: 6px; border-bottom: 1px solid var(--line) }
-.quality :deep(.choice-trigger:first-child .cut),.direct-quality span:last-child { color: var(--accent); font-weight: 600 }
-.quality small { display: block; margin: 0 10px 5px; color: var(--muted); line-height: 1.45 }
-.quality .quality-current { margin-top: -3px; font-size: 12px; font-variant-numeric: tabular-nums }
+.quality :deep(.choice-trigger + .choice-trigger) { margin-top: 2px }
+.quality :deep(.choice-trigger .cut),.direct-quality span:last-child { color: var(--accent); font-weight: 600 }
+.quality :deep(.choice-trigger:disabled) { opacity: .55 }
+.quality small { display: block; margin: 5px 10px 0; color: var(--muted); line-height: 1.45 }
+.quality .quality-current { margin-top: 4px; font-size: 12px; font-variant-numeric: tabular-nums }
 .loading-quality { width: 52px; height: 12px; border-radius: 6px; background: #ffffff24 }
 @media (prefers-reduced-motion: no-preference) {
   .loading-quality { animation: quality-load .7s ease-in-out infinite alternate }

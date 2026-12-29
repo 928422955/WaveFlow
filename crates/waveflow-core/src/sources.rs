@@ -16,6 +16,9 @@ use std::{
 use tempfile::{Builder, NamedTempFile};
 use uuid::Uuid;
 
+#[cfg(feature = "desktop")]
+pub(crate) mod dlna;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -24,6 +27,8 @@ pub enum Kind {
     Emby,
     Jellyfin,
     Dav,
+    #[cfg(feature = "desktop")]
+    Dlna,
     Http,
 }
 
@@ -134,6 +139,8 @@ impl MovieIds {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Feature {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     #[serde(default, rename = "movieIds", skip_serializing_if = "Option::is_none")]
     pub movie_ids: Option<MovieIds>,
     #[serde(default, rename = "showIds", skip_serializing_if = "Option::is_none")]
@@ -274,6 +281,10 @@ impl Feature {
                 names
             });
         Self {
+            aliases: display_text(&item["OriginalTitle"])
+                .filter(|name| item["Name"] != *name)
+                .into_iter()
+                .collect(),
             movie_ids: MovieIds::from_item(item, "Movie"),
             show_ids: MovieIds::from_item(item, "Series"),
             film_set: ["CollectionName", "BoxSetName"]
@@ -816,11 +827,13 @@ impl Source {
 
     /// 新建来源，媒体服务器只保留会话凭据，WebDAV 使用独立的凭据条目。
     pub async fn connect(input: Input) -> Result<(Self, String)> {
-        if input.name.trim().is_empty() || input.endpoint.trim().is_empty() {
+        if input.endpoint.trim().is_empty() {
             return Err("invalid".into());
         }
         let address = match input.kind {
             Kind::Local => input.endpoint.trim().to_owned(),
+            #[cfg(feature = "desktop")]
+            Kind::Dlna => endpoint(&input.endpoint, false)?.to_string(),
             _ => endpoint(&input.endpoint, input.kind != Kind::Http)?.to_string(),
         };
         let mut source = Self {
@@ -831,6 +844,14 @@ impl Source {
             account: String::new(),
             secured: false,
         };
+        #[cfg(feature = "desktop")]
+        if source.kind == Kind::Dlna {
+            dlna::validate(&mut source).await?;
+            return Ok((source, String::new()));
+        }
+        if source.name.is_empty() {
+            return Err("invalid".into());
+        }
         let secret = match source.kind {
             Kind::Fn | Kind::Emby | Kind::Jellyfin => {
                 let (account, secret) = source.sign_in(&input.username, &input.password).await?;
@@ -876,6 +897,8 @@ impl Source {
                     .map_err(|_| "storage")?
             }
             Kind::Fn | Kind::Emby | Kind::Jellyfin => self.media_items(secret, key).await,
+            #[cfg(feature = "desktop")]
+            Kind::Dlna => dlna::browse(self, key).await,
             Kind::Dav => {
                 let url = dav_url(&self.endpoint, key)?;
                 let request = client()?.request(Method::from_bytes(b"PROPFIND").unwrap(),url.clone())
@@ -928,11 +951,11 @@ impl Source {
                 )
             }
             ["folder", id] if self.kind == Kind::Jellyfin => format!(
-                "Items?UserId={user}&ParentId={}&Fields=MediaSources,Overview,Genres,ChildCount,ProviderIds&EnableUserData=true",
+                "Items?UserId={user}&ParentId={}&Fields=MediaSources,Overview,Genres,ChildCount,ProviderIds,OriginalTitle&EnableUserData=true",
                 identifier(id)?
             ),
             ["folder", id] => format!(
-                "Users/{user}/Items?ParentId={}&Fields=MediaSources,Overview,Genres,UserData,ChildCount,RecursiveItemCount,ProviderIds",
+                "Users/{user}/Items?ParentId={}&Fields=MediaSources,Overview,Genres,UserData,ChildCount,RecursiveItemCount,ProviderIds,OriginalTitle",
                 identifier(id)?
             ),
             ["series", id] => format!("Shows/{}/Seasons?UserId={user}", identifier(id)?),
@@ -1350,8 +1373,76 @@ impl Source {
         Ok(self.media_request(request, secret))
     }
 
+    /// 查询当前作品的艺术字标题；飞牛优先取原生字标，再回退兼容图片目录。
+    pub async fn logo_tag(&self, secret: &str, key: &str) -> Result<Option<Logo>> {
+        if !self.kind.is_media_server() {
+            return Err("invalid".into());
+        }
+        let (series, id) = match key.strip_prefix("series:") {
+            Some(id) => (true, identifier(id)?),
+            None => (
+                false,
+                identifier(key.strip_prefix("video:").ok_or("invalid")?)?,
+            ),
+        };
+        #[cfg(feature = "desktop")]
+        if self.kind == Kind::Fn {
+            let native = if series {
+                crate::fnos::native_logo_path(self, secret, id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                let guid = match self.media_metadata(secret, id).await {
+                    Ok(body) => movie_source_id(&body).map(str::to_owned),
+                    Err(_) => None,
+                };
+                match guid {
+                    Some(guid) => crate::fnos::native_logo_path(self, secret, &guid)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                }
+            };
+            if let Some(path) = native {
+                return Ok(Some(Logo {
+                    tag: crate::fnos::artwork_tag(&path),
+                    native: Some(path),
+                }));
+            }
+        }
+        let route = format!("{}Items/{id}/Images", self.endpoint);
+        let images = json_body(self.media_request(client()?.get(route), secret)).await?;
+        Ok(listed_logo(&images).map(|tag| Logo { tag, native: None }))
+    }
+
+    /// 读取字标图片；原生路径与兼容接口都不接受任意 URL 或未校验内容。
+    pub async fn logo(&self, secret: &str, key: &str, logo: &Logo) -> Result<Vec<u8>> {
+        #[cfg(feature = "desktop")]
+        if let Some(path) = &logo.native {
+            let request = crate::fnos::native_image_request(self, secret, path)?;
+            return checked_artwork(document(request).await?);
+        }
+        let id = identifier(key.rsplit(':').next().ok_or("invalid")?)?;
+        let mut request = client()?
+            .get(format!("{}Items/{id}/Images/Logo", self.endpoint))
+            .query(&[("maxWidth", "960"), ("quality", "90")]);
+        if logo.tag != "~" {
+            request = request.query(&[("tag", identifier(&logo.tag)?)]);
+        }
+        checked_artwork(document(self.media_request(request, secret)).await?)
+    }
+
     /// 限于当前服务器的标准图片接口，拒绝 HTML、SVG 和无法识别的响应。
     pub async fn artwork(&self, secret: &str, key: &str, wide: bool, tag: &str) -> Result<Vec<u8>> {
+        #[cfg(feature = "desktop")]
+        if self.kind == Kind::Dlna {
+            if wide {
+                return Err("missing".into());
+            }
+            return dlna::artwork(self, key, tag).await;
+        }
         let data = document(self.artwork_request(secret, key, wide, tag)?).await?;
         checked_artwork(data)
     }
@@ -1389,11 +1480,14 @@ impl Source {
     pub async fn materialize(&self, secret: &str, sidecar: &Sidecar) -> Result<NamedTempFile> {
         let base = endpoint(&self.endpoint, true)?;
         for url in &sidecar.urls {
-            if base.origin() != url.origin() || !url.path().starts_with(base.path()) {
+            if base.origin() != url.origin() {
                 return Err("invalid".into());
             }
             let request = client()?.get(url.clone());
             let authorized = match self.kind {
+                #[cfg(feature = "desktop")]
+                Kind::Dlna => request,
+                _ if !url.path().starts_with(base.path()) => return Err("invalid".into()),
                 Kind::Fn | Kind::Emby | Kind::Jellyfin => self.media_request(request, secret),
                 Kind::Dav => with_auth(request, secret),
                 _ => return Err("invalid".into()),
@@ -1470,10 +1564,41 @@ impl Source {
                 return Ok(Target::Network(Box::new(stream), subtitles, versions));
             }
             Kind::Dav => with_auth(http.get(dav_url(&self.endpoint, key)?), secret),
+            #[cfg(feature = "desktop")]
+            Kind::Dlna => return dlna::resolve(self, key).await,
             Kind::Http => http.get(&self.endpoint),
         };
         Ok(Target::Network(Box::new(request), Vec::new(), Vec::new()))
     }
+}
+
+/// 字标引用只把不透明版本号交给前端，飞牛原生路径保留在后端。
+#[derive(Clone, Debug)]
+pub struct Logo {
+    pub tag: String,
+    pub native: Option<String>,
+}
+
+/// 电影的字标按首个媒体源标识读取，与兼容条目 ID 区分开。
+fn movie_source_id(body: &Value) -> Option<&str> {
+    body["MediaSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| identifier(entry["Id"].as_str()?).ok())
+}
+
+/// 只接受标为 Logo 的图片条目，忽略海报、背景和无效版本号。
+fn listed_logo(images: &Value) -> Option<String> {
+    images.as_array()?.iter().find_map(|image| {
+        if image["ImageType"] != "Logo" {
+            return None;
+        }
+        match image.get("ImageTag").or_else(|| image.get("Tag")) {
+            Some(tag) => identifier(tag.as_str()?).ok().map(str::to_owned),
+            None => Some("~".to_owned()),
+        }
+    })
 }
 
 /// 统一校验封面文件头，拒绝伪装成图片的文档与脚本。

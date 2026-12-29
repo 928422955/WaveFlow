@@ -4,17 +4,19 @@ use crate::{
 };
 use md5::{Digest, Md5};
 use regex::Regex;
-use reqwest::Url;
+use reqwest::{RequestBuilder, Url};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, LazyLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const MAX_BOOTSTRAP_FILES: usize = 24;
+const BOOTSTRAP_CONCURRENCY: usize = 6;
 
 static SCRIPT_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:src|href)=["']([^"']+\.js)["']|from["`]([^"`]+\.js)["`]"#)
@@ -31,7 +33,7 @@ static KEY_MASK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\w+]=\w+\[\w+]\^(\d+)").expect("key mask"));
 static VERSION_VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(\w+)=`X-Trim-Client-Version`"#).expect("version variable"));
-static PROTOCOLS: LazyLock<Mutex<HashMap<String, Arc<Protocol>>>> =
+static PROTOCOLS: LazyLock<Mutex<HashMap<String, Arc<OnceCell<Arc<Protocol>>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 网页脚本声明的签名应用名、密钥与前端版本，只保留在原生请求边界内。
@@ -114,34 +116,52 @@ fn parse_protocol(source: &str) -> Result<Protocol> {
     })
 }
 
-/// 网页签名协议加载失败归为客户端不兼容，网络错误保留独立分类。
-fn bootstrap_error(error: String) -> String {
-    if error == "network" {
-        return error;
-    }
-    "qualityIncompatible".into()
-}
-
 /// 匿名读取服务端公开网页脚本，发现当前版本的接口签名参数。
 async fn bootstrap(source: &Source) -> Result<Protocol> {
     let root = Url::parse(&format!("{}/v/", source.endpoint.trim_end_matches('/')))
         .map_err(|_| "invalid")?;
     let origin = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
+    let http = client()?;
     let mut pending = VecDeque::from([root]);
     let mut visited = HashSet::new();
-    while visited.len() < MAX_BOOTSTRAP_FILES {
-        let Some(url) = pending.pop_front() else {
+    let mut tasks = JoinSet::new();
+    let mut fetched = false;
+    let mut network_failure = false;
+    loop {
+        while tasks.len() < BOOTSTRAP_CONCURRENCY && visited.len() < MAX_BOOTSTRAP_FILES {
+            let Some(url) = pending.pop_front() else {
+                break;
+            };
+            if !visited.insert(url.clone()) {
+                continue;
+            }
+            let http = http.clone();
+            tasks.spawn(async move {
+                let data = document(http.get(url.clone())).await?;
+                Ok::<(Url, Vec<u8>), String>((url, data))
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
             break;
         };
-        if !visited.insert(url.clone()) {
+        let Ok(result) = joined else {
             continue;
-        }
-        let data = document(client()?.get(url.clone()))
-            .await
-            .map_err(bootstrap_error)?;
+        };
+        let (url, data) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                if error == "network" {
+                    network_failure = true;
+                }
+                continue;
+            }
+        };
+        fetched = true;
         let content = String::from_utf8_lossy(&data);
         if content.contains("authx") && content.contains("nonce=") {
-            return parse_protocol(&content);
+            if let Ok(protocol) = parse_protocol(&content) {
+                return Ok(protocol);
+            }
         }
         for captures in SCRIPT_REFERENCE.captures_iter(&content) {
             let Some(reference) = captures
@@ -164,6 +184,9 @@ async fn bootstrap(source: &Source) -> Result<Protocol> {
             }
             pending.push_back(script);
         }
+    }
+    if !fetched && network_failure {
+        return Err("network".into());
     }
     Err("qualityIncompatible".into())
 }
@@ -200,16 +223,17 @@ fn api_url(source: &Source, path: &str) -> Result<Url> {
 /// 同一来源会话只匿名加载一次签名参数；重新登录后按新令牌重新获取。
 async fn protocol(source: &Source, secret: &str) -> Result<Arc<Protocol>> {
     let key = format!("{}\n{}", source.endpoint, md5_hex(secret.as_bytes()));
-    let existing = {
-        let protocols = PROTOCOLS.lock().await;
-        protocols.get(&key).cloned()
+    let cell = {
+        let mut protocols = PROTOCOLS.lock().await;
+        protocols
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone()
     };
-    if let Some(protocol) = existing {
-        return Ok(protocol);
-    }
-    let protocol = Arc::new(bootstrap(source).await?);
-    PROTOCOLS.lock().await.insert(key, protocol.clone());
-    Ok(protocol)
+    let protocol = cell
+        .get_or_try_init(|| async { bootstrap(source).await.map(Arc::new) })
+        .await?;
+    Ok(protocol.clone())
 }
 
 /// 按公开网页规则生成 authx，签名内容必须与实际发送的请求体原文一致。
@@ -223,6 +247,17 @@ fn authx(protocol: &Protocol, path: &str, content: &str, nonce: &str, timestamp:
         "nonce={nonce}&timestamp={timestamp}&sign={}",
         md5_hex(input.as_bytes())
     )
+}
+
+/// 为原生请求生成带随机数和时间戳的签名，内容必须与实际发送的请求体一致。
+fn signed_auth(protocol: &Protocol, path: &str, content: &str) -> Result<String> {
+    let nonce = nonce();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "invalid")?
+        .as_millis()
+        .to_string();
+    Ok(authx(protocol, path, content, &nonce, &timestamp))
 }
 
 /// 生成新的六位随机数，避免服务端因重放拒绝重复签名。
@@ -353,13 +388,7 @@ pub(super) async fn native(
     let url = api_url(source, path)?;
     let protocol = protocol(source, secret).await?;
     let content = serde_json::to_string(&body).map_err(|_| "protocol")?;
-    let nonce = nonce();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "invalid")?
-        .as_millis()
-        .to_string();
-    let auth = authx(&protocol, url.path(), &content, &nonce, &timestamp);
+    let auth = signed_auth(&protocol, url.path(), &content)?;
     let mut request = client()?
         .post(url)
         .header("Authorization", secret)
@@ -390,6 +419,94 @@ pub(super) fn native_data(mut reply: Value) -> Result<Value> {
     Ok(reply["data"].take())
 }
 
+/// 读取飞牛原生只读 GET 接口，签名绑定空请求体并只返回 data。
+#[allow(dead_code)]
+pub(super) async fn native_get(source: &Source, secret: &str, path: &str) -> Result<Value> {
+    if source.kind != Kind::Fn || secret.is_empty() {
+        return Err("invalid".into());
+    }
+    let url = api_url(source, path)?;
+    let protocol = protocol(source, secret).await?;
+    let auth = signed_auth(&protocol, url.path(), "")?;
+    let mut request = client()?
+        .get(url)
+        .header("Authorization", secret)
+        .header("X-Trim-Client", "web")
+        .header("authx", auth);
+    if let Some(version) = &protocol.version {
+        request = request.header("X-Trim-Client-Version", version);
+    }
+    match json_body(request).await {
+        Err(error) if error == "auth" => Err("qualityAuthorization".into()),
+        result => native_data(result?),
+    }
+}
+
+/// 从原生条目详情读取字标路径，页面只接收不透明版本号而不接触服务器路径。
+pub(crate) async fn native_logo_path(
+    source: &Source,
+    secret: &str,
+    guid: &str,
+) -> Result<Option<String>> {
+    let guid = identifier(guid)?;
+    let data = native_get(source, secret, &format!("item/{guid}")).await?;
+    Ok(data["logos"]
+        .as_str()
+        .and_then(artwork_path)
+        .map(str::to_owned))
+}
+
+/// 字标路径只允许同源安全相对路径，拒绝目录穿越、查询串和控制字符。
+#[allow(dead_code)]
+fn artwork_path(value: &str) -> Option<&str> {
+    if value.len() < 2
+        || value.len() > 512
+        || !value.starts_with('/')
+        || value.starts_with("//")
+        || value.contains(['?', '#', '\\'])
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut segments = 0;
+    for segment in value.split('/').skip(1) {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        segments += 1;
+    }
+    (segments > 0).then_some(value)
+}
+
+/// 由字标路径生成不透明版本号，使客户端能失效旧图但不暴露服务器路径。
+pub(crate) fn artwork_tag(path: &str) -> String {
+    md5_hex(path.as_bytes()).chars().take(16).collect()
+}
+
+/// 只构造当前飞牛来源的同源字标缩略图请求，不把路径和会话交给界面。
+pub(crate) fn native_image_request(
+    source: &Source,
+    secret: &str,
+    path: &str,
+) -> Result<RequestBuilder> {
+    if source.kind != Kind::Fn || secret.is_empty() {
+        return Err("invalid".into());
+    }
+    let path = artwork_path(path).ok_or("invalid")?;
+    let mut url = api_url(source, &format!("sys/img{path}"))?;
+    url.query_pairs_mut().append_pair("w", "960");
+    Ok(client()?
+        .get(url)
+        .header("Authorization", secret)
+        .header("X-Trim-Client", "web"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +530,7 @@ mod tests {
     }
 
     /// 能力、协议和地址是独立证据，结果中不保留服务端返回的链接。
+    #[cfg(feature = "desktop")]
     #[test]
     fn direct_offer_separates_hls_from_url() {
         let info = json!({"MediaSources":[{"Id":"original","SupportsTranscoding":true,
@@ -428,6 +546,7 @@ mod tests {
     }
 
     /// 不能把禁用转码的版本、其他协议或单独的能力声明当成可用清单。
+    #[cfg(feature = "desktop")]
     #[test]
     fn explicit_hls_offer_only() {
         let info = json!({"MediaSources":[
@@ -521,6 +640,47 @@ mod tests {
             "",
         ] {
             assert!(api_url(&source, path).is_err());
+        }
+    }
+
+    /// 原生字标只能落在当前来源的图片接口，非法路径和跨源地址都必须拒绝。
+    #[test]
+    fn native_artwork_request_stays_in_scope() {
+        let source = Source {
+            id: "source".into(),
+            name: "Test".into(),
+            kind: Kind::Fn,
+            endpoint: "https://nas.invalid/media/".into(),
+            account: "demo".into(),
+            secured: true,
+        };
+        let request = native_image_request(&source, "fixture", "/ba/01/logo.webp")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://nas.invalid/media/v/api/v1/sys/img/ba/01/logo.webp?w=960"
+        );
+        assert_eq!(
+            request.headers()["Authorization"].to_str().unwrap(),
+            "fixture"
+        );
+        assert_eq!(request.headers()["X-Trim-Client"].to_str().unwrap(), "web");
+        assert_eq!(artwork_tag("/ba/01/logo.webp").len(), 16);
+        for path in [
+            "",
+            "/",
+            "ba/01/logo.webp",
+            "//other.invalid/logo.webp",
+            "/../private/logo.webp",
+            "/ba/../logo.webp",
+            "/ba/logo.webp?token=1",
+            "/ba/logo.webp#fragment",
+            "/ba/logo\\path.webp",
+            "/ba/logo%2fpath.webp",
+        ] {
+            assert!(native_image_request(&source, "fixture", path).is_err());
         }
     }
 }

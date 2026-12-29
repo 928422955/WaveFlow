@@ -16,8 +16,10 @@ import uniffi.waveflow_mobile.LibraryEntry
 
 internal data class HomeSnapshot(val sections: Map<String, List<HomeItem>>, val timestamp: Long)
 
+internal data class CachedLogo(val updated: Long, val tag: String?)
+
 /** 只持久化已保存账号的片架展示信息；会话、认证头、播放地址不进数据库。 */
-internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db", null, 2) {
+internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db", null, 3) {
     private val fields = listOf("item", "title", "folder", "detail", "cover", "backdrop", "overview", "genres",
         "rating", "minutes", "position", "finished", "played", "version", "work", "library", "date", "progress",
         "people", "collection", "original")
@@ -38,13 +40,29 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                 progress INTEGER NOT NULL, people TEXT, collection TEXT, original TEXT, PRIMARY KEY (account, section, ordinal)
             )""",
         )
+        createLogos(db)
     }
 
     /** 只重建可再生的首页快照，下载和本机观看记录独立保留。 */
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        for (column in listOf("people", "collection", "original")) {
-            db.execSQL("ALTER TABLE shelves ADD COLUMN $column TEXT")
+        if (oldVersion < 2) {
+            for (column in listOf("people", "collection", "original")) {
+                db.execSQL("ALTER TABLE shelves ADD COLUMN $column TEXT")
+            }
         }
+        if (oldVersion < 3) {
+            createLogos(db)
+        }
+    }
+
+    /** 字标标签只保存不透明版本号，不保存服务器路径和凭据；空标签表示服务器明确没有字标。 */
+    private fun createLogos(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS logos (
+                account TEXT NOT NULL, item TEXT NOT NULL, updated INTEGER NOT NULL, tag TEXT,
+                PRIMARY KEY (account, item)
+            )""",
+        )
     }
 
     /** 读取账号上一次完整提交的快照，损坏时交由后台重新获取。 */
@@ -120,6 +138,52 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                 }
                 job.ensureActive()
             }
+        } catch (_: SQLiteException) {
+            return@withContext
+        }
+    }
+
+    /** 读取某个账号下已缓存的字标标签；数据库损坏时交给调用方重新查询。 */
+    suspend fun readLogo(account: String, item: String): CachedLogo? = withContext(Dispatchers.IO) {
+        try {
+            readableDatabase.rawQuery(
+                "SELECT updated, tag FROM logos WHERE account = ? AND item = ?",
+                arrayOf(account, item),
+            ).use { rows ->
+                if (!rows.moveToFirst()) {
+                    return@withContext null
+                }
+                CachedLogo(
+                    updated = rows.getLong(0),
+                    tag = if (rows.isNull(1)) { null } else { rows.getString(1) },
+                )
+            }
+        } catch (_: SQLiteException) {
+            null
+        }
+    }
+
+    /** 写入字标标签或明确的缺图结果，供重启和切页直接复用。 */
+    suspend fun saveLogo(account: String, item: String, tag: String?) = withContext(Dispatchers.IO) {
+        try {
+            writableDatabase.execSQL(
+                """INSERT INTO logos(account, item, updated, tag) VALUES(?, ?, ?, ?)
+                    ON CONFLICT(account, item) DO UPDATE SET updated=excluded.updated, tag=excluded.tag""",
+                arrayOf<Any?>(account, item, System.currentTimeMillis(), tag),
+            )
+        } catch (_: SQLiteException) {
+            return@withContext
+        }
+    }
+
+    /** 删除指定账号或全部字标缓存，不触碰片架和本机下载。 */
+    suspend fun removeLogos(account: String? = null) = withContext(Dispatchers.IO) {
+        try {
+            if (account == null) {
+                writableDatabase.delete("logos", null, null)
+                return@withContext
+            }
+            writableDatabase.delete("logos", "account = ?", arrayOf(account))
         } catch (_: SQLiteException) {
             return@withContext
         }

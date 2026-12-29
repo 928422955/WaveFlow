@@ -3,9 +3,11 @@ package dev.waveflow.android
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +20,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
@@ -52,6 +56,24 @@ internal enum class CaptionLanguage(val label: Int) {
     }
 }
 
+internal data class GestureOptions(
+    val rewind: Int = 10,
+    val forward: Int = 10,
+    val holdRate: Double = 2.0,
+) {
+    companion object {
+        val steps = listOf(5, 10, 15, 30)
+        val rates = listOf(1.5, 2.0, 2.5, 3.0)
+    }
+
+    /** 按项回退不支持的旧配置，保留其他有效选择。 */
+    fun validated(): GestureOptions = GestureOptions(
+        rewind.takeIf { it in steps } ?: 10,
+        forward.takeIf { it in steps } ?: 10,
+        holdRate.takeIf { it in rates } ?: 2.0,
+    )
+}
+
 internal class PlaybackPreferences(context: Context) {
     private val store = context.getSharedPreferences("playback_options", Context.MODE_PRIVATE)
     var language by mutableStateOf(CaptionLanguage.entries.find { it.name == store.getString("language", null) }
@@ -64,6 +86,27 @@ internal class PlaybackPreferences(context: Context) {
 
     var autoplay by mutableStateOf(store.getBoolean("autoplay", false))
         private set
+
+    var gestures by mutableStateOf(GestureOptions(
+        store.getInt("rewind-seconds", 10),
+        store.getInt("forward-seconds", 10),
+        store.getFloat("hold-rate", 2f).toDouble(),
+    ).validated())
+        private set
+
+    /** 手势配置跨影片生效，不影响按季保存的常规倍速。 */
+    fun changeGestures(options: GestureOptions) {
+        val updated = options.validated()
+        if (gestures == updated) {
+            return
+        }
+        gestures = updated
+        store.edit {
+            putInt("rewind-seconds", updated.rewind)
+            putInt("forward-seconds", updated.forward)
+            putFloat("hold-rate", updated.holdRate.toFloat())
+        }
+    }
 
     /** 连播只在已确认的播放场景生效，不自动下载或越过缺集。 */
     fun allowNext(enabled: Boolean) {
@@ -119,10 +162,20 @@ private fun PreferenceSwitch(
 internal fun PlaybackSettings() {
     val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
     var choosing by remember { mutableStateOf(false) }
+    var editingGestures by remember { mutableStateOf(false) }
     Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
         SettingsRow(R.drawable.ic_cc, R.string.caption_preference, stringResource(settings.language.label)) { choosing = true }
+        SettingsRow(R.drawable.ic_tune, R.string.playback_gestures, null) { editingGestures = true }
         PreferenceSwitch(R.string.allow_next, settings.autoplay, "autoplay", icon = R.drawable.ic_next, change = settings::allowNext)
         PreferenceSwitch(R.string.sync_automatic, settings.sync, "sync-auto", icon = R.drawable.ic_cloud, change = settings::allowSync)
+    }
+    if (editingGestures) {
+        ModalBottomSheet(
+            onDismissRequest = { editingGestures = false }, containerColor = Ink,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            GestureSettings(settings.gestures, settings::changeGestures)
+        }
     }
     if (choosing) {
         ModalBottomSheet(
@@ -145,6 +198,53 @@ internal fun PlaybackSettings() {
                 }
                 PreferenceSwitch(R.string.caption_automatic, settings.online, "caption-auto",
                     hint = R.string.caption_privacy, change = settings::allowSearch)
+            }
+        }
+    }
+}
+
+/** 快进、后退和长按分别设置，点选即时保存，重置只作用于本面板。 */
+@Composable
+private fun GestureSettings(options: GestureOptions, change: (GestureOptions) -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        val seconds = GestureOptions.steps.map { stringResource(R.string.step_seconds, it) }
+        GestureChoices(R.string.rewind_step, seconds, GestureOptions.steps.indexOf(options.rewind)) { index ->
+            change(options.copy(rewind = GestureOptions.steps[index]))
+        }
+        GestureChoices(R.string.forward_step, seconds, GestureOptions.steps.indexOf(options.forward)) { index ->
+            change(options.copy(forward = GestureOptions.steps[index]))
+        }
+        GestureChoices(R.string.hold_rate, GestureOptions.rates.map(::rateLabel), GestureOptions.rates.indexOf(options.holdRate)) { index ->
+            change(options.copy(holdRate = GestureOptions.rates[index]))
+        }
+        TextButton(
+            onClick = { change(GestureOptions()) }, enabled = options != GestureOptions(),
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        ) { Text(stringResource(R.string.gestures_reset)) }
+    }
+}
+
+/** 保持三个分段控件等宽对齐，整格接受点击，读屏按组播报选中状态。 */
+@Composable
+private fun GestureChoices(label: Int, values: List<String>, selected: Int, select: (Int) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(label), color = Muted, fontSize = 14.sp)
+        Row(Modifier.fillMaxWidth().selectableGroup().background(Panel, RoundedCornerShape(16.dp)).padding(4.dp)) {
+            values.forEachIndexed { index, value ->
+                val active = index == selected
+                Box(
+                    Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                        .background(if (active) { Orange } else { Color.Transparent })
+                        .testTag("gesture-$label-$index")
+                        .selectable(active, role = Role.RadioButton) { select(index) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(value, color = if (active) { Ink } else { Color.White }, fontSize = 15.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

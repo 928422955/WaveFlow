@@ -1,7 +1,9 @@
 package dev.waveflow.android
 
 import android.os.Build
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlurEffect
@@ -38,7 +41,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -49,9 +52,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 
 internal class ShelfScroll(val inset: Dp, distance: Float) {
-    private var viewport by mutableStateOf<ScrollableState?>(null)
+    var viewport by mutableStateOf<ScrollableState?>(null)
+        private set
     val fraction by derivedStateOf {
         val offset = when (val state = viewport) {
             is LazyListState -> if (state.firstVisibleItemIndex == 0) { state.firstVisibleItemScrollOffset } else { Int.MAX_VALUE }
@@ -66,7 +71,11 @@ internal class ShelfScroll(val inset: Dp, distance: Float) {
     fun Track(state: ScrollableState) {
         DisposableEffect(state, this@ShelfScroll) {
             viewport = state
-            onDispose { viewport = null }
+            onDispose {
+                if (viewport === state) {
+                    viewport = null
+                }
+            }
         }
     }
 
@@ -118,7 +127,7 @@ internal fun Modifier.frostedTop(height: Dp, reveal: () -> Float): Modifier {
     }
 }
 
-/** 标题和按钮随首段滚动上移，分类栏固定在标题下方。内容边距不随动画改变。 */
+/** 标题收束为固定工具栏，分类随内容滑出。只移动上层，不反复改变列表的内容边距。 */
 @Composable
 internal fun ShelfFrame(
     title: Int, actions: @Composable RowScope.() -> Unit,
@@ -127,17 +136,20 @@ internal fun ShelfFrame(
     val density = LocalDensity.current
     val status = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val chips = if (filters == null) { 0.dp } else { 50.dp + 20.dp * (density.fontScale - 1f).coerceAtLeast(0f) }
-    val compact = status + 52.dp + chips
-    val travel = 24.dp
-    val distance = with(density) { 58.dp.toPx() }
-    val scroll = remember(compact, distance) { ShelfScroll(compact + travel, distance) }
+    val compact = status + 52.dp
+    val travel = 40.dp
+    val distance = with(density) { (travel + chips).toPx() }
+    val scroll = remember(compact, distance) { ShelfScroll(compact + travel + chips, distance) }
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().frostedTop(compact) { scroll.fraction }) {
             content(scroll)
         }
+        val drag = scroll.viewport?.let { state ->
+            Modifier.scrollable(state, Orientation.Vertical, reverseDirection = true)
+        } ?: Modifier
         Column(Modifier.fillMaxWidth().padding(top = status).graphicsLayer {
             translationY = travel.toPx() * (1f - scroll.fraction)
-        }.pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent() } } }) {
+        }.then(drag)) {
             Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 20.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).graphicsLayer {
@@ -154,7 +166,20 @@ internal fun ShelfFrame(
                 actions()
             }
             if (filters != null) {
-                Box(Modifier.fillMaxWidth().height(chips), contentAlignment = Alignment.CenterStart) { filters() }
+                Box(
+                    Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
+                        val strip = measurable.measure(constraints)
+                        val visible = (strip.height * (1f - scroll.fraction)).roundToInt()
+                        layout(strip.width, visible) {
+                            if (visible > 0) {
+                                strip.placeRelativeWithLayer(0, visible - strip.height) {
+                                    alpha = 1f - scroll.fraction
+                                }
+                            }
+                        }
+                    }.height(chips),
+                    contentAlignment = Alignment.CenterStart,
+                ) { filters() }
             }
         }
     }

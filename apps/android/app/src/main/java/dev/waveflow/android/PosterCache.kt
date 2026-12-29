@@ -39,6 +39,10 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
         return images.get(downloadId(owner, entry.key, entry.coverTag))
     }
 
+    /** 只查内存中的字标位图，供标题首帧同步命中而不触发磁盘或网络读取。 */
+    fun peekLogo(owner: String, item: String, tag: String): Bitmap? =
+        images.get(downloadId(owner, item, "wide:$tag"))
+
     val allocatedBytes get() = images.size().toLong()
 
     /** 仅统计首页在线图片，不包含下载副本的封面与视频。 */
@@ -114,8 +118,38 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
         if (tag.isBlank()) {
             return null
         }
-        val started = generation
         val key = downloadId(owner, item, if (wide) { "wide:$tag" } else { tag })
+        return cachedImage(key, account, wide) {
+            val request = try {
+                connection.poster(item, tag, wide)
+            } catch (_: MediaException) {
+                return@cachedImage null
+            } catch (_: IllegalStateException) {
+                return@cachedImage null
+            }
+            val builder = Request.Builder().url(request.address)
+            for ((name, value) in request.headers) {
+                builder.header(name, value)
+            }
+            fetch(builder.build(), required)
+        }
+    }
+
+    /** 限制压缩图片的响应大小，传输和解码均在后台执行。 */
+    private suspend fun fetch(request: Request, required: Network?): ByteArray? =
+        transport.execute(required ?: transport.currentNetwork(), request) { response ->
+            val body = response.body ?: return@execute null
+            if (response.code != 200 || body.contentLength() > MAX_POSTER_BYTES ||
+                body.source().request(MAX_POSTER_BYTES + 1)
+            ) {
+                return@execute null
+            }
+            body.bytes()
+        }
+
+    /** 所有海报和字标共用容量限制，先读缓存再构造请求。 */
+    private suspend fun cachedImage(key: String, account: String?, wide: Boolean, load: suspend () -> ByteArray?): Bitmap? {
+        val started = generation
         images.get(key)?.let { return it }
         return slots[Math.floorMod(key.hashCode(), slots.size)].withLock {
             images.get(key)?.let { return@withLock it }
@@ -133,35 +167,15 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
                     return@withLock cached
                 }
             }
-            val request = try {
-                connection.poster(item, tag, wide)
-            } catch (_: MediaException) {
-                return@withLock null
-            } catch (_: IllegalStateException) {
-                return@withLock null
-            }
             val result = withTimeoutOrNull(6000) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val network = required ?: transport.currentNetwork()
-                        val builder = Request.Builder().url(request.address)
-                        for ((name, value) in request.headers) {
-                            builder.header(name, value)
+                        val bytes = load() ?: return@withContext null
+                        val bitmap = decode(bytes, wide)
+                        if (file != null && bitmap != null) {
+                            persist(file, bytes, started)
                         }
-                        transport.execute(network, builder.build()) { response ->
-                            val body = response.body ?: return@execute null
-                            if (response.code != 200 || body.contentLength() > MAX_POSTER_BYTES ||
-                                body.source().request(MAX_POSTER_BYTES + 1)
-                            ) {
-                                return@execute null
-                            }
-                            val bytes = body.bytes()
-                            val bitmap = decode(bytes, wide)
-                            if (file != null && bitmap != null) {
-                                persist(file, bytes, started)
-                            }
-                            bitmap
-                        }
+                        bitmap
                     } catch (_: IOException) {
                         null
                     } catch (_: SecurityException) {

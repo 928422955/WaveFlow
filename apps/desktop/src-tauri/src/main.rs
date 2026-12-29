@@ -5,12 +5,15 @@ mod fn_progress_test;
 mod pgs;
 mod preview;
 mod progress;
+mod subtitle_calibration;
 mod subtitle_choice;
 mod transport;
 mod updates;
 use flexi_logger::{Cleanup, Criterion, ErrorChannel, FileSpec, Logger, LoggerHandle, Naming};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{
@@ -26,8 +29,8 @@ use tokio::sync::oneshot;
 use waveflow_core::history::SavedTitle;
 use waveflow_core::library::{Indexed, Listing, read_art};
 use waveflow_core::subtitles::{
-    Candidate, LocalSubtitle, PublicProvider, PublicSubtitle, RemoteSubtitle, SubtitleFile,
-    search_folder, search_public,
+    Candidate, Cue, LocalSubtitle, PublicProvider, PublicSubtitle, RemoteSubtitle, SubtitleFile,
+    search_folder, search_public, transcript,
 };
 use waveflow_core::{
     Result,
@@ -63,8 +66,10 @@ struct Desktop {
     surface: usize,
     generation: AtomicU64,
     scraping: AtomicU64,
+    openings: Arc<AtomicU64>,
     scanning: tokio::sync::watch::Sender<u64>,
     session: Mutex<Session>,
+    logos: Mutex<HashMap<(String, String), Option<waveflow_core::sources::Logo>>>,
 }
 
 impl Desktop {
@@ -103,6 +108,7 @@ struct Session {
     prepared_transcode: Option<(Transcode, Target)>,
     owner: Option<String>,
     media_key: String,
+    local_file: Option<PathBuf>,
     preview: preview::Reader,
     sidecars: Vec<Sidecar>,
     online: HashMap<PublicProvider, PublicSearch>,
@@ -111,6 +117,7 @@ struct Session {
     remote_revision: u64,
     files: HashMap<usize, (i32, tempfile::NamedTempFile)>,
     external: HashMap<PathBuf, i32>,
+    calibrations: HashMap<i32, subtitle_calibration::Calibration>,
     bitmap_files: Vec<tempfile::NamedTempFile>,
     pending_bitmap: Vec<(PathBuf, tempfile::NamedTempFile)>,
     subtitle_choice: subtitle_choice::SubtitleChoice,
@@ -291,7 +298,9 @@ async fn position(
 #[tauri::command]
 async fn add_source(state: State<'_, Desktop>, input: Input) -> Result<Source> {
     let (source, secret) = Source::connect(input).await?;
-    source.browse(&secret, "").await?;
+    if source.kind != Kind::Dlna {
+        source.browse(&secret, "").await?;
+    }
     state.catalog.add(source, secret)
 }
 
@@ -582,7 +591,9 @@ async fn artwork(
     cached_only: Option<bool>,
 ) -> Result<tauri::ipc::Response> {
     let (source, secret) = state.catalog.get(&id)?;
-    if matches!(source.kind, Kind::Local | Kind::Dav) && tag.starts_with("tmdb:") {
+    if matches!(source.kind, Kind::Local | Kind::Dav)
+        && (tag.starts_with("tmdb:") || tag.starts_with("bgm:"))
+    {
         return Ok(tauri::ipc::Response::new(
             state.catalog.metadata_image(&id, &tag, wide).await?,
         ));
@@ -621,13 +632,93 @@ async fn artwork(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// 返回当前作品的艺术字标题，按字标版本缓存并复用最近一次成功结果。
+#[tauri::command]
+async fn title_logo(
+    state: State<'_, Desktop>,
+    id: String,
+    key: String,
+    cached_only: Option<bool>,
+) -> Result<tauri::ipc::Response> {
+    let cache = (id.clone(), key.clone());
+    let catalog = Arc::clone(&state.catalog);
+    let lookup = cache.clone();
+    let saved =
+        tauri::async_runtime::spawn_blocking(move || catalog.cached_logo(&lookup.0, &lookup.1))
+            .await
+            .map_err(|_| "storage")?
+            .ok()
+            .flatten();
+    if cached_only == Some(true) {
+        return match saved {
+            Some(bytes) => Ok(tauri::ipc::Response::new(bytes)),
+            None => Err("missing".into()),
+        };
+    }
+    let (source, secret) = state.catalog.get(&id)?;
+    if !source.kind.is_media_server() {
+        return Err("missing".into());
+    }
+    let known = state
+        .logos
+        .lock()
+        .map_err(|_| "storage")?
+        .get(&cache)
+        .cloned();
+    let entry = match known {
+        Some(entry) => entry,
+        None => match source.logo_tag(&secret, &key).await {
+            Ok(entry) => {
+                if let Ok(mut logos) = state.logos.lock() {
+                    logos.insert(cache.clone(), entry.clone());
+                }
+                entry
+            }
+            Err(error) => {
+                return match saved {
+                    Some(bytes) => Ok(tauri::ipc::Response::new(bytes)),
+                    None => Err(error),
+                };
+            }
+        },
+    };
+    let Some(logo) = entry else {
+        return Err("missing".into());
+    };
+    let tag = format!("logo:{}", logo.tag);
+    let cached = {
+        let catalog = Arc::clone(&state.catalog);
+        let lookup = (id.clone(), key.clone(), tag.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            catalog.cached_artwork(&lookup.0, &lookup.1, false, &lookup.2)
+        })
+        .await
+    };
+    if let Ok(Ok(Some(bytes))) = cached {
+        return Ok(tauri::ipc::Response::new(bytes));
+    }
+    let bytes = source.logo(&secret, &key, &logo).await?;
+    static LOGO_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if bytes.len() <= waveflow_core::search::MAX_CACHED_ARTWORK_BYTES {
+        let permit = LOGO_WRITES.acquire().await.map_err(|_| "cancelled")?;
+        let catalog = Arc::clone(&state.catalog);
+        let image = bytes.clone();
+        let store = (id.clone(), key.clone(), tag);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = catalog.remember_artwork(&store.0, &store.1, false, &store.2, &image);
+            drop(permit);
+        });
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// 查询某个本地目录的授权状态；远端片库不重复刮削。
 #[tauri::command]
-async fn metadata_status(state: State<'_, Desktop>, id: String) -> Result<bool> {
-    Ok(
-        matches!(state.catalog.get(&id)?.0.kind, Kind::Local | Kind::Dav)
-            && state.catalog.metadata_enabled(&id),
-    )
+async fn metadata_status(state: State<'_, Desktop>, id: String) -> Result<Option<&'static str>> {
+    if !matches!(state.catalog.get(&id)?.0.kind, Kind::Local | Kind::Dav) {
+        return Ok(None);
+    }
+    Ok(state.catalog.metadata_provider(&id))
 }
 
 /// 修改本机识别词时取消原刮削队列，新资料按修正后的片名匹配。
@@ -647,12 +738,21 @@ async fn correct_title(
 
 /// 授权限定到来源，空值撤销后续访问。
 #[tauri::command]
-async fn metadata_configure(state: State<'_, Desktop>, id: String, token: String) -> Result<()> {
+async fn metadata_configure(
+    state: State<'_, Desktop>,
+    id: String,
+    token: String,
+    provider: Option<String>,
+) -> Result<()> {
     state.scraping.fetch_add(1, Ordering::SeqCst);
     if !matches!(state.catalog.get(&id)?.0.kind, Kind::Local | Kind::Dav) {
         return Err("invalid".into());
     }
-    state.catalog.configure_metadata(&id, token.trim())
+    match provider.as_deref() {
+        Some("bangumi") if token.is_empty() => state.catalog.enable_bangumi(&id),
+        Some("tmdb") | None => state.catalog.configure_metadata(&id, token.trim()),
+        _ => Err("invalid".into()),
+    }
 }
 
 /// 切换浏览上下文时中止刮削任务，已写入的缓存仍然有效。
@@ -893,6 +993,7 @@ async fn play(
         } else {
             None
         };
+        state.openings.fetch_add(1, Ordering::SeqCst);
         let current = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let next = session
             .next
@@ -972,6 +1073,7 @@ async fn play(
         session.tracker = state.reports.track(owner, &key, &versions, transcoding);
     }
     session.owner = id;
+    session.local_file = (!network && !path.starts_with(r"\\")).then(|| PathBuf::from(&path));
     session.version = versions.iter().find(|entry| entry.active).cloned();
     session.preview = preview::Reader::new(path);
     session.media_key = key;
@@ -1093,6 +1195,7 @@ async fn media_segments(
     state: State<'_, Desktop>,
     generation: u64,
     community: bool,
+    local: Option<bool>,
 ) -> Result<Vec<Segment>> {
     let (owner, key) = {
         let session = state.session.lock().map_err(|_| "storage")?;
@@ -1105,11 +1208,45 @@ async fn media_segments(
         )
     };
     let (source, secret) = state.catalog.get(&owner)?;
-    let segments = source.segments(&secret, &key, community).await?;
+    let segments = if local == Some(true) && source.kind == Kind::Local {
+        let catalog = Arc::clone(&state.catalog);
+        tauri::async_runtime::spawn_blocking(move || catalog.local_opening(&owner, &key))
+            .await
+            .map_err(|_| "storage")??
+            .into_iter()
+            .collect()
+    } else {
+        source.segments(&secret, &key, community).await?
+    };
     if generation != state.generation.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
     Ok(segments)
+}
+
+/// 仅在片库空闲时开始分析；传空来源只负责取消旧任务。
+#[tauri::command]
+async fn analyze_openings(state: State<'_, Desktop>, id: Option<String>) -> Result<()> {
+    let serial = Arc::clone(&state.openings);
+    let revision = serial.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(id) = id else {
+        return Ok(());
+    };
+    if !state
+        .session
+        .lock()
+        .map_err(|_| "storage")?
+        .media_key
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let catalog = Arc::clone(&state.catalog);
+    tauri::async_runtime::spawn_blocking(move || {
+        catalog.analyze_openings(&id, || serial.load(Ordering::SeqCst) == revision)
+    })
+    .await
+    .map_err(|_| "storage")?
 }
 
 /// 读已有轨道清单，只有 WebDAV 才需在首帧后额外请求一次同目录文件。
@@ -1164,7 +1301,7 @@ async fn source_subtitle_apply(
             } else {
                 Control::Subtitle(track)
             };
-            session.player.as_mut().ok_or("playback")?.control(action)?;
+            session.control_track(action)?;
             return Ok(track);
         }
         (session.owner.clone().ok_or("missing")?, sidecar, choice)
@@ -1186,6 +1323,75 @@ async fn source_subtitle_apply(
     };
     session.files.insert(index, (track, file));
     Ok(track)
+}
+
+/// 本地指纹仅用于复用该剪辑的个人字幕评价，远端按来源与版本隔离，不额外拉流。
+fn review_key(path: Option<&Path>, fallback: u64) -> String {
+    let sample = || -> Option<u64> {
+        let path = path?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() < 131072 {
+            return None;
+        }
+        let mut hash = DefaultHasher::new();
+        meta.len().hash(&mut hash);
+        let mut bytes = vec![0u8; 65536];
+        for offset in [0, meta.len() / 2 - 32768, meta.len() - 65536] {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            hash.write(&bytes);
+        }
+        Some(hash.finish())
+    };
+    match sample() {
+        Some(value) => format!("file:{value:016x}"),
+        None => format!("item:{fallback:016x}"),
+    }
+}
+
+/// 同文件改名不丢评价，片长和文件大小相同而中段不同的剪辑不能互相影响。
+#[test]
+fn review_key_tracks_cuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mkv");
+    let renamed = dir.path().join("renamed.mkv");
+    let mut bytes = vec![0u8; 400000];
+    std::fs::write(&first, &bytes).unwrap();
+    let original = review_key(Some(&first), 1);
+    std::fs::rename(&first, &renamed).unwrap();
+    assert_eq!(review_key(Some(&renamed), 2), original);
+    bytes[200000] = 1;
+    std::fs::write(&first, bytes).unwrap();
+    assert_ne!(review_key(Some(&first), 1), original);
+    assert_ne!(review_key(None, 1), review_key(None, 2));
+}
+
+/// 只读取已经打开的影片，前端不能传路径或获得采样内容。
+#[tauri::command]
+async fn subtitle_review_key(state: State<'_, Desktop>, generation: u64) -> Result<String> {
+    let (path, fallback) = {
+        let session = state.session.lock().map_err(|_| "storage")?;
+        if generation != state.generation.load(Ordering::SeqCst) || session.media_key.is_empty() {
+            return Err("cancelled".into());
+        }
+        let mut hash = DefaultHasher::new();
+        session.owner.hash(&mut hash);
+        session.media_key.hash(&mut hash);
+        session
+            .version
+            .as_ref()
+            .map(|item| &item.id)
+            .hash(&mut hash);
+        (session.local_file.clone(), hash.finish())
+    };
+    let key = tauri::async_runtime::spawn_blocking(move || review_key(path.as_deref(), fallback))
+        .await
+        .map_err(|_| "storage")?;
+    if generation != state.generation.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    Ok(key)
 }
 
 /// 以当前会话绑定的影片与版本查询服务器，语言切换和换片均使延迟结果失效。
@@ -1319,18 +1525,17 @@ async fn subtitle_files(state: State<'_, Desktop>, id: u64) -> Result<Vec<Subtit
     state.catalog.assrt_files(id).await
 }
 
-/// 下载期间发生切片则只保留缓存，绝不将旧字幕挂到新影片。
-#[tauri::command]
-async fn subtitle_apply(
-    state: State<'_, Desktop>,
+/// 预览和实际加载共用同一份候选校验和缓存，预览不参与选轨竞争。
+async fn subtitle_file(
+    state: &Desktop,
     id: u64,
     index: usize,
-    name: String,
+    name: &str,
     generation: u64,
-    cached_only: Option<bool>,
+    restore: bool,
     automatic: Option<bool>,
     provider: Option<String>,
-) -> Result<(u64, i32)> {
+) -> Result<(u64, PathBuf, Option<u64>)> {
     let remote = provider.as_deref() == Some("remote");
     let public = match provider.as_deref() {
         Some("open") => Some(PublicProvider::Open),
@@ -1338,7 +1543,6 @@ async fn subtitle_apply(
         Some("remote") | None => None,
         _ => return Err("invalid".into()),
     };
-    let restore = cached_only == Some(true);
     let (choice, candidate, server) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
@@ -1351,7 +1555,7 @@ async fn subtitle_apply(
             Some(PublicSubtitle::download_candidates(
                 &search.entries,
                 id,
-                &name,
+                name,
             )?)
         } else {
             None
@@ -1366,9 +1570,9 @@ async fn subtitle_apply(
         } else {
             None
         };
-        let choice = session
-            .subtitle_choice
-            .begin(restore || automatic == Some(true))?;
+        let choice = automatic
+            .map(|auto| session.subtitle_choice.begin(restore || auto))
+            .transpose()?;
         (choice, candidate, server)
     };
     let mut applied_id = id;
@@ -1379,15 +1583,91 @@ async fn subtitle_apply(
             applied_id = actual_id;
             file
         }
-        (_, _, None, true) if remote => state.catalog.cached_remote(id, &name)?,
-        (_, _, Some(provider), true) => state.catalog.cached_public(provider, id, &name)?,
-        (_, _, None, true) => state.catalog.cached_assrt(id, index, &name)?,
-        (_, _, None, false) => state.catalog.download_assrt(id, index, &name).await?,
+        (_, _, None, true) if remote => state.catalog.cached_remote(id, name)?,
+        (_, _, Some(provider), true) => state.catalog.cached_public(provider, id, name)?,
+        (_, _, None, true) => state.catalog.cached_assrt(id, index, name)?,
+        (_, _, None, false) => state.catalog.download_assrt(id, index, name).await?,
         _ => return Err("invalid".into()),
     };
+    Ok((applied_id, file, choice))
+}
+
+/// 解析操作不占用会话锁，返回前丢弃上一集的结果。
+async fn read_dialogue(
+    state: &Desktop,
+    generation: u64,
+    file: PathBuf,
+    language: String,
+) -> Result<Vec<Cue>> {
+    let result = tauri::async_runtime::spawn_blocking(move || transcript(&file, &language))
+        .await
+        .map_err(|_| "storage")?;
+    if generation != state.generation.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    result
+}
+
+/// 只允许按当前会话的轨道编号读取已挂载的文本字幕。
+#[tauri::command]
+async fn subtitle_dialogue(
+    state: State<'_, Desktop>,
+    generation: u64,
+    track: i32,
+    language: String,
+) -> Result<Vec<Cue>> {
+    let file = {
+        let session = state.session.lock().map_err(|_| "storage")?;
+        if generation != state.generation.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        session.dialogue_path(track)?
+    };
+    read_dialogue(&state, generation, file, language).await
+}
+
+/// 仅在用户明确选择预览时下载候选，不挂载、不改变当前选轨或偏好。
+#[tauri::command]
+async fn subtitle_preview(
+    state: State<'_, Desktop>,
+    generation: u64,
+    id: u64,
+    index: usize,
+    name: String,
+    provider: Option<String>,
+    language: String,
+) -> Result<Vec<Cue>> {
+    let (_, file, _) =
+        subtitle_file(&state, id, index, &name, generation, false, None, provider).await?;
+    read_dialogue(&state, generation, file, language).await
+}
+
+/// 下载期间发生切片则只保留缓存，绝不将旧字幕挂到新影片。
+#[tauri::command]
+async fn subtitle_apply(
+    state: State<'_, Desktop>,
+    id: u64,
+    index: usize,
+    name: String,
+    generation: u64,
+    cached_only: Option<bool>,
+    automatic: Option<bool>,
+    provider: Option<String>,
+) -> Result<(u64, i32)> {
+    let (applied_id, file, choice) = subtitle_file(
+        &state,
+        id,
+        index,
+        &name,
+        generation,
+        cached_only == Some(true),
+        Some(automatic.unwrap_or_default()),
+        provider,
+    )
+    .await?;
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if generation != state.generation.load(Ordering::SeqCst)
-        || !session.subtitle_choice.current(choice)
+        || !session.subtitle_choice.current(choice.ok_or("cancelled")?)
     {
         return Err("cancelled".into());
     }
@@ -1423,11 +1703,11 @@ impl Session {
 
     /// 同一会话反复选择本地或已缓存的字幕时只切换轨道，不重复挂载。
     fn select_file(&mut self, file: &Path, title: &str) -> Result<i32> {
-        let player = self.player.as_mut().ok_or("playback")?;
         if let Some(&track) = self.external.get(file) {
-            player.control(Control::Subtitle(track))?;
+            self.control_track(Control::Subtitle(track))?;
             return Ok(track);
         }
+        let player = self.player.as_mut().ok_or("playback")?;
         let track = player.attach_named(file.to_str().ok_or("invalid")?, title, "")?;
         self.external.insert(file.to_owned(), track);
         Ok(track)
@@ -1516,7 +1796,7 @@ async fn control(
         if generation.is_none() {
             return Err("invalid".into());
         }
-        session.player.as_mut().ok_or("playback")?.control(action)?;
+        session.control_track(action)?;
         session.subtitle_choice.begin(false)?;
         session.external.retain(|_, id| *id != track);
         session.files.retain(|_, (id, _)| *id != track);
@@ -1528,7 +1808,7 @@ async fn control(
     if matches!(action, Control::SecondarySubtitle(_)) {
         session.subtitle_choice.cancel_pending();
     }
-    session.player.as_mut().ok_or("playback")?.control(action)?;
+    session.control_track(action)?;
     Ok(None)
 }
 
@@ -1639,6 +1919,7 @@ async fn snapshot(
         }
         status = session.player.as_mut().ok_or("playback")?.snapshot();
     }
+    session.project_subtitles(&mut status);
     if details == Some(true) && status.loaded {
         status.signal = session.player.as_ref().map(Player::signal);
     }
@@ -1675,7 +1956,6 @@ enum BackgroundTask {
     Metadata,
     Scan,
     Subtitles,
-    Update,
 }
 
 /// 前端仅上报失败任务类型，禁止用户路径、片名和服务器响应进入日志。
@@ -1689,7 +1969,7 @@ fn local_logger(dir: &Path) -> Option<LoggerHandle> {
     let file = FileSpec::default()
         .directory(dir.join("logs"))
         .basename("waveflow");
-    let filter = "off,waveflow::progress=warn,waveflow::background=warn,waveflow::quality=warn";
+    let filter = "off,waveflow::progress=warn,waveflow::background=warn,waveflow::quality=warn,waveflow::updates=warn";
     Logger::try_with_str(filter)
         .ok()?
         .log_to_file(file)
@@ -1789,7 +2069,9 @@ fn main() {
                 generation: AtomicU64::new(0),
                 scraping: AtomicU64::new(0),
                 scanning: tokio::sync::watch::channel(0).0,
+                openings: Arc::new(AtomicU64::new(0)),
                 session: Mutex::new(Session::default()),
+                logos: Mutex::default(),
             });
             Ok(())
         })
@@ -1819,8 +2101,10 @@ fn main() {
             metadata_refresh,
             source_subtitles,
             media_segments,
+            analyze_openings,
             source_subtitle_apply,
             artwork,
+            title_logo,
             custom_art_keys,
             change_art,
             custom_art,
@@ -1839,6 +2123,10 @@ fn main() {
             subtitle_search,
             subtitle_files,
             subtitle_apply,
+            subtitle_dialogue,
+            subtitle_calibration::subtitle_calibrate,
+            subtitle_preview,
+            subtitle_review_key,
             sources,
             add_source,
             reconnect,

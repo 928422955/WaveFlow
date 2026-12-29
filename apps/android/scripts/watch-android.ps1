@@ -73,24 +73,26 @@ function Invoke-Smoke {
     Invoke-Checked 'adb' @('-s',$device,'shell','test','-s','/sdcard/Download/WaveFlow-fixture.mp4')
     $suite = @(
         'LibraryPlaybackTest','HomeCacheTest','CollectionTest','SubtitleSearchTest',
-        'LibraryStateTest#offlineActions','LibraryStateTest#headerFollowsScroll',
+        'LibraryStateTest#offlineActions','LibraryStateTest#headerFollowsScroll','LibraryStateTest#playbackDirectory',
+        'LibraryStateTest#gestureSettings','PlaybackSessionTest',
         'MobileInteractionTest#movieOverviewAndToolbar',
         'MobileInteractionTest#trackSelectionKeepsColumnsAligned',
         'MobileInteractionTest#downloadsOpenFromProfileAndStorage'
     ) | ForEach-Object { "dev.waveflow.android.$_" }
     $report = adb -s $device shell am instrument -w -e isolated true -e fixture true -e class ($suite -join ',') "$package.test/androidx.test.runner.AndroidJUnitRunner"
-    if ($LASTEXITCODE -or !($report -match '^OK \(22 tests\)')) {
+    if ($LASTEXITCODE -or !($report -match '^OK \(25 tests\)')) {
         $summary = $report | Where-Object { $_ -match 'Error in |Exception|AssertionError|Tests run:|INSTRUMENTATION_|at dev\.waveflow' } | Select-Object -First 12
         throw "Android 17: $($summary -join [Environment]::NewLine)"
     }
-    Write-Host 'Android 17: OK (22 tests)'
+    Write-Host 'Android 17: OK (25 tests)'
 }
 
 <# 让 Kotlin 源码和生成代码同盘，仅同步构建输入，删除仅限副本中的过期源码。 #>
 function Sync-BuildInputs {
     $files = @('build.gradle.kts','settings.gradle.kts','gradle.properties','gradlew.bat',
         'app\build.gradle.kts','app\proguard-rules.pro','core\offline\build.gradle.kts',
-        'native\Cargo.toml','native\Cargo.lock','..\..\crates\waveflow-core\src\sources.rs')
+        'native\Cargo.toml','native\Cargo.lock','..\..\crates\waveflow-core\src\sources.rs',
+        '..\..\crates\waveflow-core\src\fnos\client.rs')
     foreach ($folder in $sourceFolders) {
         $files += Get-ChildItem -LiteralPath "$root\$folder" -Recurse -File | ForEach-Object {
             $_.FullName.Substring($root.Length + 1)
@@ -220,6 +222,7 @@ try {
     Add-Watch "$root\app" 'proguard-rules.pro'
     Add-Watch "$root\native" 'Cargo.*'
     Add-Watch "$shared\src" 'sources.rs'
+    Add-Watch (Join-Path $shared 'src\fnos') 'client.rs'
     Add-Watch $PSScriptRoot 'check-*.ps1'
     Add-Watch $state 'stop'
     while (!(Test-Path -LiteralPath $stopPath)) {

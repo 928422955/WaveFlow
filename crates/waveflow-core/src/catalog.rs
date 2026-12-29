@@ -130,6 +130,9 @@ impl Catalog {
             self.configure_metadata(id, "")?;
         }
         self.clear_index(id)?;
+        if source.kind == crate::sources::Kind::Dlna {
+            crate::sources::dlna::forget(id);
+        }
         if source.secured {
             match self.credential(id)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}

@@ -87,6 +87,8 @@ fn title(name: &str, cut: usize) -> String {
 #[serde(default)]
 struct Info {
     title: String,
+    originaltitle: String,
+    sorttitle: String,
     actor: Vec<Actor>,
     director: Vec<String>,
     studio: Vec<String>,
@@ -260,6 +262,10 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
         episode,
         item: Item {
             feature: (!info.title.is_empty()).then_some(Feature {
+                aliases: [info.originaltitle, info.sorttitle]
+                    .into_iter()
+                    .filter(|name| !name.trim().is_empty() && name.len() <= 360)
+                    .collect(),
                 movie_ids,
                 credits: info
                     .director
@@ -435,6 +441,13 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
             source TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL,
             metadata TEXT NOT NULL, PRIMARY KEY (source,path)
         );
+        CREATE TABLE IF NOT EXISTS public_metadata (
+            source TEXT PRIMARY KEY, provider TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS opening_audio (
+            source TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL,
+            signature BLOB NOT NULL, PRIMARY KEY (source,path)
+        );
         CREATE TABLE IF NOT EXISTS matches (
             source TEXT NOT NULL, identity TEXT NOT NULL, data TEXT NOT NULL,
             PRIMARY KEY (source,identity)
@@ -455,7 +468,7 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS shelf_recent ON shelf(pinned,seq);
         CREATE TABLE IF NOT EXISTS artwork_cache (
             source TEXT NOT NULL, media TEXT NOT NULL, wide INTEGER NOT NULL, tag TEXT NOT NULL,
-            image BLOB NOT NULL, PRIMARY KEY (source,media,wide)
+            image BLOB NOT NULL, PRIMARY KEY (source,media,wide,tag)
         );
         CREATE TABLE IF NOT EXISTS custom_artwork (
             source TEXT NOT NULL, media TEXT NOT NULL, wide INTEGER NOT NULL, path TEXT NOT NULL,
@@ -479,6 +492,44 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
             WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL;",
         ))
         .map_err(|_| "storage")?;
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| "storage")?;
+    if version < 1 {
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|_| "storage")?;
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|_| "storage")?;
+        if version < 1 {
+            let tagged: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('artwork_cache') WHERE name='tag' AND pk>0",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "storage")?;
+            if tagged == 0 {
+                connection
+                    .execute_batch(
+                        "ALTER TABLE artwork_cache RENAME TO artwork_cache_legacy;
+                        CREATE TABLE artwork_cache (
+                            source TEXT NOT NULL, media TEXT NOT NULL, wide INTEGER NOT NULL, tag TEXT NOT NULL,
+                            image BLOB NOT NULL, PRIMARY KEY (source,media,wide,tag)
+                        );
+                        INSERT OR REPLACE INTO artwork_cache (source,media,wide,tag,image)
+                            SELECT source,media,wide,tag,image FROM artwork_cache_legacy;
+                        DROP TABLE artwork_cache_legacy;",
+                    )
+                    .map_err(|_| "storage")?;
+            }
+            connection
+                .execute_batch("PRAGMA user_version=1")
+                .map_err(|_| "storage")?;
+        }
+        connection.execute_batch("COMMIT").map_err(|_| "storage")?;
+    }
     Ok(connection)
 }
 
@@ -492,6 +543,7 @@ pub(crate) fn indexed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Indexed> 
         entry.corrected = true;
         if let Some(feature) = entry.item.feature.as_mut() {
             feature.movie_ids = None;
+            feature.aliases.clear();
             feature.film_set = None;
             feature.show_ids = None;
         }
@@ -631,7 +683,9 @@ impl Catalog {
         let tx = connection.transaction().map_err(|_| "storage")?;
         for sql in [
             "DELETE FROM videos WHERE source=?1",
+            "DELETE FROM opening_audio WHERE source=?1",
             "DELETE FROM matches WHERE source=?1",
+            "DELETE FROM public_metadata WHERE source=?1",
             "DELETE FROM corrections WHERE source=?1",
             "DELETE FROM shelf WHERE source=?1",
             "DELETE FROM discovered WHERE source=?1",
@@ -913,6 +967,7 @@ impl Catalog {
             tx.execute("DELETE FROM corrections WHERE source=?1 AND path NOT IN (SELECT path FROM videos WHERE source=?1)",[id])
                 .map_err(|_|"storage")?;
             tx.execute("DELETE FROM discovered WHERE source=?1 AND media NOT IN (SELECT path FROM videos WHERE source=?1)",[id]).map_err(|_|"storage")?;
+            tx.execute("DELETE FROM opening_audio WHERE source=?1 AND path NOT IN (SELECT path FROM videos WHERE source=?1)",[id]).map_err(|_|"storage")?;
         }
         if !active() {
             return Err("cancelled".into());

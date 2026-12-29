@@ -17,6 +17,9 @@ it('按文件时长恢复自定义片头，只替换同类标记，清除时恢�
 it('仅在自然进入有效片头时允许自动跳过，手动回看、前情、片尾和迟到标记除外',()=>{
   const intro:Segment={kind:'intro',start:10,end:92,community:false}
   expect(canSkipIntro(intro,10.25,1200,-1)).toBe(true)
+  const inferred={...intro,inferred:true}
+  expect(canSkipIntro(inferred,10.25,1200,-1)).toBe(false)
+  expect(mergeSegments(undefined,[inferred],[{time:0,title:'OP'},{time:32,title:'Main'}])[0]?.end).toBe(32)
   expect(canSkipIntro(intro,10.25,1200,10)).toBe(false)
   expect(canSkipIntro(intro,15,1200,-1)).toBe(false)
   expect(canSkipIntro(intro,10,100,-1)).toBe(false)

@@ -147,7 +147,8 @@ class MainActivity : ComponentActivity() {
                                 season == null -> emptyList()
                                 remote != null && !source.offline -> source.episodeStates(remote).map { row ->
                                     QueueEntry(row.entry.detail + "  " + row.entry.name,
-                                        row.entry.key == active.origin?.entry?.key, row.copy != null) {
+                                        row.entry.key == active.origin?.entry?.key, row.copy != null,
+                                        row.entry.detail.removePrefix("#").toIntOrNull()) {
                                         if (row.copy != null) {
                                             leavePlayback(row.copy)
                                         } else {
@@ -161,7 +162,9 @@ class MainActivity : ComponentActivity() {
                                 }
                                 else -> videos.filter { it.downloaded && it.episode?.season == season }
                                     .sortedBy { it.episode?.number }.map { video ->
-                                        QueueEntry(video.title, video.uri == active.uri, true) { leavePlayback(video) }
+                                        QueueEntry(video.title, video.uri == active.uri, true, video.episode?.number) {
+                                            leavePlayback(video)
+                                        }
                                     }
                             }
                         }
@@ -322,10 +325,9 @@ class MainActivity : ComponentActivity() {
                 if (previousRotationAnimation == null) {
                     previousRotationAnimation = window.attributes.rotationAnimation
                     window.attributes = window.attributes.apply {
-                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
+                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE
                     }
                 }
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 WindowCompat.getInsetsController(window, window.decorView).apply {
                     systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     hide(WindowInsetsCompat.Type.systemBars())
@@ -401,7 +403,6 @@ class MainActivity : ComponentActivity() {
 
     /** 离开播放器才恢复旋转与系统栏，连续切集不闪回竖屏。 */
     private fun restoreWindow() {
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             show(WindowInsetsCompat.Type.systemBars())

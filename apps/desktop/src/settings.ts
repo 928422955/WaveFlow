@@ -23,7 +23,7 @@ export function seekSeconds(value:string|null) {
 }
 
 /** 只允许写入预定义的后台异常类型，日志故障不干扰前台。 */
-export function backgroundFailure(reason:'scan'|'metadata'|'subtitles'|'update') {
+export function backgroundFailure(reason:'scan'|'metadata'|'subtitles') {
   void invoke('background_failure',{reason}).catch(()=>{})
 }
 

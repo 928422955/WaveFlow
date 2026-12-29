@@ -40,6 +40,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.IOException
@@ -130,7 +131,7 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
         }
         val shape = RoundedCornerShape(18.dp)
         Column(
-            Modifier.width(IntrinsicSize.Max).widthIn(min = 182.dp)
+            Modifier.widthIn(max = 240.dp).width(IntrinsicSize.Max).widthIn(min = 182.dp)
                 .clip(shape).background(Panel.copy(alpha = 0.96f))
                 .border(1.dp, Color.White.copy(alpha = 0.16f), shape).animateContentSize(tween(130)),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -141,8 +142,17 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
                     Modifier.fillMaxWidth().height(102.dp).background(Color.Black), contentScale = ContentScale.Fit,
                 )
             }
+            val chapters = player.chapters
+            val index = chapters.chapterAt(controls.target)
+            if (index >= 0) {
+                Text(
+                    chapters[index].title.ifBlank { stringResource(R.string.chapter_no, index + 1) },
+                    Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp),
+                    color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
             Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                Modifier.padding(horizontal = 16.dp).padding(top = if (index >= 0) { 2.dp } else { 10.dp }, bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(clock(controls.target), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)

@@ -74,11 +74,34 @@ internal class PlayerControls {
     var target by mutableIntStateOf(0)
         private set
     val preview get() = if (scrubbing) { target } else { null }
-    var holding by mutableStateOf(false)
+    private var priorRate by mutableStateOf<Double?>(null)
+    val holding get() = priorRate != null
     var dragging by mutableStateOf(false)
     var hint by mutableStateOf("")
     var mirrored by mutableStateOf(false)
     var symbol by mutableIntStateOf(R.drawable.ic_play)
+
+    /** 仅在实际提速时保存原速，重复长按不覆盖恢复值。 */
+    fun beginHold(player: LocalPlayer) {
+        val rate = player.gestures.holdRate
+        if (holding || !player.ready || player.paused || player.completed || player.closing ||
+            player.failed || player.speed >= rate
+        ) {
+            return
+        }
+        priorRate = player.speed
+        player.setRate(rate, temporary = true)
+        feedback(R.drawable.ic_next, rateLabel(rate))
+    }
+
+    /** 松手、系统取消和切入小窗共用恢复逻辑，不能复写按季保存的速度。 */
+    fun releaseHold(player: LocalPlayer) {
+        val rate = priorRate ?: return
+        priorRate = null
+        player.setRate(rate, temporary = true)
+        hint = ""
+        interaction++
+    }
 
     /** 连续同向跳转按实际可跳秒数累加，反向或拖动后重新计算。 */
     fun skip(player: LocalPlayer, step: Int) {
@@ -151,6 +174,9 @@ internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, windo
 private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window: Window) {
     val toggle = stringResource(R.string.toggle_controls)
     val vibration = LocalHapticFeedback.current
+    DisposableEffect(player, controls) {
+        onDispose { controls.releaseHold(player) }
+    }
     val initial = remember(window) { window.attributes.screenBrightness }
     DisposableEffect(window) {
         onDispose {
@@ -179,7 +205,9 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                         val factor = event.calculateZoom()
                         if (!pinching) {
                             controls.finish(player, false)
-                            player.frame(temporary = true)
+                            if (player.smartFrame) {
+                                player.frame(temporary = true)
+                            }
                             pinching = true
                         }
                         controls.dragging = true
@@ -196,11 +224,10 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                 }
             }
         }.pointerInput(player) {
-            var previous = player.speed
             detectTapGestures(
                 onTap = { controls.visible = !controls.visible },
                 onDoubleTap = { point ->
-                    if (player.zoom != 1f || player.cropped || player.smartFrame) {
+                    if (player.zoom != 1f || player.framing != VideoFrame.ORIGINAL) {
                         player.frame(temporary = true)
                         player.scale(1f)
                         controls.feedback(R.drawable.ic_aspect, "100%")
@@ -208,8 +235,8 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                     }
                     val fraction = point.x / size.width
                     val skip = when {
-                        fraction < 0.35f -> -10
-                        fraction > 0.65f -> 10
+                        fraction < 0.35f -> -player.gestures.rewind
+                        fraction > 0.65f -> player.gestures.forward
                         else -> 0
                     }
                     if (skip == 0) {
@@ -220,11 +247,8 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                     controls.skip(player, skip)
                 },
                 onLongPress = {
-                    if (player.ready && !player.paused && !player.completed) {
-                        previous = player.speed
-                        player.setRate(2.0, temporary = true)
-                        controls.holding = true
-                        controls.feedback(R.drawable.ic_next, "2×")
+                    controls.beginHold(player)
+                    if (controls.holding) {
                         vibration.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
                 },
@@ -232,12 +256,7 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                     try {
                         tryAwaitRelease()
                     } finally {
-                        if (controls.holding) {
-                            player.setRate(previous, temporary = true)
-                            controls.holding = false
-                            controls.hint = ""
-                            controls.interaction++
-                        }
+                        controls.releaseHold(player)
                     }
                 },
             )

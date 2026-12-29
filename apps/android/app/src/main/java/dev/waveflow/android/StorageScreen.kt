@@ -73,8 +73,7 @@ private suspend fun usage(context: Context, source: MediaSource): Usage = withCo
 
 /** 仅对成功删除的安装包和已淘汰的位图计数，不处理下载中的视频。 */
 private suspend fun clearCache(context: Context, source: MediaSource): Long = withContext(Dispatchers.IO) {
-    var removed = source.posters.allocatedBytes + source.posters.removeAccount()
-    source.posters.clear()
+    var removed = source.clearArtworkCache()
     for (file in updateFiles(File(context.cacheDir, "updates"))) {
         val bytes = file.length()
         if (file.delete()) {

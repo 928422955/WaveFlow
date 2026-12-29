@@ -5,6 +5,8 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 
+mod fingerprint;
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Segment {
     kind: &'static str,

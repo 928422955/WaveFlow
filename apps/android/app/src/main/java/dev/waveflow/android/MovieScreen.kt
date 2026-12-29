@@ -8,13 +8,13 @@ import androidx.core.graphics.scale
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.graphics.asAndroidBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -23,15 +23,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -42,7 +41,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -54,23 +52,31 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import uniffi.waveflow_mobile.EpisodeMedia
 import uniffi.waveflow_mobile.LibraryEntry
-import uniffi.waveflow_mobile.Original
 
 /** 从首页进入时先沿用片架资料，原片解析完成后原位补齐版本、演职员和技术参数。 */
 @Composable
 internal fun MovieScreen(
     source: MediaSource, entry: LibraryEntry, pending: HomeTitle?, editions: Editions?,
     back: () -> Unit, downloads: () -> Unit, queued: () -> Unit, dismissNotice: () -> Unit,
-    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit,
+    play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, entered: Boolean,
 ) {
-    val watch = rememberTransferAction(playing = true)
-    val begin = rememberTransferAction()
+    val section by produceState(0, entered, entry.key, editions != null) {
+        if (entered && editions != null) {
+            withFrameNanos { }
+            for (next in 1..3) {
+                withFrameNanos { value = next }
+            }
+        }
+    }
+    val watch = if (entered) { rememberTransferAction(playing = true) } else { null }
     var options by remember { mutableStateOf(false) }
+    var choosingVersion by remember(entry.key) { mutableStateOf(false) }
     var chosen by rememberSaveable(entry.key, source.libraryName) { mutableStateOf<String?>(null) }
     val versions = editions?.versions.orEmpty()
-    val selected = chosen ?: source.preferredVersion(entry.key)
+    val selected = chosen ?: remember(entered, entry.key, source.artworkOwner) {
+        if (entered) { source.preferredVersion(entry.key) } else { null }
+    }
     val version = versions.find { it.id == selected }
         ?: versions.firstOrNull { source.localVersion(it) != null }
         ?: versions.firstOrNull { it.resumeAt > 0 }
@@ -81,26 +87,25 @@ internal fun MovieScreen(
     }
     val details = editions?.details
     val media = version?.let { details?.media?.get(it.id) }
-    val logo by produceState<ImageBitmap?>(null, details?.logo) {
-        val tag = details?.logo
-        if (tag != null) {
-            value = source.artwork("logo:" + entry.key.removePrefix("video:"), tag)?.asImageBitmap()
-        }
-    }
-    val image = heroImage(source, entry, pending)
-    val tone = artworkTone(image)
-    val related by produceState(emptyList<HomeTitle>(), editions?.video?.key, source.canRecommend, source.catalog.searchable) {
-        if (editions != null && source.canRecommend) {
+    val logo = titleArtwork(
+        source, entry, details?.logo, feed = pending?.feed,
+        resolved = editions != null, wait = editions == null,
+    )
+    val image = heroImage(source, entry, pending, holdPreview = !entered)
+    val tone = artworkTone(image.takeIf { entered })
+    val related by produceState(emptyList<HomeTitle>(), section >= 2, editions?.video?.key, source.canRecommend, source.catalog.searchable) {
+        if (section >= 2 && editions != null && source.canRecommend) {
             value = source.recommendations(entry)
         }
     }
-    val summary = listOf(details?.classification.orEmpty(), details?.countries.orEmpty().joinToString(" / "), entry.info().summary)
-        .filter { it.isNotBlank() }.joinToString("  ·  ")
+    val summary = remember(entry, details) {
+        entry.titleSummary(details?.countries.orEmpty(), details?.classification.orEmpty())
+    }
     val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }
     val start: (Boolean) -> Unit = { tracks ->
         when {
             copy != null -> play(copy, tracks)
-            version != null -> watch { approved ->
+            version != null -> watch?.invoke { approved ->
                 source.play(version, approved, { play(it, tracks) }, { stream(it, tracks) })
             }
             pending != null -> source.openTitle(pending)
@@ -111,8 +116,9 @@ internal fun MovieScreen(
         title = entry.name, summary = summary, overview = entry.overview, library = library,
         duration = state?.duration ?: (entry.minutes * 60), position = state?.position ?: entry.position,
         finished = state?.finished ?: entry.finished, back = back, play = { start(false) },
-        tone = tone, logo = logo, hasArt = entry.backdropTag.isNotBlank() || entry.coverTag.isNotBlank(),
-        busy = source.loading, retry = version == null && !source.loading,
+        tone = tone, entered = entered, rating = entry.rating, logo = logo,
+        hasArt = entry.backdropTag.isNotBlank() || entry.coverTag.isNotBlank(),
+        busy = entered && source.loading, retry = entered && version == null && !source.loading,
         artwork = { modifier ->
             val backdrop = image
             if (backdrop != null) {
@@ -121,10 +127,8 @@ internal fun MovieScreen(
         },
         format = {
             if (version != null) {
-                MovieFormat(source, versions, version, media, copy != null) {
-                    chosen = it
-                    source.chooseVersion(entry.key, it)
-                }
+                MovieFormat(media, version.takeIf { versions.size > 1 }, copy != null, source.loading,
+                    choose = { choosingVersion = true }, playWithTracks = { start(true) })
             } else {
                 Spacer(Modifier.height(30.dp))
             }
@@ -150,13 +154,18 @@ internal fun MovieScreen(
             }
         },
     ) {
-        val alternatives = source.sourcesOf(entry, pending)
+        if (section < 1) {
+            return@MoviePage
+        }
+        val alternatives = remember(entry, pending, source.catalog.allTitles, source.artworkOwner) {
+            source.sourcesOf(entry, pending)
+        }
         if (alternatives.size > 1) {
             SourceChoices(source, alternatives)
         }
         if (details?.hasTrailer == true) {
             TextButton(modifier = Modifier.padding(horizontal = 12.dp), onClick = {
-                watch { approved -> source.playTrailer(entry, approved) { stream(it, false) } }
+                watch?.invoke { approved -> source.playTrailer(entry, approved) { stream(it, false) } }
             }) {
                 Icon(painterResource(R.drawable.ic_play), null, Modifier.size(16.dp))
                 Text(stringResource(R.string.trailer_clip), Modifier.padding(start = 6.dp))
@@ -165,23 +174,22 @@ internal fun MovieScreen(
         if (details != null && details.people.isNotEmpty()) {
             TitlePeople(source, details.people)
         }
-        val fields = listOf(
-            R.string.video_format to media?.video.orEmpty(),
-            R.string.file_format to media?.format.orEmpty(),
-            R.string.audio to media?.audio.orEmpty().joinToString("\n"),
-            R.string.subtitles to media?.subtitles.orEmpty().joinToString("\n"),
-        )
-        MovieFacts(version?.bytes ?: media?.bytes, fields) {
-            if (media != null && (media.audio.isNotEmpty() || media.subtitles.isNotEmpty())) {
-                TextButton(onClick = { start(true) }, enabled = !source.loading) {
-                    Icon(painterResource(R.drawable.ic_cc), null, Modifier.size(18.dp))
-                    Text(stringResource(R.string.play_and_choose_tracks), Modifier.padding(start = 8.dp))
-                }
-            }
+        if (section < 2) {
+            return@MoviePage
         }
-        if (related.isNotEmpty()) {
+        val fields = remember(media) { media?.fileAndVideoRows().orEmpty() }
+        val size = version?.bytes ?: media?.bytes ?: copy?.bytes?.takeIf { it > 0 }
+        val querySize: (() -> Unit)? = if (size == null && version != null && !source.offline &&
+            !source.running && source.batch == null && editions?.remaining?.get(version.id) == null
+        ) {
+            { source.checkSizes(mapOf(entry.key to version.id)) }
+        } else {
+            null
+        }
+        MovieFacts(size, fields, checkSize = querySize, checking = source.loading)
+        if (section >= 3 && related.isNotEmpty()) {
             Text(stringResource(R.string.related), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 12.dp),
-                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(related, key = { it.key }) { title ->
                     CompositionLocalProvider(LocalPosterMotion provides null) {
@@ -191,87 +199,43 @@ internal fun MovieScreen(
             }
         }
     }
-    if (options && editions != null) {
-        DownloadOptions(source, editions, { options = false }) { option ->
-            begin {
-                if (source.select(option, it)) {
-                    options = false
-                    queued()
-                }
-            }
-        }
-    }
-}
-
-/** 版本独立于播放按钮，明确选择后不随下载任务变化自动切换。 */
-@Composable
-private fun MovieFormat(
-    source: MediaSource, versions: List<Original>, current: Original, media: EpisodeMedia?,
-    downloaded: Boolean, choose: (String) -> Unit,
-) {
-    var menu by remember { mutableStateOf(false) }
-    val multiple = versions.size > 1
-    val video = media?.video.orEmpty()
-    val label = when {
-        multiple -> current.title
-        video.startsWith("3840 × ") || video.startsWith("4096 × ") -> "4K  " + video.substringAfter(" × ").substringAfter(" ")
-        else -> video
-    }
-    if (label.isBlank() && !downloaded && !multiple) {
-        return
-    }
-    Box {
-        val edition = stringResource(R.string.play_edition)
-        val selector = if (multiple) {
-            Modifier.semantics { contentDescription = edition }.clickable(enabled = !source.loading) { menu = true }
-        } else {
-            Modifier
-        }
-        Row(selector.padding(vertical = if (multiple) { 10.dp } else { 3.dp }),
-            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (downloaded) {
-                Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(16.dp), Orange)
-            }
-            if (label.isNotBlank()) {
-                Text(label, Modifier.weight(1f, fill = false).background(Panel, RoundedCornerShape(5.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp), Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            if (!multiple && media != null) {
-                if (media.audio.isNotEmpty()) {
-                    Text(stringResource(R.string.movie_audio, media.audio.size), color = Muted, fontSize = 12.sp)
-                }
-                if (media.subtitles.isNotEmpty()) {
-                    Text(stringResource(R.string.movie_captions, media.subtitles.size), color = Muted, fontSize = 12.sp)
-                }
-            }
-            if (multiple) {
-                Icon(painterResource(R.drawable.ic_down), null, Modifier.size(16.dp), Muted)
-            }
-        }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Panel) {
-            for (option in versions) {
-                DropdownMenuItem(
-                    text = {
-                        val facts = source.editions?.details?.media?.get(option.id)
-                        val context = LocalContext.current
-                        Column {
-                            Text(option.title, color = if (option.id == current.id) { Orange } else { Color.White })
-                            val description = listOfNotNull(facts?.video, facts?.audio?.firstOrNull(),
+    if (choosingVersion && version != null) {
+        GestureSheet(stringResource(R.string.play_edition), dismiss = { choosingVersion = false }, background = Panel) { hide ->
+            val context = LocalContext.current
+            LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
+                items(versions, key = { it.id }) { option ->
+                    val facts = details?.media?.get(option.id)
+                    val active = option.id == version.id
+                    Row(Modifier.fillMaxWidth().selectable(active) {
+                        chosen = option.id
+                        source.chooseVersion(entry.key, option.id)
+                        hide()
+                    }.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(option.title, color = if (active) { Orange } else { Color.White })
+                            val description = listOfNotNull(facts?.video, facts?.audio?.firstOrNull()?.description(),
                                 (option.bytes ?: facts?.bytes)?.let { Formatter.formatFileSize(context, it) })
                                 .filter(String::isNotBlank).joinToString(" · ")
                             if (description.isNotBlank()) {
                                 Text(description, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                    },
-                    trailingIcon = {
                         if (source.localVersion(option) != null) {
                             Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(18.dp), Orange)
                         }
-                    },
-                    onClick = { choose(option.id); menu = false },
-                )
+                    }
+                }
+            }
+        }
+    }
+    if (options && editions != null) {
+        val begin = rememberTransferAction()
+        DownloadOptions(source, editions, { options = false }) { option ->
+            begin {
+                if (source.select(option, it)) {
+                    options = false
+                    queued()
+                }
             }
         }
     }
@@ -295,7 +259,7 @@ private fun MovieDownload(source: MediaSource, editions: Editions, downloads: ()
 
 /** 从背景缩略图提取暗色调，失效图回退到片库底色，标题保持高对比度。 */
 @Composable
-internal fun artworkTone(image: ImageBitmap?): Color {
+internal fun artworkTone(image: ImageBitmap?): State<Color> {
     val sampled by produceState(Ink, image) {
         if (image == null) {
             value = Ink
@@ -318,8 +282,7 @@ internal fun artworkTone(image: ImageBitmap?): Color {
             Color(10 + red / 4, 11 + green / 4, 15 + blue / 4)
         }
     }
-    val color by animateColorAsState(sampled, label = "movie-tone")
-    return color
+    return animateColorAsState(sampled, label = "movie-tone")
 }
 
 /** 切源只打开对应版本页，不直接耗费流量播放；离线时仍可从本机入口播放。 */

@@ -2,8 +2,12 @@ package dev.waveflow.android
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,31 +16,41 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-internal data class QueueEntry(val label: String, val active: Boolean, val local: Boolean, val play: () -> Unit)
+internal data class QueueEntry(
+    val label: String,
+    val active: Boolean,
+    val local: Boolean,
+    val number: Int?,
+    val play: () -> Unit,
+)
 
 internal class SleepTimer {
     var minutes by mutableIntStateOf(0)
@@ -45,54 +59,64 @@ internal class SleepTimer {
         private set
 
     /** 负一表示播完本集，固定分钟数使用单调时钟，换集不重置。 */
-    fun set(value: Int) {
+    fun set(value: Int, startedAt: Long = SystemClock.elapsedRealtime()) {
         minutes = value
-        until = if (value > 0) { SystemClock.elapsedRealtime() + value * 60_000L } else { 0L }
+        until = if (value > 0) { startedAt + value * 60_000L } else { 0L }
+    }
+
+    /** 剩余秒数向上取整，避免未到期时显示零；换集不重新计算截止时间。 */
+    fun remaining(now: Long = SystemClock.elapsedRealtime()): Int =
+        (((until - now).coerceAtLeast(0L) + 999L) / 1000L).toInt()
+
+    /** 在原截止时间上追加十分钟，不重置已经过去的时间，也不恢复已过期的定时。 */
+    fun extend() {
+        if (remaining() > 0) {
+            until += 600_000L
+            minutes += 10
+        }
     }
 }
 
-/** 仅自然完播才倒计时，打开菜单、离开播放或手动取消均不得延迟发起下一次请求。 */
+/** 面板可见时才刷新倒计时，调整选项不会影响播放器时钟。 */
 @Composable
-internal fun PlaybackEnd(player: LocalPlayer, sleep: SleepTimer, next: (() -> Unit)?, title: String?,
-    visible: Boolean, modifier: Modifier) {
-    val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
-    val advance by rememberUpdatedState(next)
-    var cancelled by remember(player, player.completed) { mutableStateOf(false) }
-    var countdown by remember(player, player.completed) { mutableIntStateOf(5) }
-    LaunchedEffect(player, sleep.until) {
-        if (sleep.until > 0) {
-            delay((sleep.until - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-            player.pause()
-            cancelled = true
-            sleep.set(0)
+private fun SleepOptions(sleep: SleepTimer) {
+    val deadline = sleep.until
+    var remaining by remember(deadline) { mutableIntStateOf(sleep.remaining()) }
+    LaunchedEffect(deadline) {
+        while (remaining > 0) {
+            delay(1000L)
+            remaining = sleep.remaining()
         }
     }
-    LaunchedEffect(player.completed, sleep.minutes) {
-        if (player.completed && sleep.minutes < 0) {
-            cancelled = true
-            sleep.set(0)
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.sleep_timer), Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
+        if (remaining > 0) {
+            Text(clock(remaining), Modifier.testTag("sleep-remaining"), color = Color.White)
+            TextButton(onClick = sleep::extend) {
+                Text(stringResource(R.string.extend_timer), color = Orange)
+            }
         }
     }
-    if (!player.completed || !visible || !settings.autoplay || next == null || cancelled || sleep.minutes < 0) {
-        return
-    }
-    LaunchedEffect(player) {
-        while (countdown > 0) {
-            delay(1000)
-            countdown--
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        for (choices in listOf(listOf(0, -1, 15), listOf(30, 45, 60))) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                for (minutes in choices) {
+                    val label = when (minutes) {
+                        0 -> stringResource(R.string.sleep_off)
+                        -1 -> stringResource(R.string.sleep_end)
+                        else -> stringResource(R.string.timer_minutes, minutes)
+                    }
+                    val active = sleep.minutes == minutes
+                    Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(13.dp))
+                        .background(if (active) { Orange.copy(alpha = 0.15f) } else { Color.White.copy(alpha = 0.065f) })
+                        .selectable(active, role = Role.RadioButton) { sleep.set(minutes) }
+                        .padding(horizontal = 4.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+                        Text(label, color = if (active) { Orange } else { Color.White }, fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, lineHeight = 18.sp)
+                    }
+                }
+            }
         }
-        cancelled = true
-        if (player.completed && !player.closing) {
-            advance?.invoke()
-        }
-    }
-    Row(modifier.background(Panel, RoundedCornerShape(16.dp)).padding(start = 14.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            if (!title.isNullOrBlank()) { Text(title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            Text(stringResource(R.string.next_in, countdown), color = Orange, fontSize = 13.sp)
-        }
-        TextButton(onClick = { cancelled = true }) { Text(stringResource(R.string.keep_position)) }
     }
 }
 
@@ -110,62 +134,55 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
         }
     }
     var tab by remember(options) { mutableIntStateOf(options.first()) }
-    Column(modifier.heightIn(max = 468.dp)) {
-        LazyRow(Modifier.fillMaxWidth()) {
+    val tabs = @Composable { buttons: Modifier ->
+        LazyRow(buttons) {
             itemsIndexed(options) { _, label ->
-                TextButton({ tab = label }, modifier = Modifier.testTag("tools-$label")) {
+                TextButton({ tab = label }, modifier = Modifier.widthIn(min = 48.dp).testTag("tools-$label")
+                    .semantics { selected = label == tab }, contentPadding = PaddingValues(horizontal = 9.dp)) {
                     Text(stringResource(label), color = if (label == tab) { Orange } else { Muted })
                 }
             }
         }
+    }
+    Column(modifier.heightIn(max = 468.dp)) {
+        if (tab != R.string.play_queue && tab != R.string.chapter_list) {
+            tabs(Modifier.fillMaxWidth())
+            HorizontalDivider(color = Color.White.copy(alpha = 0.11f))
+        }
         when (tab) {
             R.string.media_info -> info()
-            R.string.play_queue -> {
-                val state = rememberLazyListState(queue.indexOfFirst { it.active }.coerceAtLeast(0))
-                LazyColumn(state = state) {
-                    itemsIndexed(queue) { _, row ->
-                        Row(Modifier.fillMaxWidth().clickable { close(); if (!row.active) { row.play() } }
-                            .padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(row.label, Modifier.weight(1f), if (row.active) { Orange } else { Color.White },
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (row.local) { DownloadMark(Modifier.padding(start = 8.dp)) }
-                        }
+            R.string.play_queue -> key(tab) {
+                val rows = remember(queue) { queue.map { DirectoryItem(it.label, it.number, downloaded = it.local) } }
+                val active = remember(queue) { queue.indexOfFirst { it.active } }
+                PlaybackDirectory(rows, active, false, tabs) { index ->
+                    val entry = queue[index]
+                    close()
+                    if (!entry.active) {
+                        entry.play()
                     }
                 }
             }
-            R.string.chapter_list -> {
-                val active = chapters.indexOfLast { it.second <= player.displaySeconds }
-                val state = rememberLazyListState(active.coerceAtLeast(0))
-                LazyColumn(state = state) {
-                    itemsIndexed(chapters) { index, chapter ->
-                        Row(Modifier.fillMaxWidth().clickable { player.seek(chapter.second); close() }.padding(14.dp)) {
-                            Text(chapter.title.ifBlank { stringResource(R.string.chapter_no, index + 1) }, Modifier.weight(1f),
-                                color = if (index == active) { Orange } else { Color.White }, maxLines = 2)
-                            Text(clock(chapter.second), color = Muted)
-                        }
+            R.string.chapter_list -> key(tab) {
+                val format = stringResource(R.string.chapter_no)
+                val rows = remember(chapters, format) {
+                    chapters.mapIndexed { index, chapter ->
+                        val title = chapter.title.ifBlank { format.format(index + 1) }
+                        DirectoryItem(title, index + 1, clock(chapter.second))
                     }
                 }
+                val active by remember(player, chapters) { derivedStateOf { chapters.chapterAt(player.displaySeconds) } }
+                PlaybackDirectory(rows, active, true, tabs) { index ->
+                    player.seek(chapters[index].second)
+                    close()
+                }
             }
-            else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            else -> LazyColumn(contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
                 item {
                     Adjustment(stringResource(R.string.audio_delay), "${player.audioDelay * 100} ms",
                         player.audioDelay, -50..50, 1, change = player::adjustAudio)
+                    HorizontalDivider(Modifier.padding(top = 6.dp), color = Color.White.copy(alpha = 0.09f))
                 }
-                item { Text(stringResource(R.string.sleep_timer), color = Muted) }
-                item {
-                    LazyRow {
-                        itemsIndexed(listOf(0, 15, 30, 45, 60, -1)) { _, minutes ->
-                            val label = when (minutes) {
-                                0 -> stringResource(R.string.sleep_off)
-                                -1 -> stringResource(R.string.sleep_end)
-                                else -> stringResource(R.string.timer_minutes, minutes)
-                            }
-                            TextButton(onClick = { sleep.set(minutes) }) {
-                                Text(label, color = if (sleep.minutes == minutes) { Orange } else { Color.White })
-                            }
-                        }
-                    }
-                }
+                item { SleepOptions(sleep) }
             }
         }
     }

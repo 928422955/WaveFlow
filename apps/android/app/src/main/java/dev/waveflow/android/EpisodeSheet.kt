@@ -116,7 +116,7 @@ internal fun EpisodeSheet(
         },
     ) {
         Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-            if (source.loading) {
+            if (source.loading && source.quickPlayKey == null) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             source.error?.let { Text(stringResource(it), Modifier.padding(horizontal = 20.dp), Orange) }
@@ -350,22 +350,16 @@ private fun EpisodeFacts(source: MediaSource, episode: EpisodeState, tracks: Boo
                             Text(media.title, color = Color.White, fontWeight = FontWeight.SemiBold)
                         }
                         val rows = if (tracks) {
-                            listOf(R.string.subtitles to media.subtitles.joinToString("\n"), R.string.audio to media.audio.joinToString("\n"))
+                            listOf(R.string.subtitles to media.subtitles.joinToString("\n") { it.description() },
+                                R.string.audio to media.audio.joinToString("\n") { it.description() })
                         } else {
                             val size = media.bytes?.let { Formatter.formatFileSize(LocalContext.current, it) }.orEmpty()
-                            listOf(R.string.video_format to media.video, R.string.file_format to media.format, R.string.file_size to size)
+                            media.fileAndVideoRows() + (R.string.file_size to size)
                         }
                         if (rows.all { it.second.isBlank() }) {
                             Text(stringResource(if (tracks) { R.string.series_no_tracks } else { R.string.series_no_info }), color = Muted)
                         }
-                        for ((label, detail) in rows) {
-                            if (detail.isNotBlank()) {
-                                Row(Modifier.fillMaxWidth()) {
-                                    Text(stringResource(label), Modifier.width(92.dp), Muted)
-                                    Text(detail, Modifier.weight(1f), Color.White)
-                                }
-                            }
-                        }
+                        MediaFacts(rows, compact = true)
                     }
                 }
             }

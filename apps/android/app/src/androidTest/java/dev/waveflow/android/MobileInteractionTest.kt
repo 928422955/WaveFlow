@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -70,9 +72,58 @@ class MobileInteractionTest {
             screen.onAllNodesWithTag("movie-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         }
         screen.onNodeWithTag("movie-play").assertIsDisplayed().assertIsEnabled()
+        screen.waitUntil(8000) { screen.onAllNodesWithTag("movie-facts").fetchSemanticsNodes().isNotEmpty() }
+        if (screen.onAllNodesWithTag("movie-audio").fetchSemanticsNodes().isNotEmpty()) {
+            screen.onNodeWithTag("movie-audio").performTouchInput { click() }
+            screen.onNodeWithTag("movie-track-details").assertIsDisplayed()
+            screen.onNodeWithTag("movie-track-details").performSemanticsAction(SemanticsActions.Dismiss)
+            screen.onNodeWithTag("movie-track-details").assertDoesNotExist()
+            screen.onNodeWithTag("movie-play").assertIsDisplayed()
+        }
         screen.onNodeWithTag("movie-detail").performTouchInput { swipeUp() }
         screen.onNodeWithTag("movie-facts").performScrollTo().assertIsDisplayed()
+        if (InstrumentationRegistry.getArguments().getString("verifySize") == "true") {
+            val checkSize = hasText(app.getString(R.string.check_size)) and hasClickAction()
+            if (screen.onAllNodes(checkSize).fetchSemanticsNodes().isNotEmpty()) {
+                screen.onNode(checkSize).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+                screen.waitUntil(8000) { !app.source.loading }
+                check(app.source.error == null) { "Size unavailable" }
+                screen.onNode(checkSize).assertDoesNotExist()
+            }
+            screen.onNodeWithText(app.getString(R.string.file_size)).assertExists()
+            screen.onNodeWithTag("media-section-${R.string.video_info}").assertExists()
+        }
         screen.runOnIdle { activity().onBackPressedDispatcher.onBackPressed() }
+    }
+
+    /** 可选的指定剧目横幅检查，仅打开详情，不播放或写入搜索历史。 */
+    @Test
+    fun liveSeriesArtwork() {
+        val title = InstrumentationRegistry.getArguments().getString("artworkTitle").orEmpty()
+        assumeTrue(title.isNotBlank())
+        val source = (activity().application as WaveFlowApp).source
+        screen.waitUntil(12000) {
+            !source.loading && source.catalog.section("Series").isNotEmpty() &&
+                source.catalog.allTitles.any { it.entry.key.startsWith("series:") && it.entry.name.equals(title, true) }
+        }
+        val target = source.catalog.allTitles.first { it.entry.key.startsWith("series:") && it.entry.name.equals(title, true) }
+        val first = source.catalog.section("Series").first()
+        screen.onNode(hasText(first.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        screen.waitUntil(12000) { source.folder?.show?.key == first.entry.key && !source.loading }
+        screen.runOnIdle { check(source.openTitle(target)) }
+        screen.waitUntil(12000) { source.folder?.show?.key == target.entry.key }
+        screen.waitUntil(7000) { screen.onAllNodesWithTag("series-play").fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithTag("series-play").assertIsDisplayed()
+        screen.waitUntil(10000) {
+            screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        screen.onNodeWithTag("series-art", useUnmergedTree = true).assertIsDisplayed()
+        screen.onNode(hasText(target.entry.name) or hasContentDescription(target.entry.name)).assertIsDisplayed()
+        val info = runBlocking { source.seriesDetails(target.entry) }
+        if (info?.logo != null) {
+            val logo = runBlocking { source.titleImage(target.entry, info.logo, null) }
+            check(logo != null) { "No server logo image" }
+        }
     }
 
     /** 仅显式授权时从真机首页打开可见剧集，验证真实封面与选集，不播放或下载。 */
@@ -89,7 +140,9 @@ class MobileInteractionTest {
         val show = app.source.catalog.section("Series").first()
         screen.onNode(hasText(show.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
         screen.waitUntil(15_000) {
-            screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            app.source.folder?.show?.key == show.entry.key &&
+                screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
+                screen.onAllNodesWithTag("series-all").fetchSemanticsNodes().isNotEmpty()
         }
         val folder = requireNotNull(app.source.folder)
         check(folder.show?.key == show.entry.key)

@@ -3,6 +3,7 @@ export interface Segment {
   start:number
   end:number
   community:boolean
+  inferred?:boolean
 }
 
 export interface Chapter {time:number;title:string}
@@ -28,7 +29,9 @@ export function customIntro(value:string|null,duration:number):Segment|undefined
 /** 本地修正覆盖同类服务端标记，命名章节只补充缺失的片段类型。 */
 export function mergeSegments(custom:Segment|undefined,remote:Segment[],chapters:Chapter[]) {
   const primary=custom?[custom,...remote.filter(entry=>entry.kind!==custom.kind)]:remote
-  return [...primary,...chapterSegments(chapters).filter(segment=>!primary.some(entry=>entry.kind===segment.kind))]
+  const named=chapterSegments(chapters)
+  const confirmed=primary.filter(segment=>!segment.inferred || !named.some(entry=>entry.kind===segment.kind))
+  return [...confirmed,...named.filter(segment=>!confirmed.some(entry=>entry.kind===segment.kind))]
 }
 
 /** 仅采用明确命名且能从下一章确定结束点的片段，不靠固定秒数猜测。 */
@@ -61,6 +64,6 @@ export function activeSegment(segments:Segment[],position:number,duration:number
 /** 只在明确片头的前两秒触发；忽略迟到、过长、接近片尾及用户主动定位的片段。 */
 export function canSkipIntro(segment:Segment,position:number,duration:number,lastSeek:number) {
   const length=segment.end-segment.start
-  return segment.kind==='intro' && segment.start>=0 && position>=segment.start && position-segment.start<=2 &&
+  return !segment.inferred && segment.kind==='intro' && segment.start>=0 && position>=segment.start && position-segment.start<=2 &&
     lastSeek<segment.start && length>=3 && length<=180 && segment.end<=duration/2
 }

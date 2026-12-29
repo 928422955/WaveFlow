@@ -4,7 +4,6 @@ import { useI18n } from 'vue-i18n'
 import { getVersion } from '@tauri-apps/api/app'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { ArrowUpCircle, CircleCheck, LoaderCircle } from 'lucide-vue-next'
-import { backgroundFailure } from './settings'
 import { updateDelay, updateFailure } from './updateSchedule'
 import history from '../../../CHANGELOG.md?raw'
 
@@ -59,9 +58,6 @@ async function check(manual=false) {
   } catch (error) {
     if (manual || props.showSettings) {
       result.value=updateFailure(error)
-    }
-    if (!manual) {
-      backgroundFailure('update')
     }
     localStorage.setItem('updateFailed','1')
   } finally {

@@ -3,6 +3,8 @@ package dev.waveflow.android
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -154,6 +156,7 @@ internal fun LibraryScreen(
     var query by remember { mutableStateOf("") }
     val order = source.collection.sort
     var detailKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var seriesFromHome by rememberSaveable { mutableStateOf(false) }
     var browsing by rememberSaveable { mutableStateOf(false) }
     var storage by rememberSaveable { mutableStateOf(false) }
     var downloads by rememberSaveable { mutableStateOf(false) }
@@ -205,6 +208,7 @@ internal fun LibraryScreen(
         }
     }
     val exitBrowser = {
+        seriesFromHome = false
         reconnecting = false
         browsing = false
     }
@@ -217,6 +221,7 @@ internal fun LibraryScreen(
         }
     }
     val showSource = {
+        seriesFromHome = false
         selection.origin = null
         reconnecting = downloads
         browsing = !downloads
@@ -244,6 +249,7 @@ internal fun LibraryScreen(
     }
     val openTitle: (HomeTitle) -> Unit = { title ->
         if (source.openTitle(title)) {
+            seriesFromHome = title.entry.folder && title.entry.key.startsWith("series:")
             browsing = true
         }
     }
@@ -292,18 +298,37 @@ internal fun LibraryScreen(
                 backProgress = 0f
             }
         }
-        SharedTransitionLayout(Modifier.graphicsLayer {
-            val amount = backProgress
+        val series = route.browser?.takeIf { seriesFromHome && it.detail && (it.pending?.entry?.folder ?: (it.editions == null)) }
+        val base = if (series == null) { route } else { LibraryRoute(Page.LIBRARY) }
+        val destinationKey = remember(base.page, base.detail) { base }
+        val seriesVisibility = remember { MutableTransitionState(false) }
+        seriesVisibility.targetState = series != null
+        val behindSeries = if (series == null) {
+            Modifier
+        } else {
+            Modifier.clearAndSetSemantics {}.layout { measurable, constraints ->
+                if (seriesVisibility.currentState && backProgress == 0f) {
+                    layout(constraints.maxWidth, constraints.maxHeight) {}
+                } else {
+                    val content = measurable.measure(constraints)
+                    layout(content.width, content.height) { content.place(0, 0) }
+                }
+            }
+        }
+        SharedTransitionLayout(behindSeries.graphicsLayer {
+            val amount = if (series == null) { backProgress } else { 0f }
             scaleX = 1f - amount * 0.08f
             scaleY = scaleX
             translationX = size.width * amount * 0.16f
         }) {
             val transitions = this
             AnimatedContent(
-                targetState = route,
+                targetState = destinationKey,
                 contentKey = { it.page to it.detail },
                 transitionSpec = {
                     when {
+                        targetState.browser?.pending?.entry?.folder == false && selection.origin != null ->
+                            fadeIn(tween(165)).togetherWith(fadeOut(tween(150)))
                         targetState.detail ->
                             (fadeIn(tween(165)) + scaleIn(tween(235), initialScale = 0.965f))
                                 .togetherWith(fadeOut(tween(150)))
@@ -326,7 +351,10 @@ internal fun LibraryScreen(
                         }
                         Page.STORAGE -> StorageScreen(source, copies, !opening, openDownloads) { storage = false }
                         Page.BROWSE -> pages.SaveableStateProvider("browser:${destination.detail}") {
-                            MediaSourceScreen(source, requireNotNull(destination.browser), exitBrowser,
+                            var last by remember { mutableStateOf(requireNotNull(destination.browser)) }
+                            val frame = if (destination === destinationKey) { requireNotNull(base.browser) } else { last }
+                            SideEffect { last = frame }
+                            MediaSourceScreen(source, frame, exitBrowser,
                                 openDownloads, queued, playVideo, onStream) { snack.currentSnackbarData?.dismiss() }
                         }
                         Page.DETAIL -> {
@@ -480,6 +508,24 @@ internal fun LibraryScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+        AnimatedVisibility(
+            visibleState = seriesVisibility,
+            enter = fadeIn(tween(155)) + slideInHorizontally(tween(235)) { it / 12 },
+            exit = fadeOut(tween(145)) + slideOutHorizontally(tween(180)) { it / 12 },
+        ) {
+            var last by remember { mutableStateOf(series) }
+            val frame = series ?: last ?: return@AnimatedVisibility
+            SideEffect { last = frame }
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                translationX = size.width * backProgress * 0.16f
+                scaleX = 1f - backProgress * 0.08f
+                scaleY = scaleX
+            }.pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent() } } }) {
+                MediaSourceScreen(source, frame, exitBrowser, openDownloads, queued, playVideo, onStream) {
+                    snack.currentSnackbarData?.dismiss()
                 }
             }
         }

@@ -82,6 +82,7 @@ const playback=reactive([
   {id:'autoplay',label:'autoplay',hint:'settings.autoHintPlay',enabled:toggleSetting('autoplay',true)},
   {id:'preload-opening',label:'preloadOpening',hint:'preloadNotice',enabled:toggleSetting('preloadOpening')},
   {id:'auto-intro',label:'autoIntro',enabled:toggleSetting('autoIntro')},
+  {id:'local-openings',label:'localOpenings',hint:'localOpeningsHelp',enabled:toggleSetting('localOpenings')},
   {id:'community-markers',label:'communityMarkers',hint:'communityNotice',enabled:toggleSetting('introdb')}
 ])
 const preset=setting('subPreset','standard')

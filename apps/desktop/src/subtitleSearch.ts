@@ -1,6 +1,7 @@
 import { seriesTitle, type CachedSubtitle, type Selection } from './domain'
 
 export interface SubtitleHit {
+  vote?:-1|1
   id:number
   name:string
   release:string
@@ -258,7 +259,7 @@ export function aggregateSubtitles(hits:SubtitleHit[],seconds=0,episode?:[number
       unique.set(key,{...hit,codes,rank,fit})
     }
   }
-  return [...unique.values()].sort((left,right)=>left.rank-right.rank || right.fit-left.fit)
+  return [...unique.values()].sort((left,right)=>(right.vote??0)-(left.vote??0) || left.rank-right.rank || right.fit-left.fit)
 }
 
 /** 只忽略片名中的分隔符和大小写，不丢弃数字与季集。 */
@@ -277,7 +278,7 @@ export function autoSubtitleCandidate(hits:SubtitleHit[],item:Selection,language
     return
   }
   const candidates=aggregateSubtitles(hits,seconds,episode,profile).filter(hit=>{
-    if (hit.fit<0 || hit.provider!=='xunlei' || !hit.codes.includes(language) || durationBand(hit,seconds)!==0) {
+    if (hit.vote===-1 || hit.fit<0 || hit.provider!=='xunlei' || !hit.codes.includes(language) || durationBand(hit,seconds)!==0) {
       return false
     }
     const name=hit.name.normalize('NFKC')
@@ -300,6 +301,6 @@ export function autoSubtitleCandidate(hits:SubtitleHit[],item:Selection,language
     })
     return !suffix || sameEdition || /^(?:19\d{2}|20\d{2}|720p|1080p|2160p|4k|blu(?:ray)?|web(?:dl|rip)|uhd|remux|chs|cht|eng|简体|繁体|中英)/i.test(suffix)
   })
-  return candidates.sort((left,right)=>right.fit-left.fit ||
+  return candidates.sort((left,right)=>(right.vote??0)-(left.vote??0) || right.fit-left.fit ||
     Math.abs(left.durationMs!-seconds*1000)-Math.abs(right.durationMs!-seconds*1000))[0]
 }

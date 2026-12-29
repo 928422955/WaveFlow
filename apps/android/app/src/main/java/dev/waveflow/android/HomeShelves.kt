@@ -57,21 +57,21 @@ import uniffi.waveflow_mobile.LibraryEntry
 
 /** 首帧复用同账号的缩略图，后台补横图，失败时不清空原图。 */
 @Composable
-internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeTitle?): ImageBitmap? {
+internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeTitle?, holdPreview: Boolean = false): ImageBitmap? {
     if (entry == null) {
         return null
     }
     val owner = pending?.feed?.owner ?: source.artworkOwner
-    val image by key(owner, entry.key) {
+    return key(owner, entry.key) {
         val first = remember { source.previewArt(entry, pending)?.asImageBitmap() }
-        produceState(first, entry.coverTag, entry.backdropTag, pending == null) {
+        val image by produceState(first, entry.coverTag, entry.backdropTag, pending == null) {
             val art = if (pending != null) { pending.feed.poster(entry, true) } else { source.poster(entry, true) }
             if (art != null) {
                 value = art.asImageBitmap()
             }
         }
+        if (holdPreview && first != null) { first } else { image }
     }
-    return image
 }
 
 /** 首页只拉取可见条目的图片，图片按服务器账号隔离。 */
@@ -101,9 +101,15 @@ internal fun FeaturedTitles(
     val pager = rememberPagerState { titles.size }
     LaunchedEffect(pager.settledPage, titles) {
         delay(380)
-        val next = titles.getOrNull(pager.settledPage + 1) ?: return@LaunchedEffect
-        if (source.posters.unmeteredRoute != null) {
-            next.feed.poster(next.entry, true)
+        if (source.posters.unmeteredRoute == null) {
+            return@LaunchedEffect
+        }
+        for (offset in listOf(1, -1)) {
+            val adjacent = titles.getOrNull(pager.settledPage + offset) ?: continue
+            adjacent.feed.poster(adjacent.entry, true)
+            if (adjacent.item.work?.startsWith("Episode:") != true) {
+                source.titleImage(adjacent.entry, null, adjacent.feed)
+            }
         }
     }
     HorizontalPager(
@@ -118,11 +124,12 @@ internal fun FeaturedTitles(
         Box(
             Modifier.fillMaxWidth().aspectRatio(1.12f).clip(RoundedCornerShape(24.dp))
                 .testTag("home-feature").combinedClickable(onLongClick = { motion?.menu?.invoke(title) }) {
-                    motion?.selection?.origin = anchor
+                    motion?.selection?.origin = anchor.takeUnless { title.entry.folder }
                     open(title)
                 },
         ) {
-            HomeImage(title, Modifier.fillMaxSize().posterBounds(anchor), wide = true)
+            val art = Modifier.fillMaxSize()
+            HomeImage(title, if (title.entry.folder) { art } else { art.posterBounds(anchor) }, wide = true)
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f)))))
             Row(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(20.dp),
@@ -135,8 +142,12 @@ internal fun FeaturedTitles(
                         else -> R.string.home_movies
                     }
                     Text(stringResource(label), color = Orange, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(title.entry.name, color = Color.White, fontSize = 27.sp, lineHeight = 31.sp,
-                        fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val logo = if (title.item.work?.startsWith("Episode:") != true) {
+                        titleArtwork(source, title.entry, null, title.feed)
+                    } else {
+                        TitleLogo.Absent
+                    }
+                    TitleHeading(title.entry.name, logo, "featured-logo", Modifier.fillMaxWidth(), featured = true)
                     val detail = title.entry.info().summary
                     if (detail.isNotBlank()) {
                         Text(detail, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -179,11 +190,12 @@ internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) 
     Column(modifier.graphicsLayer { scaleX = scale; scaleY = scale }
         .combinedClickable(interactionSource = touches, indication = null,
             onLongClick = motion?.let { { it.menu(title) } }) {
-            motion?.selection?.origin = anchor
+            motion?.selection?.origin = anchor.takeUnless { title.entry.folder }
             open(title)
         }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Box {
-            HomeImage(title, Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp)).posterBounds(anchor))
+            val art = Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp))
+            HomeImage(title, if (title.entry.folder) { art } else { art.posterBounds(anchor) })
             if (title.item.progress > 0) {
                 LinearProgressIndicator(
                     progress = { title.item.progress / 100f }, modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth(),

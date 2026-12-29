@@ -1,4 +1,4 @@
-export type SourceKind = 'fn' | 'emby' | 'jellyfin' | 'local' | 'dav' | 'http'
+export type SourceKind = 'fn' | 'emby' | 'jellyfin' | 'local' | 'dav' | 'http' | 'dlna'
 
 /** 原生媒体库共用片库、详情与服务器进度，不影响文件类来源。 */
 export function isMediaServer(kind:SourceKind|undefined) {
@@ -107,6 +107,7 @@ export interface SearchHit {
 }
 export interface Track {
   external?:boolean
+  calibrated?:boolean
   codec?:string
   channels?:number|null
   id:number
@@ -169,17 +170,21 @@ export interface Snapshot {
     displayHz:number|null
     targetTransfer:string
     targetPrimaries:string
+    inputLevels?:string
+    outputLevels?:string
     targetTrc:string
     brightness:number
     contrast:number
     saturation:number
     channelMode:string
     nightMode:boolean
+    soundProfile?:string
     aspect:number|null
     panscan:number|null
     pixelFormat:string
     primaries:string
     transfer:string
+    sdrShader?:boolean
     audioOutput:string
     speakers:string
     sampleRate:number|null
@@ -532,7 +537,7 @@ export function subtitlePreference(track:Track) {
 }
 
 /** 显式关闭和旧数字记录保持原义；重新封装后不把原编号误用于另一语种或强制字幕。 */
-function savedSubtitle(tracks:Track[],stored:string|null) {
+export function savedSubtitle(tracks:Track[],stored:string|null,transcoding=false) {
   if (!stored) {
     return
   }
@@ -540,7 +545,7 @@ function savedSubtitle(tracks:Track[],stored:string|null) {
     return 0
   }
   if (!stored.startsWith('{')) {
-    return tracks.find(track=>track.kind==='sub' && track.id===Number(stored))?.id
+    return transcoding?undefined:tracks.find(track=>track.kind==='sub' && track.id===Number(stored))?.id
   }
   let wanted:ReturnType<typeof subtitlePreference>
   try {

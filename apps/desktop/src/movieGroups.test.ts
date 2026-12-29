@@ -4,9 +4,18 @@ import { invoke } from '@tauri-apps/api/core'
 import type { SavedTitle, SearchHit, Source } from './domain'
 import { favoriteFor, fileKey, groupMovies, movieProgress, recommendCopy } from './movieGroups'
 import * as movieGroups from './movieGroups'
-import { displayShelf, moviePosters, useMovieLibrary } from './movieLibrary'
+import { displayShelf, libraryGroups, moviePosters, useMovieLibrary } from './movieLibrary'
 
 vi.mock('@tauri-apps/api/core',()=>({invoke:vi.fn()}))
+
+it('目录分段传输与逐条传输的顺序、来源、跨目录副本和别名一致',()=>{
+  const first=movie('first',null,42)
+  const second=movie('second',null,42)
+  const other={...movie('first',null,43),parent:'海报 "B"'}
+  other.item.key='video:43'
+  expect(libraryGroups([[first.id,first.parent,[first.item]],other,[second.id,second.parent,[second.item]]]))
+    .toEqual(libraryGroups([first,other,second]))
+})
 
 /** 构造不同来源中同名同年份的影片，确保名称和库内文件编号不会触发合并。 */
 function movie(id:string,imdb:string|null=null,tmdb:number|null=null):SearchHit {

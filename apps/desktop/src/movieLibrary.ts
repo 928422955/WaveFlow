@@ -108,15 +108,27 @@ function changedWorks(files:Map<string,number>,prior:ShelfSignals,current:ShelfS
   return changed
 }
 
-/** 本地整剧使用智能片库相同的分组键，封面仍从代表文件读取。 */
-export function libraryGroups(hits:SearchHit[]) {
-  return groupMovies(hits.map(hit=>{
+type LibraryRow=SearchHit|[string,string,SearchHit['item'][]]
+
+/** 按原顺序还原共享目录；本地整剧沿用智能片库分组键和代表文件封面。 */
+export function libraryGroups(rows:LibraryRow[]) {
+  const hits:SearchHit[]=[]
+  for (const hit of rows) {
+    if (Array.isArray(hit)) {
+      const [id,parent,items]=hit
+      for (const item of items) {
+        hits.push({id,parent,item,series:null})
+      }
+      continue
+    }
     if (!hit.series) {
-      return hit
+      hits.push(hit)
+      continue
     }
     const key=JSON.stringify(['show',hit.series.toLocaleLowerCase(),null])
-    return {...hit,item:{...hit.item,key,artKey:hit.item.key,folder:true,detail:''}}
-  }),true)
+    hits.push({...hit,item:{...hit.item,key,artKey:hit.item.key,folder:true,detail:''}})
+  }
+  return groupMovies(hits,true)
 }
 
 /** 整剧推荐仅参考最近的有效单集记录，播放和收藏仍按原集号与来源处理。 */
@@ -245,7 +257,7 @@ export function useMovieLibrary(sources:Ref<Source[]>,active:Ref<Source|undefine
       const current=invoke<ArrayBuffer>('movie_library').then(bytes=>{
         if (request===current) {
           const received=performance.now()
-          const [hits,waitMs,indexMs]=JSON.parse(new TextDecoder().decode(bytes)) as [SearchHit[],number,number]
+          const [hits,waitMs,indexMs]=JSON.parse(new TextDecoder().decode(bytes)) as [LibraryRow[],number,number]
           const parsed=performance.now()
           groups.value=libraryGroups(hits)
           if (import.meta.env.DEV) {

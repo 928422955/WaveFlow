@@ -13,9 +13,13 @@ use std::{
     time::Duration,
 };
 
+mod bangumi;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Match {
     pub title: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub year: Option<u16>,
     pub feature: Feature,
 }
@@ -132,6 +136,12 @@ fn pick(body: &Value, title: &str, year: Option<u16>, series: bool) -> Option<Ma
         });
         Some(Match {
             title: localized.to_owned(),
+            aliases: entry[original]
+                .as_str()
+                .filter(|name| *name != localized)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             year: release,
             feature: Feature {
                 show_ids: entry["id"]
@@ -233,6 +243,11 @@ pub(crate) fn enrich(catalog: &Catalog, id: &str, entries: &mut [Indexed]) -> Re
 /// 公网接口和 NAS 客户端分离，授权不会转发到图片服务器。
 fn public_client() -> Result<Client> {
     Client::builder()
+        .user_agent(concat!(
+            "928422955/WaveFlow/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows) (https://github.com/928422955/WaveFlow)"
+        ))
         .redirect(Policy::none())
         .timeout(Duration::from_secs(8))
         .build()
@@ -259,16 +274,36 @@ async fn fetch(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>
 }
 
 impl Catalog {
+    /// 公开刮削源按片库授权，不借用 TMDB 凭据，禁用后不再请求图片。
+    pub fn enable_bangumi(&self, id: &str) -> Result<()> {
+        let entries = self.entries.read().map_err(|_| "storage")?;
+        if !entries
+            .iter()
+            .any(|source| source.id == id && matches!(source.kind, Kind::Local | Kind::Dav))
+            || self.metadata_provider(id).is_some()
+        {
+            return Err("invalid".into());
+        }
+        database(self.database_path())?
+            .execute("INSERT INTO public_metadata VALUES (?1,'bangumi')", [id])
+            .map_err(|_| "storage")?;
+        Ok(())
+    }
+
     /// 每个文件源单独启用联网；关闭时删除令牌，留存已识别的离线资料。
     pub fn configure_metadata(&self, id: &str, token: &str) -> Result<()> {
         let entry = self.credential(&format!("metadata-{id}"))?;
         if token.is_empty() {
+            database(self.database_path())?
+                .execute("DELETE FROM public_metadata WHERE source=?1", [id])
+                .map_err(|_| "storage")?;
             return match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(_) => Err("credentials".into()),
             };
         }
-        if token.len() < 16
+        if self.metadata_provider(id) == Some("bangumi")
+            || token.len() < 16
             || token.len() > 2048
             || token.bytes().any(|byte| !byte.is_ascii_graphic())
         {
@@ -278,9 +313,19 @@ impl Catalog {
     }
 
     /// 查询授权状态，不把密钥返回给 WebView。
-    pub fn metadata_enabled(&self, id: &str) -> bool {
+    pub fn metadata_provider(&self, id: &str) -> Option<&'static str> {
+        let db = database(self.database_path()).ok()?;
+        let public: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM public_metadata WHERE source=?1 AND provider='bangumi')",
+            [id],
+            |row| row.get(0),
+        ).ok()?;
+        if public {
+            return Some("bangumi");
+        }
         self.credential(&format!("metadata-{id}"))
             .is_ok_and(|entry| entry.get_password().is_ok())
+            .then_some("tmdb")
     }
 
     /// 一次建立待处理队列；每次请求和写入前校验代次，切换来源或播放时中断。
@@ -296,51 +341,64 @@ impl Catalog {
         {
             return Err("invalid".into());
         }
-        let entry = self.credential(&format!("metadata-{id}"))?;
-        let token = entry.get_password().map_err(|_| "credentials")?;
+        let provider = self.metadata_provider(id).ok_or("credentials")?;
+        let token = match provider {
+            "tmdb" => Some(
+                self.credential(&format!("metadata-{id}"))?
+                    .get_password()
+                    .map_err(|_| "credentials")?,
+            ),
+            "bangumi" => None,
+            _ => return Err("invalid".into()),
+        };
         let client = public_client()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let work = pending(self.raw_entries(id)?, records(self, id)?, language, now);
+        let cache_key = match provider {
+            "tmdb" => language.to_owned(),
+            _ => format!("{provider}:{language}"),
+        };
+        let work = pending(self.raw_entries(id)?, records(self, id)?, &cache_key, now);
         let total = work.len();
         let mut matched = 0;
         for (index, (key, title, year, series)) in work.into_iter().enumerate() {
-            if !active() || !self.metadata_enabled(id) {
+            if !active() {
                 return Err("cancelled".into());
             }
-            let kind = if series { "tv" } else { "movie" };
-            let mut request = client
-                .get(format!("https://api.themoviedb.org/3/search/{kind}"))
-                .bearer_auth(&token)
-                .query(&[
-                    ("query", title.as_str()),
-                    ("language", language),
-                    ("include_adult", "false"),
-                ]);
-            if !series && let Some(year) = year {
-                request = request.query(&[("primary_release_year", year)]);
-            }
-            let response = fetch(request, 2 * 1024 * 1024).await?;
-            let data: Value = serde_json::from_slice(&response).map_err(|_| "protocol")?;
-            if !data["results"].is_array() {
-                return Err("protocol".into());
-            }
-            let result = pick(&data, &title, year, series);
+            let result = if let Some(token) = token.as_ref() {
+                let kind = if series { "tv" } else { "movie" };
+                let mut request = client
+                    .get(format!("https://api.themoviedb.org/3/search/{kind}"))
+                    .bearer_auth(token)
+                    .query(&[
+                        ("query", title.as_str()),
+                        ("language", language),
+                        ("include_adult", "false"),
+                    ]);
+                if !series && let Some(year) = year {
+                    request = request.query(&[("primary_release_year", year)]);
+                }
+                let response = fetch(request, 2 * 1024 * 1024).await?;
+                let data: Value = serde_json::from_slice(&response).map_err(|_| "protocol")?;
+                if !data["results"].is_array() {
+                    return Err("protocol".into());
+                }
+                pick(&data, &title, year, series)
+            } else {
+                bangumi::search(&client, &title, year, series, language, &active).await?
+            };
             matched += usize::from(result.is_some());
             let record = Record {
                 result,
-                language: language.into(),
+                language: cache_key.clone(),
                 checked: now,
             };
             let serialized = serde_json::to_string(&record).map_err(|_| "storage")?;
             {
                 let entries = self.entries.read().map_err(|_| "storage")?;
-                if !active()
-                    || !entries.iter().any(|source| source.id == id)
-                    || !self.metadata_enabled(id)
-                {
+                if !active() || !entries.iter().any(|source| source.id == id) {
                     return Err("cancelled".into());
                 }
                 database(self.database_path())?
@@ -362,7 +420,11 @@ impl Catalog {
 
     /// 公网图片只接收已知的文件键和两种缩放规格，不转发任何媒体源凭据。
     pub async fn metadata_image(&self, id: &str, tag: &str, wide: bool) -> Result<Vec<u8>> {
-        if !self.metadata_enabled(id) {
+        let provider = self.metadata_provider(id).ok_or("cancelled")?;
+        if provider == "bangumi" {
+            return bangumi::cover(tag).await;
+        }
+        if provider != "tmdb" {
             return Err("cancelled".into());
         }
         let key = tag.strip_prefix("tmdb:").ok_or("invalid")?;
@@ -381,7 +443,63 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::Source;
     use serde_json::json;
+
+    /// 动画授权仅对当前文件源生效，撤销后离线数据保留，移除来源清理授权。
+    #[test]
+    fn scoped_animation_consent() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(
+            home.path().into(),
+            format!("waveflow-test-{}", uuid::Uuid::new_v4()),
+        )
+        .unwrap();
+        for id in ["animation", "film"] {
+            catalog
+                .add(
+                    Source {
+                        id: id.into(),
+                        name: id.into(),
+                        kind: Kind::Local,
+                        endpoint: home.path().to_string_lossy().into_owned(),
+                        account: String::new(),
+                        secured: false,
+                    },
+                    String::new(),
+                )
+                .unwrap();
+        }
+        catalog.enable_bangumi("animation").unwrap();
+        assert_eq!(catalog.metadata_provider("animation"), Some("bangumi"));
+        assert_eq!(catalog.metadata_provider("film"), None);
+        assert!(catalog.enable_bangumi("missing").is_err());
+        assert!(
+            catalog
+                .configure_metadata("animation", "test-credential-placeholder")
+                .is_err()
+        );
+        let db = database(catalog.database_path()).unwrap();
+        db.execute("INSERT INTO matches VALUES ('animation','show','{}')", [])
+            .unwrap();
+        catalog.configure_metadata("animation", "").unwrap();
+        assert_eq!(catalog.metadata_provider("animation"), None);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM matches", [], |row| row
+                .get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        catalog.enable_bangumi("animation").unwrap();
+        catalog.remove("animation").unwrap();
+        assert_eq!(catalog.metadata_provider("animation"), None);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM matches", [], |row| row
+                .get::<_, i32>(0))
+                .unwrap(),
+            0
+        );
+    }
 
     /// 只在同名候选由年份唯一消歧后自动选取，原文名也能匹配。
     #[test]

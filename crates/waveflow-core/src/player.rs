@@ -9,6 +9,23 @@ use std::time::{Duration, Instant};
 const NIGHT_FILTER: &str =
     "acompressor=threshold=0.1:ratio=5:attack=4:release=300:link=maximum:detection=peak";
 
+/// mpv 对 SDR 传递曲线不做转换，按 sRGB 桌面显示时需要把片源 gamma 转回 sRGB。
+const DISPLAY_SHADER: &str = r#"//!HOOK MAIN
+//!BIND HOOKED
+//!DESC WaveFlow SDR display transfer
+
+vec3 waveflow_srgb(vec3 value) {
+    vec3 high = 1.055 * pow(value, vec3(1.0 / 2.4)) - 0.055;
+    return mix(value * 12.92, high, step(vec3(0.0031308), value));
+}
+
+vec4 hook() {
+    vec4 color = HOOKED_tex(HOOKED_pos);
+    color.rgb = waveflow_srgb(pow(clamp(color.rgb, 0.0, 1.0), vec3(2.2)));
+    return color;
+}
+"#;
+
 type Handle = *mut c_void;
 type Setter = unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int;
 type Getter = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char;
@@ -84,6 +101,7 @@ pub struct Track {
     #[serde(skip)]
     pub stream_index: Option<u32>,
     pub external: bool,
+    pub calibrated: bool,
     pub kind: String,
     pub lang: String,
     pub title: String,
@@ -121,17 +139,21 @@ pub struct Signal {
     pub display_hz: Option<f64>,
     pub target_transfer: String,
     pub target_primaries: String,
+    pub input_levels: String,
+    pub output_levels: String,
     pub target_trc: String,
     pub brightness: i32,
     pub contrast: i32,
     pub saturation: i32,
     pub channel_mode: String,
     pub night_mode: bool,
+    pub sound_profile: SoundProfile,
     pub aspect: Option<f64>,
     pub panscan: Option<f64>,
     pub pixel_format: String,
     pub primaries: String,
     pub transfer: String,
+    pub sdr_shader: bool,
     pub audio_output: String,
     pub speakers: String,
     pub sample_rate: Option<u32>,
@@ -202,6 +224,53 @@ pub enum SubtitlePreset {
     Contrast,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SoundProfile {
+    #[default]
+    Original,
+    Voice,
+    Bass,
+    Level,
+}
+
+impl SoundProfile {
+    /// 固定参数并预留增益空间，不接受任意滤镜表达式。
+    fn filter(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Original => None,
+            Self::Voice => Some((
+                "@waveflow-voice",
+                "volume=-3dB,equalizer=f=2200:t=q:w=0.8:g=3",
+            )),
+            Self::Bass => Some(("@waveflow-bass", "volume=-3dB,bass=g=3:f=100")),
+            Self::Level => Some(("@waveflow-level", "dynaudnorm=f=80:g=5:p=0.9:m=4")),
+        }
+    }
+
+    /// 读取实际滤镜链，不依赖界面保存的偏好。
+    fn current(filters: &str) -> Self {
+        for profile in [Self::Voice, Self::Bass, Self::Level] {
+            if profile
+                .filter()
+                .is_some_and(|(name, _)| filters.contains(&format!("{name}:")))
+            {
+                return profile;
+            }
+        }
+        Self::Original
+    }
+}
+
+/// SDR 片源在 SDR 显示器上的传递曲线策略：自动对齐 sRGB，直通保持片源原值。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SdrTransfer {
+    #[default]
+    Auto,
+    Off,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
 pub enum Control {
@@ -222,8 +291,10 @@ pub enum Control {
     AudioDelay(f64),
     Stereo(bool),
     NightMode(bool),
+    SoundProfile(SoundProfile),
     Aspect(Aspect),
     Sdr(bool),
+    SdrTransfer(SdrTransfer),
     Brightness(i32),
     Contrast(i32),
     Saturation(i32),
@@ -249,6 +320,24 @@ pub struct Player {
     handle: usize,
     loaded: bool,
     failed: bool,
+    map_sdr: bool,
+    sdr_transfer: SdrTransfer,
+    display_shader: String,
+}
+
+/// 写入 SDR 显示曲线着色器并返回路径；写入失败时返回空串，播放不附加曲线转换。
+fn prepare_display_shader() -> String {
+    let directory = std::env::temp_dir();
+    let target = directory.join("waveflow-display.glsl");
+    let staged = directory.join(format!("waveflow-display-{}.glsl", std::process::id()));
+    if std::fs::write(&staged, DISPLAY_SHADER).is_err() {
+        return String::new();
+    }
+    if std::fs::rename(&staged, &target).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return String::new();
+    }
+    target.to_string_lossy().into_owned()
 }
 
 /// 将字符串转换为 C 参数，拒绝内嵌空字符而非截断路径。
@@ -344,7 +433,7 @@ impl Player {
         if handle == 0 {
             return Err("engineInit".into());
         }
-        let player = Self {
+        let mut player = Self {
             subtitle_defaults: None,
             diagnostics: false,
             tracks: None,
@@ -355,6 +444,9 @@ impl Player {
             handle,
             loaded: false,
             failed: false,
+            map_sdr: false,
+            sdr_transfer: SdrTransfer::Auto,
+            display_shader: String::new(),
         };
         for (key, value) in [
             ("config", "no"),
@@ -387,6 +479,8 @@ impl Player {
                 ("vo", "gpu-next"),
                 ("force-window", "immediate"),
                 ("target-colorspace-hint", "auto"),
+                ("target-contrast", "inf"),
+                ("gamut-mapping-mode", "clip"),
                 ("gpu-api", "d3d11"),
                 ("gpu-context", "d3d11"),
                 ("d3d11-sync-interval", "0"),
@@ -395,6 +489,7 @@ impl Player {
                 player.write(player.api.option, key, value)?;
             }
             player.write(player.api.option, "wid", &hwnd.to_string())?;
+            player.display_shader = prepare_display_shader();
         } else {
             player.write(player.api.option, "vo", "null")?;
             player.write(player.api.option, "ao", "null")?;
@@ -494,7 +589,7 @@ impl Player {
                 location,
                 "replace",
                 "-1",
-                "access-references=yes,demuxer-lavf-format=hls",
+                "access-references=yes,demuxer=lavf",
             ]);
         }
         self.run(&["loadfile", location, "replace"])
@@ -599,6 +694,26 @@ impl Player {
         Ok(id)
     }
 
+    /// 只替换播放器管理的音效，失败时恢复原预设并保留其他滤镜。
+    fn sound_profile(&self, profile: SoundProfile) -> Result<()> {
+        let previous = SoundProfile::current(&self.read("af"));
+        if previous == profile {
+            return Ok(());
+        }
+        if let Some((label, _)) = previous.filter() {
+            self.run(&["af", "remove", label])?;
+        }
+        if let Some((label, graph)) = profile.filter()
+            && let Err(error) = self.run(&["af", "add", &format!("{label}:lavfi=[{graph}]")])
+        {
+            if let Some((old, filter)) = previous.filter() {
+                self.run(&["af", "add", &format!("{old}:lavfi=[{filter}]")])?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// 仅操作本机夜间压缩器，不覆盖其他滤镜，不接受界面传入滤镜表达式。
     fn night_mode(&self, enabled: bool) -> Result<()> {
         if self.read("af").contains("@waveflow-night:") == enabled {
@@ -697,13 +812,20 @@ impl Player {
             Control::Speed(value) => set("speed", &value.clamp(0.25, 4.0).to_string()),
             Control::AudioDelay(value) => set("audio-delay", &value.clamp(-10.0, 10.0).to_string()),
             Control::NightMode(enabled) => self.night_mode(enabled),
+            Control::SoundProfile(profile) => self.sound_profile(profile),
             Control::Stereo(enabled) => set(
                 "audio-channels",
                 if enabled { "stereo" } else { "auto-safe" },
             ),
             Control::Sdr(enabled) => {
-                set("target-prim", if enabled { "bt.709" } else { "auto" })?;
-                set("target-trc", if enabled { "srgb" } else { "auto" })
+                self.map_sdr = enabled;
+                self.sync_target();
+                Ok(())
+            }
+            Control::SdrTransfer(transfer) => {
+                self.sdr_transfer = transfer;
+                self.sync_target();
+                Ok(())
             }
             Control::Brightness(value) => set("brightness", &value.clamp(-100, 100).to_string()),
             Control::Contrast(value) => set("contrast", &value.clamp(-100, 100).to_string()),
@@ -843,6 +965,7 @@ impl Player {
                 8 => {
                     self.loaded = true;
                     self.failed = false;
+                    self.sync_target();
                     let tracks = self.tracks();
                     if let Some(id) = unlabelled_subtitle(&tracks) {
                         self.tracks = None;
@@ -870,6 +993,34 @@ impl Player {
         }
     }
 
+    /// 按片源和渲染目标同步显示管线：SDR 用着色器补上 sRGB 传递曲线，HDR 交给自动映射。
+    fn sync_target(&self) {
+        if self.map_sdr {
+            let _ = self.write(self.api.set, "target-prim", "bt.709");
+            let _ = self.write(self.api.set, "target-trc", "srgb");
+        } else {
+            let _ = self.write(self.api.set, "target-prim", "auto");
+            let _ = self.write(self.api.set, "target-trc", "auto");
+        }
+        let shader = if self.shader_active() {
+            self.display_shader.as_str()
+        } else {
+            ""
+        };
+        let _ = self.write(self.api.set, "glsl-shaders", shader);
+    }
+
+    /// 仅在自动策略、SDR 片源和 SDR 目标同时成立时启用显示曲线着色器。
+    fn shader_active(&self) -> bool {
+        if !matches!(self.sdr_transfer, SdrTransfer::Auto) || self.display_shader.is_empty() {
+            return false;
+        }
+        let source = self.read("video-params/gamma");
+        let target = self.read("video-target-params/gamma");
+        !matches!(source.as_str(), "pq" | "hlg" | "bt.2020")
+            && !matches!(target.as_str(), "pq" | "hlg" | "bt.2020")
+    }
+
     /// 读取当前轨道的稳定 ID，不把列表下标当作音轨或字幕编号。
     fn tracks(&self) -> Vec<Track> {
         let count = self
@@ -886,6 +1037,7 @@ impl Player {
                     id: field("id").parse().unwrap_or_default(),
                     stream_index: field("ff-index").parse().ok(),
                     external: field("external") == "yes",
+                    calibrated: false,
                     kind,
                     lang: field("lang"),
                     title: field("title"),
@@ -949,6 +1101,7 @@ impl Player {
     /// 只在诊断面板打开时采集输入信号和真实音频输出，不把色彩标记当作显示器能力。
     pub fn signal(&self) -> Signal {
         let hardware = self.read("video-params/hw-pixelformat");
+        let filters = self.read("af");
         let number = |key| {
             self.read(key)
                 .parse::<f64>()
@@ -975,12 +1128,15 @@ impl Player {
             display_hz: number("display-fps").filter(|hz| *hz > 0.0),
             target_transfer: self.read("video-target-params/gamma"),
             target_primaries: self.read("video-target-params/primaries"),
+            input_levels: self.read("video-params/colorlevels"),
+            output_levels: self.read("video-target-params/colorlevels"),
             target_trc: self.read("target-trc"),
             brightness: number("brightness").unwrap_or_default() as i32,
             contrast: number("contrast").unwrap_or_default() as i32,
             saturation: number("saturation").unwrap_or_default() as i32,
             channel_mode: self.read("audio-channels"),
-            night_mode: self.read("af").contains("@waveflow-night:"),
+            night_mode: filters.contains("@waveflow-night:"),
+            sound_profile: SoundProfile::current(&filters),
             aspect: number("video-params/aspect"),
             panscan: number("panscan"),
             pixel_format: if hardware.is_empty() {
@@ -990,6 +1146,7 @@ impl Player {
             },
             primaries: self.read("video-params/primaries"),
             transfer: self.read("video-params/gamma"),
+            sdr_shader: self.shader_active(),
             audio_output: self.read("current-ao"),
             speakers: self.read("audio-out-params/channels"),
             sample_rate: self.read("audio-out-params/samplerate").parse().ok(),
@@ -1162,6 +1319,7 @@ mod tests {
             id: 7,
             stream_index: None,
             external: false,
+            calibrated: false,
             kind: "sub".into(),
             lang: "und".into(),
             title: String::new(),

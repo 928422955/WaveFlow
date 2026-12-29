@@ -3,6 +3,7 @@ package dev.waveflow.android
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -19,13 +20,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.airbnb.lottie.LottieCompositionFactory
@@ -39,6 +46,68 @@ import org.junit.Test
 class LibraryStateTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
+
+    /** 验证三个快捷操作独立保存，恢复默认不修改自动连播或字幕语言。 */
+    @Test
+    fun gestureSettings() {
+        val host = screen.activity
+        val settings = (host.application as WaveFlowApp).preferences
+        val previous = settings.gestures
+        val autoplay = settings.autoplay
+        val language = settings.language
+        try {
+            screen.runOnUiThread {
+                settings.changeGestures(GestureOptions())
+                host.setContent { PlaybackSettings() }
+            }
+            screen.onNodeWithText(host.getString(R.string.playback_gestures)).performClick()
+            screen.onNodeWithTag("gesture-${R.string.rewind_step}-0").performClick()
+            screen.onNodeWithTag("gesture-${R.string.forward_step}-3").performClick()
+            screen.onNodeWithTag("gesture-${R.string.hold_rate}-2").performClick()
+            screen.onNodeWithTag("gesture-${R.string.rewind_step}-0").assertIsSelected()
+            screen.onNodeWithTag("gesture-${R.string.forward_step}-3").assertIsSelected()
+            screen.onNodeWithTag("gesture-${R.string.hold_rate}-2").assertIsSelected()
+            assertEquals(GestureOptions(5, 30, 2.5), PlaybackPreferences(host).gestures)
+            screen.onNodeWithText(host.getString(R.string.gestures_reset)).performClick()
+            assertEquals(GestureOptions(), PlaybackPreferences(host).gestures)
+            assertEquals(autoplay, settings.autoplay)
+            assertEquals(language, settings.language)
+            assertEquals(GestureOptions(10, 15, 2.0), GestureOptions(-1, 15, Double.NaN).validated())
+        } finally {
+            screen.runOnUiThread { settings.changeGestures(previous) }
+        }
+    }
+
+    /** 长剧集保留原集号，退出搜索后能回到原位置，也能一键定位正在播放的集。 */
+    @Test
+    fun playbackDirectory() {
+        val host = screen.activity
+        val rows = (1..64).filterNot { it == 5 }.map { number -> DirectoryItem("Episode $number", number) }
+        var chosen = -1
+        screen.runOnUiThread {
+            host.setContent {
+                Column {
+                    PlaybackDirectory(rows, 2, false, { modifier -> Text("Season", modifier) }) { chosen = it }
+                }
+            }
+        }
+        screen.onNodeWithText("Episode 3").assertIsSelected()
+        screen.onNodeWithTag("playback-directory").performScrollToIndex(38)
+        screen.onNodeWithContentDescription(host.getString(R.string.search)).performClick()
+        val input = screen.onNodeWithContentDescription(host.getString(R.string.find_episode))
+        input.performTextInput("5")
+        screen.onNodeWithText(host.getString(R.string.directory_empty)).assertIsDisplayed()
+        screen.onNodeWithContentDescription(host.getString(R.string.clear)).performClick()
+        input.performTextInput("60")
+        input.performImeAction()
+        assertEquals(-1, chosen)
+        screen.onNodeWithText("Episode 60").performClick()
+        assertEquals(58, chosen)
+        screen.onNodeWithContentDescription(host.getString(R.string.back)).performClick()
+        screen.onNodeWithText("Episode 40").assertIsDisplayed()
+        screen.onNodeWithContentDescription(host.getString(R.string.locate_playing)).performClick()
+        screen.onNodeWithText("Episode 3").assertIsSelected().assertIsDisplayed()
+    }
 
     /** 断网和服务器故障的主操作不同；加载中不能重复提交。 */
     @Test
@@ -78,7 +147,7 @@ class LibraryStateTest {
                 val scope = rememberCoroutineScope()
                 ShelfFrame(R.string.brand_name, actions = {
                     RoundIcon(R.drawable.ic_up, R.string.shelf_up) { scope.launch { active.toTop() } }
-                }) { scroll ->
+                }, filters = { Text("Filter", Modifier.testTag("shelf-filter")) }) { scroll ->
                     active = scroll
                     val state = rememberLazyListState()
                     scroll.Track(state)
@@ -93,12 +162,18 @@ class LibraryStateTest {
         val action = screen.onNodeWithContentDescription(host.getString(R.string.shelf_up))
         val button = action.fetchSemanticsNode().boundsInRoot
         val initial = heading.fetchSemanticsNode().boundsInRoot
+        heading.performTouchInput { swipeUp(durationMillis = 120) }
+        screen.runOnIdle { assertTrue("Title drag did not reach list", active.fraction > 0f) }
         rows.performScrollToIndex(12)
+        screen.runOnIdle { assertEquals(1f, active.fraction) }
         val compact = heading.fetchSemanticsNode().boundsInRoot
-        assertTrue(compact.top < initial.top && compact.height < initial.height)
+        val density = host.resources.displayMetrics.density
+        assertTrue(initial.center.y - compact.center.y >= 39 * density && compact.height < initial.height)
+        screen.onNodeWithTag("shelf-filter").assertIsNotDisplayed()
         assertEquals(button.size, action.fetchSemanticsNode().boundsInRoot.size)
         action.performClick()
         assertEquals(initial, heading.fetchSemanticsNode().boundsInRoot)
+        screen.onNodeWithTag("shelf-filter").assertIsDisplayed()
     }
 
     /** 仅供已断网的专用模拟器执行，不改设备网络或真实片库。等待外部恢复网络。 */

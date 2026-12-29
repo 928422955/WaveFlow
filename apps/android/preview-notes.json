@@ -1,23 +1,23 @@
 {
   "zh": [
-    "首页新增观看历史、未看完的剧集和电影合集。资料库可按评分、年份和时长排序，双指调整海报大小",
-    "支持用拼音、首字母、原名和演员搜索。相同影片可以切换来源和版本",
-    "播放中可以选集、跳章节、调整音频延迟，或设为播完本集后停止",
-    "字幕可先预览再使用，也可以导入本机字幕。按对白校准时间，换轨再切回会保留设置",
-    "优化片库缓存和在线预读，小窗里也可以暂停、快进和切换到已下载的下一集"
+    "首页横幅和详情页优先显示飞牛片名字标，加载中不再先显示文字，没有字标时才回退片名，切换页面更稳定",
+    "新增播放手势设置：快进和后退可设为 5 到 30 秒，长按可设为 1.5 到 3 倍速，双击画面中间暂停或继续",
+    "支持耳机和媒体键控制播放。可自动连播下一集，也可以设置定时暂停或播完本片后停止",
+    "有章节的影片会在进度条上标出章节，拖动时显示章节名。选集和章节列表可搜索，并可回到当前播放项",
+    "详情页新增文件与视频信息，可查看编码、动态范围、当前音轨、字幕、画面比例和播放状态"
   ],
   "zh-Hant": [
-    "首頁新增觀看記錄、未看完的影集和電影合集。媒體庫可依評分、年份和片長排序，雙指調整海報大小",
-    "支援用拼音、首字母、原名和演員搜尋。相同影片可以切換來源和版本",
-    "播放中可以選集、跳到章節、調整音訊延遲，或設定播完本集後停止",
-    "字幕可以先預覽再使用，也可以匯入本機字幕。依對白校正時間，切換字幕後仍保留設定",
-    "改善媒體庫快取和線上預讀，子母畫面可以暫停、快轉和切換到已下載的下一集"
+    "首頁橫幅和詳情頁優先顯示飛牛片名字標，載入中不再先顯示文字，沒有字標時才改用片名，切換頁面更穩定",
+    "新增播放手勢設定：快轉和倒轉可設為 5 到 30 秒，長按可設為 1.5 到 3 倍速，雙擊畫面中央暫停或繼續",
+    "支援耳機和媒體鍵控制播放。可自動續播下一集，也可以設定定時暫停或播完本片後停止",
+    "有章節的影片會在進度列標出章節，拖曳時顯示章節名稱。選集和章節清單可搜尋，並可回到目前播放項目",
+    "詳情頁新增檔案與影片資訊，可查看編碼、動態範圍、目前音軌、字幕、畫面比例和播放狀態"
   ],
   "en": [
-    "Find watch history, unfinished shows and collections on Home. Pinch to resize posters in Library.",
-    "Search by original title, actor, pinyin or initials. Switch sources and editions for the same film.",
-    "Choose an episode or chapter, adjust audio delay or set a sleep timer without leaving playback.",
-    "Preview or import subtitles. Match a line to the dialogue and use a second line to correct drift.",
-    "Improved library caching and streaming buffers. Pause, skip ahead or play the next download in picture-in-picture."
+    "No more title text flashing before logos appear on Home and details. Text is shown only when no logo exists.",
+    "Choose 5-30 s skip steps and 1.5-3x hold speed. Double-tap the center to pause or resume.",
+    "Headset and media keys control playback. Auto-play the next episode, or set a sleep timer or stop after this movie.",
+    "Chapters show on the seek bar and while dragging. Search episode and chapter lists, or jump back to the current item.",
+    "Details show codecs, dynamic range, current audio and subtitle tracks, aspect ratio and playback status."
   ]
 }

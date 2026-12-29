@@ -12,6 +12,8 @@ use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 use waveflow_core::Result;
 
+mod transfer;
+
 const PACKAGE: &str = "pending.bin";
 const MANIFEST: &str = "pending.json";
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
@@ -41,20 +43,26 @@ fn summary(update: &Update) -> Release {
 
 /// 更新文件只放入该安装标识的缓存，不与媒体源或登录信息共用目录。
 fn directory(app: &AppHandle) -> Result<PathBuf> {
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|_| "storage")?
-        .join("updates");
-    fs::create_dir_all(&dir).map_err(|_| "storage")?;
+    let root = if cfg!(debug_assertions) && std::env::var_os("WAVEFLOW_E2E").is_some() {
+        std::env::temp_dir().join(format!("WaveFlow-test-{}", std::process::id()))
+    } else {
+        app.path().app_cache_dir().map_err(|_| {
+            failure("cache", "path", None, 0, None);
+            "storage"
+        })?
+    };
+    let dir = root.join("updates");
+    fs::create_dir_all(&dir).map_err(|error| storage("directory", error))?;
     Ok(dir)
 }
 
 /// 临时文件写完再替换，退出或断电留下的半包不能进入就绪状态。
 fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut file = NamedTempFile::new_in(dir).map_err(|_| "storage")?;
-    file.write_all(bytes).map_err(|_| "storage")?;
-    file.persist(dir.join(name)).map_err(|_| "storage")?;
+    let mut file = NamedTempFile::new_in(dir).map_err(|error| storage("create", error))?;
+    file.write_all(bytes)
+        .map_err(|error| storage("write", error))?;
+    file.persist(dir.join(name))
+        .map_err(|error| storage("publish", error.error))?;
     Ok(())
 }
 
@@ -75,17 +83,94 @@ fn discard(dir: &Path) {
     }
 }
 
-/// 将校验失败与传输失败分开，界面不展示来自公网的错误正文。
-fn download_error(error: Error) -> String {
+/// 只记录固定阶段、分类和计数，绝不写入签名、跳转地址、响应正文和本机路径。
+fn failure(
+    stage: &'static str,
+    reason: &'static str,
+    status: Option<u16>,
+    received: u64,
+    total: Option<u64>,
+) {
+    log::warn!(target: "waveflow::updates", "update_failed stage={stage} reason={reason} http={} received={received} total={}", status.unwrap_or_default(), total.unwrap_or_default());
+}
+
+/// 文件系统错误只保留标准错误种类，不透传包含路径的系统消息。
+fn storage(stage: &'static str, error: std::io::Error) -> String {
+    log::warn!(target: "waveflow::updates", "update_failed stage={stage} io={:?}", error.kind());
+    "storage".into()
+}
+
+/// 沿错误链区分代理、证书与连接中断，不记录底层异常文本。
+fn network_reason(
+    error: &(dyn std::error::Error + 'static),
+    fallback: &'static str,
+) -> &'static str {
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::ConnectionReset => return "reset",
+                std::io::ErrorKind::ConnectionAborted => return "aborted",
+                std::io::ErrorKind::ConnectionRefused => return "refused",
+                std::io::ErrorKind::UnexpectedEof => return "eof",
+                std::io::ErrorKind::TimedOut => return "timeout",
+                _ => {}
+            }
+        }
+        let message = inner.to_string().to_ascii_lowercase();
+        if message.contains("certificate") {
+            return "certificate";
+        }
+        if message.contains("dns error") || message.contains("lookup address") {
+            return "dns";
+        }
+        if message.contains("tunnel") || message.contains("proxy") {
+            return "proxy";
+        }
+        if message.contains("tls") || message.contains("handshake") {
+            return "tls";
+        }
+        cause = inner.source();
+    }
+    fallback
+}
+
+/// 插件会将非成功响应折叠成字符串；仅提取其固定前缀后的三位状态码。
+fn category(error: &Error) -> (&'static str, Option<u16>) {
     match error {
         Error::Minisign(_)
         | Error::Base64(_)
         | Error::SignatureUtf8(_)
         | Error::SignedVersionMismatch { .. }
-        | Error::MissingSignedVersion => "signature",
-        _ => "download",
+        | Error::MissingSignedVersion => ("signature", None),
+        Error::Reqwest(error) => {
+            let reason = match () {
+                _ if error.is_timeout() => "timeout",
+                _ if error.is_connect() => "connect",
+                _ if error.is_redirect() => "redirect",
+                _ if error.is_body() => "body",
+                _ if error.is_decode() => "decode",
+                _ if error.is_status() => "http",
+                _ => "request",
+            };
+            (
+                network_reason(error, reason),
+                error.status().map(|status| status.as_u16()),
+            )
+        }
+        Error::ReleaseNotFound => ("manifest", None),
+        Error::TargetNotFound(_) | Error::TargetsNotFound(_) => ("platform", None),
+        Error::Serialization(_) | Error::Semver(_) | Error::UrlParse(_) => ("format", None),
+        Error::Io(_) => ("io", None),
+        _ => ("updater", None),
     }
-    .into()
+}
+
+/// 手动与后台检查共用原生异常日志，避免界面再追加一条无原因的失败记录。
+fn check_error(error: Error) -> String {
+    let (reason, status) = category(&error);
+    failure("check", reason, status, 0, None);
+    "check".into()
 }
 
 /// 从本机恢复已经确认过的新版；离线也能安装，但仍须重新验证版本和签名。
@@ -123,12 +208,30 @@ pub async fn check_update(
     progress: tauri::ipc::Channel<(u64, Option<u64>, bool)>,
 ) -> Result<Option<Release>> {
     let mut guard = pending.0.try_lock().map_err(|_| "busy")?;
-    let updater = app
-        .updater_builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|_| "check")?;
-    let Some(mut update) = updater.check().await.map_err(|_| "check")? else {
+    let builder = app.updater_builder().timeout(Duration::from_secs(25));
+    let updater = builder.build().map_err(check_error)?;
+    let checked = match updater.check().await {
+        Err(error)
+            if matches!(
+                category(&error).0,
+                "timeout"
+                    | "connect"
+                    | "dns"
+                    | "proxy"
+                    | "eof"
+                    | "reset"
+                    | "aborted"
+                    | "refused"
+                    | "body"
+            ) =>
+        {
+            check_error(error);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            updater.check().await
+        }
+        result => result,
+    };
+    let Some(update) = checked.map_err(check_error)? else {
         if guard.is_some() {
             discard(&directory(&app)?);
             *guard = None;
@@ -141,32 +244,21 @@ pub async fn check_update(
     {
         return Ok(Some(summary(saved)));
     }
-    update.timeout = Some(Duration::from_secs(600));
-    let mut received = 0;
-    let mut last_sent = None;
-    let bytes = update
-        .download(
-            |chunk, total| {
-                received += chunk as u64;
-                let now = std::time::Instant::now();
-                if last_sent
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200))
-                {
-                    let _ = progress.send((received, total, false));
-                    last_sent = Some(now);
-                }
-            },
-            || {
-                let _ = progress.send((0, None, true));
-            },
-        )
-        .await
-        .map_err(download_error)?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_SIZE {
-        return Err("download".into());
-    }
+    let bytes = transfer::fetch(&update.download_url, |received, total| {
+        let _ = progress.send((received, total, false));
+    })
+    .await?;
+    let _ = progress.send((0, None, true));
+    update.verify(&bytes).map_err(|error| {
+        let (reason, status) = category(&error);
+        failure("verify", reason, status, bytes.len() as u64, None);
+        "signature"
+    })?;
     let dir = directory(&app)?;
-    let metadata = serde_json::to_vec(&update.raw_json).map_err(|_| "check")?;
+    let metadata = serde_json::to_vec(&update.raw_json).map_err(|_| {
+        failure("cache", "manifest", None, 0, None);
+        "check"
+    })?;
     publish(&dir, PACKAGE, &bytes)?;
     *guard = None;
     publish(&dir, MANIFEST, &metadata)?;
@@ -191,6 +283,7 @@ pub async fn install_update(
     let dir = directory(&app)?;
     let bytes = read(&dir, PACKAGE, MAX_SIZE);
     let Ok(bytes) = bytes else {
+        failure("install", "cache", None, 0, None);
         *guard = None;
         discard(&dir);
         return Err("storage".into());
@@ -202,7 +295,9 @@ pub async fn install_update(
     session.player = None;
     state.reports.flush();
     if let Err(error) = update.install(&bytes) {
-        if download_error(error) == "signature" {
+        let (reason, status) = category(&error);
+        failure("install", reason, status, bytes.len() as u64, None);
+        if reason == "signature" {
             *guard = None;
             discard(&dir);
             return Err("signature".into());

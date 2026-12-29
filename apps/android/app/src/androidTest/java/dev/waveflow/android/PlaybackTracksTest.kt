@@ -104,7 +104,7 @@ class PlaybackTracksTest {
         screen.waitUntil(5000) {
             app.library.videos().single { it.uri.lastPathSegment == id }.position == 0
         }
-        screen.onNodeWithContentDescription(app.getString(R.string.forward)).performTouchInput { doubleClick() }
+        screen.onNodeWithContentDescription(app.getString(R.string.forward, 10)).performTouchInput { doubleClick() }
         screen.onNodeWithText("+00:20").assertExists()
         screen.waitUntil(5000) {
             app.library.videos().single { it.uri.lastPathSegment == id }.position == 20
@@ -136,6 +136,7 @@ class PlaybackTracksTest {
         val file = File(app.filesDir, "downloads/$id")
         val title = "Tracks ${id.take(8)}"
         val previous = app.preferences.language
+        val previousGestures = app.preferences.gestures
         val task = Download(id, "video:$id", title, Original("hd", "HD", null, 0, null, emptyList()))
         try {
             file.parentFile?.mkdirs()
@@ -149,7 +150,10 @@ class PlaybackTracksTest {
             runBlocking { app.refresh() }
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(title).performClick()
-            screen.runOnIdle { app.preferences.prefer(CaptionLanguage.SIMPLE) }
+            screen.runOnIdle {
+                app.preferences.changeGestures(GestureOptions())
+                app.preferences.prefer(CaptionLanguage.SIMPLE)
+            }
             openTracks()
             screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
             verifyGestures(id)
@@ -195,6 +199,7 @@ class PlaybackTracksTest {
             leavePlayer()
             assertNull(app.getSystemService(ConnectivityManager::class.java).activeNetwork)
         } finally {
+            app.preferences.changeGestures(previousGestures)
             app.preferences.prefer(previous)
             val copy = app.library.videos().find { it.uri.lastPathSegment == id }
             if (copy != null) {

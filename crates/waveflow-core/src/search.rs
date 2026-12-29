@@ -27,11 +27,22 @@ pub type LibraryHit = Hit<Box<RawValue>>;
 
 pub const MAX_CACHED_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 
-/// 条目已在分类时校验，只转义来源和父目录，保留原始元数据。
+/// 搜索索引同时保留原名，展示仍使用来源的主标题。
+fn search_names(item: &Item) -> String {
+    let mut names = item.name.to_lowercase();
+    if let Some(feature) = &item.feature {
+        for alias in &feature.aliases {
+            names.push('\n');
+            names.push_str(&alias.to_lowercase());
+        }
+    }
+    names
+}
+
+/// 保留倒序读取和原始元数据，来源和目录在输出时按连续区间编码一次。
 static MOVIE_ROWS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        r#"SELECT media,'{{"id":'||json_quote(source)||',"parent":'||json_quote(parent)||
-           ',"item":'||item||',"series":null}}'
+        r#"SELECT media,parent,item
            FROM discovered WHERE source=?1 AND {LIBRARY_CLASS}=1 ORDER BY rowid DESC"#
     )
 });
@@ -206,7 +217,7 @@ fn same_directory(
         };
         let text = |column: usize| row.get_ref(column).ok()?.as_str().ok();
         if text(0) != Some(&item.key)
-            || text(1) != Some(&item.name.to_lowercase())
+            || text(1) != Some(&search_names(item))
             || text(2) != Some(indexed_item(item, &data[range.clone()])?.as_ref())
         {
             return Ok(false);
@@ -244,6 +255,20 @@ impl Catalog {
             "SELECT image FROM artwork_cache WHERE source=?1 AND media=?2 AND wide=?3 AND tag=?4",
             params![id,key,wide,tag],|row|row.get(0)
         ).optional().map_err(|_|"storage")?;
+        image.map(crate::sources::checked_artwork).transpose()
+    }
+
+    /// 取最近一次成功缓存的艺术字标题，供离线或查询失败时继续显示。
+    pub fn cached_logo(&self, id: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        let db = database(self.database_path())?;
+        let image: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT image FROM artwork_cache WHERE source=?1 AND media=?2 AND wide=0 AND tag LIKE 'logo:%' ORDER BY rowid DESC LIMIT 1",
+                params![id, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "storage")?;
         image.map(crate::sources::checked_artwork).transpose()
     }
 
@@ -352,13 +377,7 @@ impl Catalog {
             for (item, range) in rows {
                 let json = indexed_item(item, &data[range])?;
                 insert
-                    .execute(params![
-                        id,
-                        parent,
-                        item.key,
-                        item.name.to_lowercase(),
-                        json
-                    ])
+                    .execute(params![id, parent, item.key, search_names(item), json])
                     .map_err(|_| "storage")?;
             }
         }
@@ -369,10 +388,26 @@ impl Catalog {
     pub fn movie_library(&self) -> Result<Vec<LibraryHit>> {
         let mut data = Vec::new();
         self.write_movie_library(&mut data)?;
-        serde_json::from_slice(&data).map_err(|_| "storage".into())
+        let rows: Vec<&RawValue> = serde_json::from_slice(&data).map_err(|_| "storage")?;
+        let mut hits = Vec::new();
+        for row in rows {
+            if row.get().starts_with('[') {
+                let (id, parent, items): (String, String, Vec<Box<RawValue>>) =
+                    serde_json::from_str(row.get()).map_err(|_| "storage")?;
+                hits.extend(items.into_iter().map(|item| Hit {
+                    id: id.clone(),
+                    parent: parent.clone(),
+                    item,
+                    series: None,
+                }));
+                continue;
+            }
+            hits.push(serde_json::from_str(row.get()).map_err(|_| "storage")?);
+        }
+        Ok(hits)
     }
 
-    /// 将统一片库直接追加为 JSON 数组。SQLite 校验并编码已发现的条目，本机索引由 serde 编码。
+    /// 本机索引保留整剧分组信息，远端条目用 [来源, 目录, 条目数组]，不按目录重排。
     pub fn write_movie_library(&self, data: &mut Vec<u8>) -> Result<()> {
         let db = database(self.database_path())?;
         let mut discovered = db.prepare(&MOVIE_ROWS).map_err(|_| "storage")?;
@@ -403,15 +438,37 @@ impl Catalog {
                 }
             }
             let mut rows = discovered.query([&id]).map_err(|_| "storage")?;
+            let mut current_parent: Option<String> = None;
             while let Some(row) = rows.next().map_err(|_| "storage")? {
                 if !seen.insert(row.get(0).map_err(|_| "storage")?) {
                     continue;
                 }
-                if data.len() > start {
+                let parent = row
+                    .get_ref(1)
+                    .map_err(|_| "storage")?
+                    .as_str()
+                    .map_err(|_| "storage")?;
+                if current_parent.as_deref() == Some(parent) {
                     data.push(b',');
+                } else {
+                    if current_parent.is_some() {
+                        data.extend_from_slice(b"]]");
+                    }
+                    if data.len() > start {
+                        data.push(b',');
+                    }
+                    data.push(b'[');
+                    serde_json::to_writer(&mut *data, &id).map_err(|_| "storage")?;
+                    data.push(b',');
+                    serde_json::to_writer(&mut *data, parent).map_err(|_| "storage")?;
+                    data.extend_from_slice(b",[");
+                    current_parent = Some(parent.to_owned());
                 }
-                let value = row.get_ref(1).map_err(|_| "storage")?;
+                let value = row.get_ref(2).map_err(|_| "storage")?;
                 data.extend_from_slice(value.as_bytes().map_err(|_| "storage")?);
+            }
+            if current_parent.is_some() {
+                data.extend_from_slice(b"]]");
             }
         }
         data.push(b']');
@@ -427,8 +484,19 @@ impl Catalog {
         let db = database(self.database_path())?;
         let mut indexed = db
             .prepare(
-                "SELECT metadata,title,year FROM effective_videos WHERE source=?1 AND
-             (instr(lower(coalesce(title,json_extract(metadata,'$.title'))),?2)>0 OR instr(lower(path),?2)>0)
+                "WITH names AS MATERIALIZED (
+                    SELECT identity FROM matches WHERE source=?1 AND json_valid(data) AND
+                     (instr(lower(json_extract(data,'$.result.title')),?2)>0 OR
+                      EXISTS(SELECT 1 FROM json_each(data,'$.result.aliases') WHERE instr(lower(value),?2)>0))
+                 )
+             SELECT metadata,title,year FROM effective_videos WHERE source=?1 AND
+             (instr(lower(coalesce(title,json_extract(metadata,'$.title'))),?2)>0 OR instr(lower(path),?2)>0
+              OR (title IS NULL AND EXISTS(
+                SELECT 1 FROM json_each(metadata,'$.item.feature.aliases') WHERE instr(lower(value),?2)>0))
+              OR (EXISTS(SELECT 1 FROM names) AND
+                (CASE WHEN json_extract(metadata,'$.season') IS NOT NULL OR json_extract(metadata,'$.episode') IS NOT NULL
+                 THEN 'true:0:' ELSE 'false:' || coalesce(CASE WHEN title IS NULL THEN json_extract(metadata,'$.year') ELSE year END,0) || ':' END)
+                 || lower(coalesce(title,json_extract(metadata,'$.title'))) IN (SELECT identity FROM names)))
              ORDER BY lower(coalesce(title,json_extract(metadata,'$.title')))=?2 DESC, path LIMIT 40",
             )
             .map_err(|_| "storage")?;
@@ -598,14 +666,13 @@ mod tests {
             let db = database(path.clone()).unwrap();
             let mut query = db.prepare(&MOVIE_ROWS).unwrap();
             let hits = query
-                .query_map([id], |row| row.get::<_, String>(1))
+                .query_map([id], |row| row.get::<_, String>(2))
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(hits.len(), 1);
             let hit: serde_json::Value = serde_json::from_str(&hits[0]).unwrap();
-            assert_eq!(hit["id"], id);
-            assert_eq!(hit["item"], item);
+            assert_eq!(hit, item);
         }
     }
 
@@ -861,10 +928,21 @@ mod tests {
         fs::write(files.path().join("copy.mkv"), []).unwrap();
         fs::write(
             files.path().join("copy.nfo"),
-            "<movie><title>Harbour</title><tmdbid>325</tmdbid></movie>",
+            "<movie><title>Harbour</title><originaltitle>海港</originaltitle><tmdbid>325</tmdbid></movie>",
         )
         .unwrap();
         catalog.scan("disk").unwrap();
+        assert_eq!(catalog.search_titles("海港").unwrap().len(), 1);
+        database(catalog.database_path())
+            .unwrap()
+            .execute(
+                "INSERT INTO matches VALUES ('disk','false:0:harbour',?1)",
+                [serde_json::json!({"result":{"title":"波止場","aliases":["Le Port"],"year":null,
+                    "feature":Feature::default()},"language":"bangumi:zh-CN","checked":5}).to_string()],
+            )
+            .unwrap();
+        assert_eq!(catalog.search_titles("波止場").unwrap().len(), 1);
+        assert_eq!(catalog.search_titles("le port").unwrap().len(), 1);
         for (source, name, tmdb) in [("nas", "港口", Some(325)), ("cloud", "Porto", None)] {
             let movie = Item {
                 key: "video:film".into(),
@@ -872,6 +950,7 @@ mod tests {
                 detail: "2026".into(),
                 folder: false,
                 feature: Some(Feature {
+                    aliases: vec!["Hafen".into()],
                     movie_ids: Some(MovieIds {
                         imdb: Some("tt1234567".into()),
                         tmdb,
@@ -888,6 +967,7 @@ mod tests {
         let cards = serde_json::to_value(library).unwrap();
         assert_eq!(cards[0]["item"]["name"], "Harbour");
         assert_eq!(cards[1]["item"]["feature"]["movieIds"]["tmdb"], 325);
+        assert_eq!(catalog.search_titles("hafen").unwrap().len(), 3);
         for term in ["Harbour", "港口", "Porto"] {
             let matches = catalog.search_titles(term).unwrap();
             assert_eq!(matches.len(), 3);
@@ -898,6 +978,8 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.search_titles("港口").unwrap().len(), 2);
         assert_eq!(catalog.search_titles("Other").unwrap().len(), 1);
+        assert!(catalog.search_titles("波止場").unwrap().is_empty());
+        assert!(catalog.search_titles("海港").unwrap().is_empty());
         catalog
             .correct_title("disk", "copy.mkv", None, None)
             .unwrap();

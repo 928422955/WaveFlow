@@ -16,6 +16,7 @@ import MediaInfo from './MediaInfo.vue'
 import { useEpisodeDetails } from './episodeDetails'
 import Artwork from './Artwork.vue'
 import ArtworkEditor from './ArtworkEditor.vue'
+import TitleLogo from './TitleLogo.vue'
 import { artChoice } from './customArt'
 import { isMediaServer, isSpecialSeason, checkpoint, clock, episodeGaps, qualityLabel, savedCover, selectionFor, type Item, type SavedTitle, type Source } from './domain'
 
@@ -30,12 +31,13 @@ const expanded=computed(()=>props.expanded)
 const unifiedHome=computed(()=>expanded.value==='unified' && !props.search)
 const sourceNames=computed(()=>new Map(props.sources.map(entry=>[entry.id,entry.name])))
 const selectionSource=computed(()=>props.selection?sourceId(props.selection):props.source.id)
+const libraryName=computed(()=>sourceNames.value.get(selectionSource.value))
 const work=computed(()=>props.selection?workFor(props.selection):undefined)
 const copyIndex=computed(()=>work.value?.copies.findIndex(hit=>hit.id===selectionSource.value && hit.item.key===props.selection?.key))
 const copyOptions=computed(()=>work.value?.copies.map((hit,index)=>{
   const entry=props.progressMap.get(fileKey(hit.id,hit.item.key))
   const status=props.unavailable.has(hit.id)?t('offline'):hit===work.value?.recommended?t('recommendedCopy'):''
-  const label=hit.item.key.startsWith('video:')?hit.item.name:hit.item.key.split(/[\\/]/).at(-1)
+  const label=/^(video|dlna):/.test(hit.item.key)?hit.item.name:hit.item.key.split(/[\\/]/).at(-1)
   return {value:String(index),label:[sourceNames.value.get(hit.id),label,entry?.position?clock(entry.position):'',status].filter(Boolean).join(' · ')}
 })??[])
 
@@ -338,7 +340,7 @@ const shelves=computed<{label:string,entries:Card[],shape:string}[]>(()=>{
   }
   return [
     ...home && !props.search?personalRows.slice(0,1):[],
-    {label:catalog.value?'movies':'videos',entries:props.items.filter(item=>!item.folder),shape:catalog.value?'poster':'wide'},
+    {label:catalog.value?'movies':'videos',entries:props.items.filter(item=>!item.folder),shape:catalog.value || props.source.kind==='dlna'?'poster':'wide'},
     {label:catalog.value?'shows':'collections',entries:props.items.filter(item=>item.folder),shape:catalog.value?'poster':'wide'},
     ...home && !props.search?personalRows.slice(1):[]
   ].filter(row=>row.entries.length)
@@ -723,7 +725,7 @@ function move(event:KeyboardEvent) {
       <div class="details-copy">
         <div class="title-stack">
           <Artwork v-if="!scenic && cover" :item="hero" :id="selectionSource"/>
-          <h1 :title="hero.name">{{hero.name}}</h1>
+          <TitleLogo :id="selectionSource" :item-key="hero.artKey ?? hero.key" :name="hero.name"/>
           <button class="play-pill" :data-testid="selection?'detail-play':'hero-play'" :disabled="!selection && !items.length"
             :style="{'--progress':position && duration?100*position/duration+'%':'100%'}"
             @click="selection?emit('playDetail',selection,position?'resume':undefined):primary(hero)">
@@ -742,18 +744,23 @@ function move(event:KeyboardEvent) {
         </div>
         <div :key="current.key" class="synopsis">
           <h2 v-if="episode && !selection" data-testid="episode-title">{{episodeLabel}}</h2>
-          <div class="row facts">
-            <span v-if="minutes">{{t('minutes',{n:minutes})}}</span>
-            <span v-if="hero.detail">{{hero.detail}}</span>
-            <span v-if="genresLabel">{{genresLabel}}</span>
-            <span v-if="countries">{{countries}}</span>
-            <span v-if="ratingLabel" class="media-badge">{{ratingLabel}}</span>
-            <span v-if="mediaVersion?.info?.range" class="media-badge">{{mediaVersion.info.range}}</span>
+          <div class="facts">
+            <div class="row fact-line">
+              <span v-if="hero.detail">{{hero.detail}}</span>
+              <span v-if="countries">{{countries}}</span>
+              <span v-if="genresLabel">{{genresLabel}}</span>
+              <span v-if="ratingLabel" class="media-badge">{{ratingLabel}}</span>
+              <span v-if="mediaVersion?.info?.range" class="media-badge">{{mediaVersion.info.range}}</span>
+            </div>
+            <div class="row fact-line">
+              <span v-if="minutes">{{t('minutes',{n:minutes})}}</span>
+              <span v-if="libraryName" class="row fact-library"><Clapperboard/>{{libraryName}}</span>
+              <span v-if="score" class="row fact-score" :aria-label="t('rating')"><Star fill="currentColor"/>{{score.toFixed(1)}}</span>
+            </div>
           </div>
           <p v-if="selection || summary" ref="story" :data-testid="selection?'synopsis':'episode-story'" :class="{full:expandedStory}">{{summary || t(detailLoading?'loading':'noOverview')}}</p>
           <button v-if="clippedStory || expandedStory" class="read-more" :aria-expanded="expandedStory" @click="expandedStory=!expandedStory">{{t(expandedStory?'collapseStory':'expandStory')}}</button>
-          <div v-if="score || directors.length" class="row credits">
-            <span v-if="score" class="row" :aria-label="t('rating')"><Star fill="currentColor"/>{{score.toFixed(1)}}</span>
+          <div v-if="directors.length" class="row credits">
             <span v-if="directors.length" class="directors"><small>{{t('director')}}</small>
               <template v-for="person in directors" :key="person.id??person.name">
                 <button v-if="person.id" data-testid="director-films" :aria-pressed="isFeatured(person)" :data-tip="t('personFilms',{name:person.name})" @click="featurePerson(person)">{{person.name}}</button>
