@@ -59,9 +59,19 @@ function selectCopy(value:string) {
   }
 }
 const focusKey=ref('')
-const story=ref<HTMLElement>()
-const expandedStory=ref(false)
-const clippedStory=ref(false)
+const OUTSIDE_SUMMARY_LIMIT=120
+/** 外部页面简介限制最大字数，超出直接省略；详情页始终展示完整简介。 */
+const displayedSummary=computed(()=>{
+  const text=summary.value||(season.value?'':t(props.detailLoading?'loading':'noOverview'))
+  if (props.selection) {
+    return text
+  }
+  const chars=Array.from(text)
+  if (chars.length<=OUTSIDE_SUMMARY_LIMIT) {
+    return text
+  }
+  return chars.slice(0,OUTSIDE_SUMMARY_LIMIT).join('')+'...'
+})
 const detailProgress=computed(()=>{
   const item=props.selection
   if (!item) {
@@ -369,9 +379,6 @@ function measureRail(rail:HTMLElement) {
 
 /** 横排数量和窗口宽度改变后重新测量边界。 */
 function measureRails() {
-  if (story.value && !expandedStory.value) {
-    clippedStory.value=story.value.scrollHeight>story.value.clientHeight+1
-  }
   for (const rail of scroll.value?.querySelectorAll<HTMLElement>('.rail')??[]) {
     measureRail(rail)
   }
@@ -386,11 +393,6 @@ onBeforeUnmount(()=>{
   observer?.disconnect()
 })
 watch([shelves,library,related,cast,()=>props.selection,()=>props.posterSize],measureRails,{flush:'post'})
-watch(summary,()=>{
-  expandedStory.value=false
-  clippedStory.value=false
-})
-watch([summary,expandedStory],measureRails,{flush:'post'})
 
 /** 在滚动到视口末尾前增量加载，避免每个滚动事件都重建封面。 */
 function railScroll(event:Event,label:string,total:number) {
@@ -499,8 +501,6 @@ function toTop() {
   cancelPreview()
   limits.value={}
   focusKey.value=''
-  expandedStory.value=false
-  clippedStory.value=false
   scroll.value?.scrollTo(0,0)
   for (const rail of scroll.value?.querySelectorAll('.covers')??[]) {
     rail.scrollLeft=0
@@ -511,7 +511,7 @@ function toTop() {
 function capture() {
   const rails=Array.from(scroll.value?.querySelectorAll<HTMLElement>('[data-rail]')??[])
   return {top:scroll.value?.scrollTop??0,left:Object.fromEntries(rails.map(rail=>[rail.dataset.rail!,rail.scrollLeft])),
-    limits:{...limits.value},focus:focusKey.value,episode:episodeKey.value,story:expandedStory.value,
+    limits:{...limits.value},focus:focusKey.value,episode:episodeKey.value,
     films:filmography.value?.status==='ready'?filmography.value:undefined}
 }
 
@@ -519,7 +519,6 @@ function capture() {
 async function restoreView(view:ReturnType<typeof capture>) {
   limits.value=view.limits
   episodeKey.value=view.episode
-  expandedStory.value=view.story
   filmography.value=view.films
   await nextTick()
   if (!scroll.value) {
@@ -729,8 +728,12 @@ function move(event:KeyboardEvent) {
           <button class="play-pill" :data-testid="selection?'detail-play':'hero-play'" :disabled="!selection && !items.length"
             :style="{'--progress':position && duration?100*position/duration+'%':'100%'}"
             @click="selection?emit('playDetail',selection,position?'resume':undefined):primary(hero)">
-            <Play v-if="!position" fill="currentColor"/>{{position?t('continuePlay'):!selection && !episode && isSeries(hero)?t('firstEpisode'):verb(current)}}
-            <time v-if="position">{{clock(position)}}</time>
+            <Transition name="pill" mode="out-in">
+              <span :key="current.key+(position?':resume':':play')" class="pill-content">
+                <Play v-if="!position" fill="currentColor"/>{{position?t('continuePlay'):!selection && !episode && isSeries(hero)?t('firstEpisode'):verb(current)}}
+                <time v-if="position">{{clock(position)}}</time>
+              </span>
+            </Transition>
           </button>
           <div class="row actions">
             <button v-if="position" data-testid="detail-restart" :aria-label="t('restart')" @click="emit('playDetail',current,'restart')"><RotateCcw/></button>
@@ -742,8 +745,8 @@ function move(event:KeyboardEvent) {
             <button v-if="selection?.saved && !selection.saved.pinned && !selection.saved.remoteOnly" data-testid="forget-progress" :aria-label="t(selection.saved.finished?'forgetFinished':'clearProgress')" @click="emit('updateShelf',selection.saved,true);emit('back')"><Trash2/></button>
           </div>
         </div>
-        <div :key="current.key" class="synopsis">
-          <h2 v-if="episode && !selection" data-testid="episode-title">{{episodeLabel}}</h2>
+        <div class="synopsis">
+          <h2 v-if="episode && !selection" data-testid="episode-title" :title="episodeLabel">{{episodeLabel}}</h2>
           <div class="facts">
             <div class="row fact-line">
               <span v-if="hero.detail">{{hero.detail}}</span>
@@ -758,9 +761,8 @@ function move(event:KeyboardEvent) {
               <span v-if="score" class="row fact-score" :aria-label="t('rating')"><Star fill="currentColor"/>{{score.toFixed(1)}}</span>
             </div>
           </div>
-          <p v-if="selection || summary" ref="story" :data-testid="selection?'synopsis':'episode-story'" :class="{full:expandedStory}">{{summary || t(detailLoading?'loading':'noOverview')}}</p>
-          <button v-if="clippedStory || expandedStory" class="read-more" :aria-expanded="expandedStory" @click="expandedStory=!expandedStory">{{t(expandedStory?'collapseStory':'expandStory')}}</button>
-          <div v-if="directors.length" class="row credits">
+          <p v-if="selection || summary || season" :data-testid="selection?'synopsis':'episode-story'">{{displayedSummary}}</p>
+          <div v-if="directors.length || (season && !selection)" class="row credits">
             <span v-if="directors.length" class="directors"><small>{{t('director')}}</small>
               <template v-for="person in directors" :key="person.id??person.name">
                 <button v-if="person.id" data-testid="director-films" :aria-pressed="isFeatured(person)" :data-tip="t('personFilms',{name:person.name})" @click="featurePerson(person)">{{person.name}}</button>
@@ -880,7 +882,7 @@ function move(event:KeyboardEvent) {
         <button v-if="overflow.cast?.prev" class="slide prev" :aria-label="t('prevPage')" @click="slide($event,-1)"><ChevronLeft/></button>
         <button v-if="overflow.cast?.next" class="slide next" :aria-label="t('nextPage')" @click="slide($event,1)"><ChevronRight/></button>
       </section>
-      <MediaInfo :key="current.key+mediaVersion?.id" :version="mediaVersion" :studios="studios" :premiered="premiered"/>
+      <MediaInfo :version="mediaVersion" :studios="studios" :premiered="premiered"/>
       <section v-if="filmography || related.length" ref="relatedRow" class="shelf related">
         <div class="row shelf-heading">
           <h2 class="cut">{{relatedHeading}}</h2>

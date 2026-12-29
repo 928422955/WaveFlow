@@ -227,6 +227,35 @@ fn item_detail(item: &Value, kind: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 同一集在媒体服务器上可能对应多条文件记录，按集号合并并优先保留进度与详情完整的条目。
+fn merge_episodes(items: Vec<Item>) -> Vec<Item> {
+    let mut merged: Vec<Item> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.detail.is_empty() {
+            merged.push(item);
+            continue;
+        }
+        let Some(index) = merged.iter().position(|entry| entry.detail == item.detail) else {
+            merged.push(item);
+            continue;
+        };
+        if episode_score(&merged[index]) < episode_score(&item) {
+            merged[index] = item;
+        }
+    }
+    merged
+}
+
+/// 仅用于合并同集重复项：有远端进度优先，其次保留带时长和简介的记录。
+fn episode_score(item: &Item) -> u32 {
+    let Some(feature) = item.feature.as_ref() else {
+        return 0;
+    };
+    u32::from(feature.remote.is_some()) * 4
+        + u32::from(feature.minutes.is_some()) * 2
+        + u32::from(!feature.overview.is_empty())
+}
+
 /// 飞牛目录的条目时长可能与原片不一致，优先使用匹配版本的真实时长。
 fn runtime(item: &Value, version: Option<&str>) -> Option<u64> {
     let source = item["MediaSources"].as_array().and_then(|list| {
@@ -1083,6 +1112,9 @@ impl Source {
             if seen.len() == before || offset >= 50_000 {
                 return Err("tooLarge".into());
             }
+        }
+        if parts[0] == "season" {
+            return Ok(merge_episodes(items));
         }
         Ok(items)
     }

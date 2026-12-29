@@ -1,23 +1,11 @@
 {
   "zh": [
-    "首页横幅和详情页优先显示飞牛片名字标，加载中不再先显示文字，没有字标时才回退片名，切换页面更稳定",
-    "新增播放手势设置：快进和后退可设为 5 到 30 秒，长按可设为 1.5 到 3 倍速，双击画面中间暂停或继续",
-    "支持耳机和媒体键控制播放。可自动连播下一集，也可以设置定时暂停或播完本片后停止",
-    "有章节的影片会在进度条上标出章节，拖动时显示章节名。选集和章节列表可搜索，并可回到当前播放项",
-    "详情页新增文件与视频信息，可查看编码、动态范围、当前音轨、字幕、画面比例和播放状态"
+    "合并媒体服务器返回的同一集重复条目，优先保留带观看进度和简介的记录，选集列表不再重复"
   ],
   "zh-Hant": [
-    "首頁橫幅和詳情頁優先顯示飛牛片名字標，載入中不再先顯示文字，沒有字標時才改用片名，切換頁面更穩定",
-    "新增播放手勢設定：快轉和倒轉可設為 5 到 30 秒，長按可設為 1.5 到 3 倍速，雙擊畫面中央暫停或繼續",
-    "支援耳機和媒體鍵控制播放。可自動續播下一集，也可以設定定時暫停或播完本片後停止",
-    "有章節的影片會在進度列標出章節，拖曳時顯示章節名稱。選集和章節清單可搜尋，並可回到目前播放項目",
-    "詳情頁新增檔案與影片資訊，可查看編碼、動態範圍、目前音軌、字幕、畫面比例和播放狀態"
+    "合併媒體伺服器回傳的同一集重複項目，優先保留含觀看進度和簡介的紀錄，選集清單不再重複"
   ],
   "en": [
-    "No more title text flashing before logos appear on Home and details. Text is shown only when no logo exists.",
-    "Choose 5-30 s skip steps and 1.5-3x hold speed. Double-tap the center to pause or resume.",
-    "Headset and media keys control playback. Auto-play the next episode, or set a sleep timer or stop after this movie.",
-    "Chapters show on the seek bar and while dragging. Search episode and chapter lists, or jump back to the current item.",
-    "Details show codecs, dynamic range, current audio and subtitle tracks, aspect ratio and playback status."
+    "Merge duplicate episode entries and keep progress and synopsis details, so season lists no longer repeat."
   ]
 }
