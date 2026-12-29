@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected as isSelected
@@ -83,7 +84,8 @@ import kotlinx.coroutines.withContext
 private fun Video.subtitle(): String = when {
     position > 0 && duration > 0 -> "${clock(position)} / ${clock(duration)}"
     position > 0 -> clock(position)
-    played > 0 -> stringResource(R.string.watched)
+    (LocalContext.current.applicationContext as WaveFlowApp).source.collection.seen(uri.toString(), finished) ->
+        stringResource(R.string.watched)
     duration > 0 -> clock(duration)
     else -> stringResource(R.string.on_device)
 }
@@ -167,7 +169,7 @@ internal fun Home(
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
     val remoteFavorites = catalogRows(source, LibraryGroup.FAVORITES)?.first.orEmpty()
     val catalog = source.catalog
-    val history = remember(videos) { videos.filter { it.played > 0L }.sortedByDescending { it.played }.take(12) }
+    val history = remember(videos) { videos.filter { it.played > 0L && (it.position > 0 || it.finished) }.sortedByDescending { it.played }.take(12) }
     val activeShows = remember(videos) {
         videos.filter { it.position > 0 && it.episode != null }.sortedByDescending { it.played }.distinctBy { it.episode?.season }
     }
@@ -453,7 +455,7 @@ internal fun QuickActions(
                 RoundIcon(icon, label) { close(); favorite(video) }
                 RoundIcon(R.drawable.ic_info, R.string.detail) { close(); show(video) }
             }
-            val watched = options.seen(video.uri.toString(), video.played > 0 && video.position == 0)
+            val watched = options.seen(video.uri.toString(), video.finished)
             TextButton(onClick = { options.mark(video.uri.toString(), !watched); close() }) {
                 Text(stringResource(if (watched) { R.string.mark_unseen } else { R.string.mark_seen }))
             }
@@ -609,7 +611,7 @@ internal fun VideoDetails(
         MoviePage(
             tone = artworkTone(cover), title = video.title, summary = video.info.summary, overview = video.info.overview,
             library = stringResource(if (video.downloaded) { R.string.downloaded } else { R.string.on_device }),
-            duration = video.duration, position = video.position, finished = video.played > 0 && video.position == 0,
+            duration = video.duration, position = video.position, finished = source.collection.seen(video.uri.toString(), video.finished),
             back = back, play = { play(video) }, artwork = { Artwork(video, it) },
             actions = {
                 MovieFavorite(video.favorite) { favorite(video) }

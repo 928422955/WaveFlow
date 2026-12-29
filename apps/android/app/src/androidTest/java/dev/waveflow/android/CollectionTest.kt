@@ -69,6 +69,11 @@ class CollectionTest {
                 app.library.downloaded(file, task)
                 app.refresh()
             }
+            val copy = app.library.videos().single { it.uri.path == file.absolutePath }
+            val justOpened = copy.copy(played = 1L, position = 0)
+            assertTrue(!LibraryGroup.WATCHED.includes(justOpened, options))
+            assertTrue(LibraryGroup.UNWATCHED.includes(justOpened, options))
+            assertTrue(LibraryGroup.WATCHED.includes(justOpened.copy(finished = true), options))
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithContentDescription(app.getString(R.string.refine)).performClick()
             screen.onNodeWithText(app.getString(R.string.kind_movie)).performClick()

@@ -45,6 +45,7 @@ internal data class Video(
     val poster: File,
     val bytes: Long = 0,
     val resolution: String = "",
+    val finished: Boolean = false,
 )
 
 internal class VideoLibrary(context: Context) {
@@ -90,11 +91,11 @@ internal class VideoLibrary(context: Context) {
         }
         history.edit {
             putInt(key, position)
+            putBoolean("finished:$uri", finished)
             if (uri.scheme != "file" || duration <= 0) {
                 return@edit
             }
             putInt("duration:$uri", duration)
-            putBoolean("finished:$uri", finished)
             val revision = history.getLong("revision:$uri", 0)
             if (online) {
                 val stream = origin ?: return@edit
@@ -184,6 +185,7 @@ internal class VideoLibrary(context: Context) {
                 played = history.getLong("played:$key", 0),
                 duration = history.getInt("duration:$key", 0),
                 position = history.getInt(key, 0),
+                finished = history.getBoolean("finished:$key", false),
                 favorite = history.getBoolean("favorite:$key", false),
                 cover = cover(key),
                 downloaded = key.startsWith("file:"),
@@ -203,6 +205,7 @@ internal class VideoLibrary(context: Context) {
             played = history.getLong("played:$key", video.played),
             duration = history.getInt("duration:$key", video.duration),
             position = history.getInt(key, video.position),
+            finished = history.getBoolean("finished:$key", false),
         )
     }
 

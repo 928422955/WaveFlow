@@ -127,8 +127,8 @@ internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val ico
         DOWNLOADED -> video.downloaded
         FAVORITES -> video.favorite
         STARTED -> video.position > 0
-        UNWATCHED -> !options.seen(video.uri.toString(), video.position > 0 || video.played > 0)
-        WATCHED -> options.seen(video.uri.toString(), video.played > 0 && video.position == 0)
+        UNWATCHED -> !options.seen(video.uri.toString(), video.position > 0 || video.finished)
+        WATCHED -> options.seen(video.uri.toString(), video.finished)
     }
 }
 
