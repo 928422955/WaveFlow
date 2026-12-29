@@ -1,23 +1,23 @@
 {
   "zh": [
-    "在「我的」调整首页栏目，长按海报收藏影片或移出续播",
+    "首页汇集多个媒体源，可在「我的」调整栏目顺序。长按海报可收藏影片或移出续播",
     "资料库可以组合筛选来源、年份和类型，搜索会保留最近的关键词",
-    "剧集记住上次看的季，同季沿用倍速、画幅和音轨语言",
-    "在 CC 里同时显示两条字幕，分别调整字号和位置",
+    "优先播放已下载的影片，离线也能观看。在线播放中断后可从断点重试",
+    "在 CC 中搜索字幕、开启双字幕，分别调整字号和位置。修复竖屏时字幕遮挡控件的问题",
     "双指缩放画面，双击复位。支持智能裁黑边、跳过有标记的片头和画中画"
   ],
   "zh-Hant": [
-    "在「我的」調整首頁欄目，長按海報收藏影片或移出續播",
+    "首頁整合多個媒體來源，可在「我的」調整欄目順序。長按海報可收藏影片或從繼續觀看中移除",
     "媒體庫可以組合篩選來源、年份和類型，搜尋會保留最近的關鍵字",
-    "影集記住上次看的季，同季沿用倍速、畫面比例和音軌語言",
-    "在 CC 裡同時顯示兩條字幕，分別調整字級和位置",
+    "優先播放已下載的影片，離線也能觀看。線上播放中斷後可從斷點重試",
+    "在 CC 中搜尋字幕、開啟雙字幕，分別調整字級和位置。修正直向播放時字幕遮住控制項的問題",
     "雙指縮放畫面，點兩下還原。支援智慧裁黑邊、跳過有標記的片頭和子母畫面"
   ],
   "en": [
-    "Reorder home sections in your profile. Long-press a poster to save a favorite or hide it from Continue Watching.",
+    "Browse all sources on Home. Reorder sections in your profile or long-press a poster to save a favorite.",
     "Filter your library by source, year and genre. Find recent searches when you open search.",
-    "Return to the last season you watched. Episodes share speed, framing and audio language preferences.",
-    "Show two subtitle tracks in CC and adjust their size and position separately.",
+    "Play downloaded copies first, even offline. Retry interrupted streams from your last position.",
+    "Search and adjust two subtitle tracks in CC. Subtitles now stay clear of playback controls in portrait mode.",
     "Pinch to zoom and double-tap to reset. Try smart cropping, marked intro skips and picture-in-picture."
   ]
 }
