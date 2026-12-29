@@ -10,7 +10,7 @@ Windows 和 Android 上的个人媒体库播放器
 [![Windows 构建与升级测试](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml)
 [![Android 构建与签名](https://github.com/928422955/WaveFlow/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/android.yml)
 
-下载 v0.4.0 &nbsp; **[Windows x64 安装包](https://github.com/928422955/WaveFlow/releases/download/v0.4.0/WaveFlow_0.4.0_x64-setup.exe)** &nbsp; · &nbsp; **[Android 10+ APK](https://github.com/928422955/WaveFlow/releases/download/v0.4.0/WaveFlow_0.4.0_android.apk)**
+**[下载最新正式版](https://github.com/928422955/WaveFlow/releases/latest)** &nbsp; Windows x64 · Android 10+
 
 [所有版本](https://github.com/928422955/WaveFlow/releases) &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [问题反馈](https://github.com/928422955/WaveFlow/issues)
 
@@ -176,7 +176,16 @@ pnpm dev
 | `pnpm test:update` | 构建两个版本，验证升级、签名异常、缓存损坏和配置保留 |
 | `pnpm package:windows` | 生成安装包、签名、SHA-256 和更新清单 |
 
-推送 `vX.Y.Z` 标签后，工作流会构建两个客户端，并将安装包、更新清单、Windows 签名和校验文件发布到同一个 Release。发版前请同步 Tauri 和 Rust 版本，更新 [CHANGELOG.md](CHANGELOG.md) 和 [Android 更新说明](apps/android/preview-notes.json)。
+发布只需给目标提交打标签并推送，例如：
+
+```sh
+git tag -a v0.4.1 -m "修复字幕切换后偶尔不显示的问题"
+git push origin v0.4.1
+```
+
+标签必须为 `vX.Y.Z`，每段为 0–999 的整数，不带前导零，且高于当前正式版。CI 在构建目录中同步 Tauri、Rust、Android 和更新清单的版本，不会回写分支。普通提交只做检查，不打包。
+
+Windows 升级测试以最近的正式版号为起点。更新说明优先取 [CHANGELOG.md](CHANGELOG.md) 中对应版本的内容，否则使用标签说明或提交标题。Android 使用[多语言更新说明](apps/android/preview-notes.json)。
 
 Windows 更新包使用与内置公钥匹配的 `TAURI_SIGNING_PRIVATE_KEY` 签名。该签名用于客户端验签，不是 Windows Authenticode 签名。请勿提交私钥。
 

@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { releaseNotes, upgradeBaseline } from './release-version.mjs'
 
 const desktop=fileURLToPath(new URL('..',import.meta.url))
 const root=fileURLToPath(new URL('../../../',import.meta.url))
@@ -54,7 +55,8 @@ export function testPair(folder,port,slug,debugPort) {
     app:{windows:config.app.windows.map(window=>({...window,additionalBrowserArgs}))},
     plugins:{updater:{pubkey,endpoints:[origin+'/latest.json'],dangerousInsecureTransportProtocol:true}}
   },secret)
-  return [build('0.3.0'),build(config.version)]
+  const previous=upgradeBaseline(config.version,process.env.WAVEFLOW_PREVIOUS_TAG)
+  return [build(previous),build(config.version)]
 }
 
 /** 正式构建只信任仓库配置和精确版本标签，清单与校验值来自同一份安装包。 */
@@ -67,9 +69,8 @@ function release() {
   assert.equal(config.plugins.updater.endpoints.length,1)
   assert.equal(config.plugins.updater.endpoints[0],'https://github.com/928422955/WaveFlow/releases/latest/download/latest.json')
   const {filename,signature,version,exe}=buildInstaller(output)
-  const notes=readFileSync(join(root,'CHANGELOG.md'),'utf8').split(/^## /m)
-    .find(section=>section.startsWith(version+' '))?.split('\n').slice(1).join('\n').trim()
-  assert(notes,'Missing CHANGELOG.md section for '+tag)
+  const notes=releaseNotes(readFileSync(join(root,'CHANGELOG.md'),'utf8'),version)
+  assert(notes,'Missing release notes for '+tag)
   const url='https://github.com/928422955/WaveFlow/releases/download/'+tag+'/'+filename
   const manifest={version,notes,pub_date:new Date().toISOString(),platforms:{'windows-x86_64':{url,signature}}}
   writeFileSync(join(output,'latest.json'),JSON.stringify(manifest,null,2)+'\n')
