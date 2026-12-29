@@ -154,14 +154,15 @@ class FnDownloadTest {
         }
     }
 
-    /** 切到蜂窝后手动重试须先确认；取消不发请求、不改变断点。 */
-    private fun checkCellular(part: File, service: MockWebServer) {
+    /** 切到蜂窝后手动重试须先确认；取消不解析原片、不传输视频，切网刷新片库不计入下载。 */
+    private fun checkCellular(part: File, resolutions: AtomicInteger, streams: AtomicInteger) {
         val context = screen.activity.applicationContext
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val active = { manager.getNetworkCapabilities(manager.activeNetwork) }
         check(shell("getprop ro.kernel.qemu") == "1" &&
             active()?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
-        val requests = service.requestCount
+        val resolved = resolutions.get()
+        val downloaded = streams.get()
         try {
             shell("svc wifi disable")
             screen.waitUntil(10_000) {
@@ -181,14 +182,16 @@ class FnDownloadTest {
             }
             click(context.getString(R.string.cancel))
             SystemClock.sleep(1200)
-            assertEquals(requests, service.requestCount)
+            assertEquals(resolved, resolutions.get())
+            assertEquals(downloaded, streams.get())
             assertEquals(paused, part.length())
             click(action)
             click(context.getString(R.string.cellular_confirm))
             screen.waitUntil(15_000) {
                 screen.onAllNodesWithText(context.getString(R.string.changed)).fetchSemanticsNodes().isNotEmpty()
             }
-            assertTrue(service.requestCount > requests)
+            assertEquals(resolved + 1, resolutions.get())
+            assertEquals(downloaded + 1, streams.get())
             assertEquals(paused, part.length())
         } finally {
             shell("svc wifi enable")
@@ -489,6 +492,7 @@ class FnDownloadTest {
         val downloads = File(context.filesDir, "downloads")
         val service = MockWebServer()
         val streams = AtomicInteger()
+        val resolutions = AtomicInteger()
         val title = "Offline sample ${System.nanoTime() % 100000}"
         val original = """{"Id":"film","Type":"Movie","MediaSources":[
             {"Id":"hd","Name":"HD","Container":"mp4","Size":${bytes.size}},
@@ -514,7 +518,11 @@ class FnDownloadTest {
                             "Overview":"Film overview","CommunityRating":8.2,"ProductionYear":2024,"Genres":["Drama"]}]}""",
                     )
                     "/Items/film/Images/Primary" -> MockResponse().setBody(Buffer().write(poster()))
-                    "/Users/tester/Items/film", "/Items/film/PlaybackInfo" -> MockResponse().setBody(original)
+                    "/Users/tester/Items/film" -> MockResponse().setBody(original)
+                    "/Items/film/PlaybackInfo" -> {
+                        resolutions.incrementAndGet()
+                        MockResponse().setBody(original)
+                    }
                     "/Videos/film/stream" -> {
                         if (url.queryParameter("MediaSourceId") != "hd" || url.queryParameter("Static") != "true") {
                             return MockResponse().setResponseCode(404)
@@ -621,7 +629,7 @@ class FnDownloadTest {
                     return@repeat
                 }
                 if (interrupted) {
-                    checkCellular(downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }, service)
+                    checkCellular(downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }, resolutions, streams)
                 } else {
                     click(context.getString(R.string.pause_download))
                 }
