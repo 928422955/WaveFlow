@@ -12,6 +12,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class WaveFlowApp : Application(), Configuration.Provider {
     override val workManagerConfiguration: Configuration
@@ -46,14 +49,15 @@ class WaveFlowApp : Application(), Configuration.Provider {
         }
     }
     internal val library by lazy { VideoLibrary(this) }
+    private val indexLock = Mutex()
+    private var indexRevision = 0L
     internal val source by lazy { MediaSource(this, scope, library, ::refresh) }
     internal var videos by mutableStateOf(emptyList<Video>())
         private set
 
-    /** 先展示本机索引，已保存的片架独立刷新。 */
+    /** 冷启动由下载恢复流程加载一次本机索引，页面重建直接复用内存快照。 */
     internal fun attach() {
         screens++
-        refresh()
         if (screens == 1) {
             network.value = connectivity.activeNetwork
             connectivity.registerDefaultNetworkCallback(monitor)
@@ -81,22 +85,45 @@ class WaveFlowApp : Application(), Configuration.Provider {
     internal var playbackRevision by mutableStateOf(0)
         private set
 
-    /** 播放结束只替换对应记录，已经移除的副本不重新入库。 */
-    internal fun refreshPlayback(uri: Uri) {
-        playbackRevision++
+    /** 只替换仍在片库里的单条记录，不让旧详情覆盖后来的更改。 */
+    private fun updateVideo(uri: Uri, change: (Video) -> Video) {
         val index = videos.indexOfFirst { it.uri == uri }
         if (index < 0) {
             return
         }
         val old = videos[index]
-        val updated = library.playbackSnapshot(old)
+        val updated = change(old)
         if (old != updated) {
+            indexRevision++
             videos = videos.toMutableList().apply { set(index, updated) }
         }
     }
 
-    /** 统一同步下载、导入和移除后的本机索引。 */
-    internal fun refresh() {
-        videos = library.videos()
+    /** 收藏只更新当前条目，不重新解析整份片库。 */
+    internal fun favorite(video: Video) {
+        updateVideo(video.uri) { current ->
+            library.favorite(current)
+            current.copy(favorite = !current.favorite)
+        }
+    }
+
+    /** 播放结束只替换对应记录，已经移除的副本不重新入库。 */
+    internal fun refreshPlayback(uri: Uri) {
+        playbackRevision++
+        updateVideo(uri, library::playbackSnapshot)
+    }
+
+    /** 串行在后台构建索引；期间若有收藏或断点变化，丢弃旧快照后重读。 */
+    internal suspend fun refresh() = withContext(Dispatchers.Main.immediate) {
+        indexLock.withLock {
+            while (true) {
+                val revision = indexRevision
+                val snapshot = withContext(Dispatchers.IO) { library.videos() }
+                if (revision == indexRevision) {
+                    videos = snapshot
+                    break
+                }
+            }
+        }
     }
 }

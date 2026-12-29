@@ -307,7 +307,7 @@ internal fun LibraryScreen(
                                         Tab.HOME -> {
                                             val feeds = source.catalog.feeds
                                             when {
-                                                videos.isNotEmpty() || source.listingServers || feeds.any { it.loading || it.sections.isNotEmpty() } ->
+                                                videos.isNotEmpty() || source.restoring || source.listingServers || feeds.any { it.loading || it.sections.isNotEmpty() } ->
                                                     Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle)
                                                 feeds.isEmpty() -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
                                                 feeds.any { it.expired } -> EmptyCollection(R.drawable.wave_mark, R.string.server_expired, R.string.connect, addMedia)
@@ -397,8 +397,7 @@ internal fun LibraryScreen(
             SearchSheet(query, { query = it }, { searching = false }) {
                 val term = query.trim()
                 val matches = videos.filter { it.title.contains(term, ignoreCase = true) }
-                val online = listOf("Movie", "Series", "Resume").flatMap(source.catalog::section)
-                    .distinctBy(HomeTitle::key).filter { it.entry.name.contains(term, ignoreCase = true) }
+                val online = source.catalog.searchable.filter { it.entry.name.contains(term, ignoreCase = true) }
                 SearchResults(matches, { searching = false; show(it) }, { searching = false; quick(it) }, online) {
                     searching = false
                     openTitle(it)

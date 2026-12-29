@@ -21,6 +21,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class PlaybackTrack(
     val id: Int,
@@ -40,6 +41,7 @@ internal class LocalPlayer(
     resumeAt: Int = 0,
 ) : SurfaceHolder.Callback, MPVLib.EventObserver, Closeable {
     private val main = Handler(Looper.getMainLooper())
+    private val playbackAudio = PlaybackAudio(context.applicationContext, main, ::pause)
     private val history = context.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
     private val engine = checkNotNull(MPVLib.create(context))
     private var attached = false
@@ -82,7 +84,14 @@ internal class LocalPlayer(
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
     private var onlineTrack: Int? = null
+    private var trackCount = 0
     val subtitlesEnabled get() = subtitles.any { it.selected }
+    var subtitleSize by mutableIntStateOf(history.getInt("subtitle-size", 100).coerceIn(60, 180))
+        private set
+    var subtitleRaise by mutableIntStateOf(history.getInt("subtitle-raise", 0).coerceIn(0, 40))
+        private set
+    var subtitleOffset by mutableIntStateOf(0)
+        private set
     var audio by mutableStateOf(emptyList<PlaybackTrack>())
         private set
 
@@ -96,6 +105,8 @@ internal class LocalPlayer(
         engine.setOptionString("hwdec", "mediacodec-copy")
         engine.setOptionString("ao", "audiotrack,opensles")
         engine.setOptionString("sub-auto", "no")
+        engine.setOptionString("sub-scale", (subtitleSize / 100.0).toString())
+        engine.setOptionString("sub-pos", (100 - subtitleRaise).toString())
         engine.setOptionString("start", seekTarget.toString())
         engine.init()
         engine.addObserver(this)
@@ -103,6 +114,7 @@ internal class LocalPlayer(
         engine.observeProperty("dheight", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         engine.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        engine.observeProperty("track-list/count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
     }
 
     /** 画面恢复时只重绑输出，不重复打开文件或重置进度。 */
@@ -133,6 +145,9 @@ internal class LocalPlayer(
             engine.setPropertyString("android-surface-size", size)
             if (!started) {
                 started = true
+                if (!paused && !playbackAudio.acquire()) {
+                    pause()
+                }
                 loadFile()
                 return
             }
@@ -159,15 +174,15 @@ internal class LocalPlayer(
         outputSize = ""
     }
 
-    /** 用每类轨道的实际 ID 选轨，文件中的排列次序不等同于轨道编号。 */
-    fun refreshTracks() {
+    /** 仅在装载文件或轨道增减时重建快照，打开菜单不再遍历内核。 */
+    private fun refreshTracks() {
         if (closed || !loaded) {
             return
         }
         val textTracks = mutableListOf<PlaybackTrack>()
         val soundTracks = mutableListOf<PlaybackTrack>()
-        val count = engine.getPropertyInt("track-list/count") ?: 0
-        for (index in 0 until count) {
+        trackCount = engine.getPropertyInt("track-list/count") ?: 0
+        for (index in 0 until trackCount) {
             val path = "track-list/$index"
             val target = when (engine.getPropertyString("$path/type")) {
                 "sub" -> textTracks
@@ -231,7 +246,6 @@ internal class LocalPlayer(
         if (closed || closing || !loaded) {
             return false
         }
-        refreshTracks()
         val before = subtitles.map { it.id }.toSet()
         engine.command(arrayOf("sub-add", file.absolutePath, "select", label, "und"))
         refreshTracks()
@@ -241,12 +255,54 @@ internal class LocalPlayer(
             refreshTracks()
         }
         onlineTrack = added.id
+        adjustSubtitles(offset = 0)
         history.edit {
             putString("online-label:$uri", label)
             putString("sid:$uri", "online")
             putString("last-sid:$uri", "online")
         }
         return true
+    }
+
+    /** 字号和高度跨片保留，时间偏移按十分之一秒调整，仅对当前字幕生效。 */
+    fun adjustSubtitles(size: Int = subtitleSize, raise: Int = subtitleRaise, offset: Int = subtitleOffset) {
+        if (closed || closing || !loaded) {
+            return
+        }
+        if (size != subtitleSize) {
+            engine.setPropertyDouble("sub-scale", size.coerceIn(60, 180) / 100.0)
+            subtitleSize = engine.getPropertyDouble("sub-scale")?.let { (it * 100).roundToInt() } ?: subtitleSize
+            history.edit { putInt("subtitle-size", subtitleSize) }
+        }
+        if (raise != subtitleRaise) {
+            engine.setPropertyString("sub-pos", (100 - raise.coerceIn(0, 40)).toString())
+            subtitleRaise = engine.getPropertyDouble("sub-pos")?.let { 100 - it.roundToInt() } ?: subtitleRaise
+            history.edit { putInt("subtitle-raise", subtitleRaise) }
+        }
+        if (offset != subtitleOffset) {
+            engine.setPropertyDouble("sub-delay", offset.coerceIn(-300, 300) / 10.0)
+            subtitleOffset = engine.getPropertyDouble("sub-delay")?.let { (it * 10).roundToInt() } ?: subtitleOffset
+        }
+    }
+
+    /** 只回读本次切换的轨道 ID，遇到自动选择或未知编号时再核对整份轨道表。 */
+    private fun refreshSelection(isAudio: Boolean) {
+        val value = engine.getPropertyString(if (isAudio) { "aid" } else { "sid" })
+        val id = value?.toIntOrNull()
+        val tracks = if (isAudio) { audio } else { subtitles }
+        if (value != "no" && tracks.none { it.id == id }) {
+            refreshTracks()
+            return
+        }
+        val updated = tracks.map { track ->
+            val selected = track.id == id
+            if (track.selected == selected) { track } else { track.copy(selected = selected) }
+        }
+        if (isAudio) {
+            audio = updated
+        } else {
+            subtitles = updated
+        }
     }
 
     /** 关闭字幕不会禁用音轨；选轨后以播放器回读状态为准。 */
@@ -264,7 +320,7 @@ internal class LocalPlayer(
         }
         val previous = if (isAudio) { null } else { subtitles.firstOrNull { it.selected } }
         engine.setPropertyString(property, id?.toString() ?: "no")
-        refreshTracks()
+        refreshSelection(isAudio)
         val tracks = if (isAudio) { audio } else { subtitles }
         val selected = tracks.firstOrNull { it.selected }
         if (selected?.id != id) {
@@ -275,6 +331,9 @@ internal class LocalPlayer(
             last == null -> null
             !isAudio && last.id == onlineTrack -> "online"
             else -> last.identity
+        }
+        if (!isAudio && selected != null && selected != previous && identity != history.getString("last-sid:$uri", null)) {
+            adjustSubtitles(offset = 0)
         }
         history.edit {
             putString("$property:$uri", if (selected == null) { "off" } else { identity })
@@ -310,6 +369,10 @@ internal class LocalPlayer(
         }
         audio.singleOrNull { it.identity == sound }?.let {
             engine.setPropertyString("aid", it.id.toString())
+            refreshSelection(true)
+        }
+        if (text == null) {
+            return
         }
         when (text) {
             "off" -> engine.setPropertyString("sid", "no")
@@ -318,7 +381,7 @@ internal class LocalPlayer(
                 engine.setPropertyString("sid", it.id.toString())
             }
         }
-        refreshTracks()
+        refreshSelection(false)
     }
 
     /** 倍速仅应用于当前播放器，长按结束时可恢复之前的选择。 */
@@ -411,6 +474,7 @@ internal class LocalPlayer(
     override fun eventEndFile(reason: Int, error: Int) {
         main.post {
             if (!closed) {
+                playbackAudio.release()
                 main.removeCallbacks(seekTimeout)
                 val verified = loaded && confirmed && duration > 0
                 if (stream?.interrupted == true) {
@@ -462,6 +526,11 @@ internal class LocalPlayer(
             }
             val number = value.toInt()
             when (property) {
+                "track-list/count" -> {
+                    if (loaded && number != trackCount) {
+                        refreshTracks()
+                    }
+                }
                 "dwidth" -> {
                     videoWidth = number
                     updateAspect()
@@ -566,13 +635,21 @@ internal class LocalPlayer(
         }
         engine.setPropertyBoolean("pause", true)
         paused = true
+        playbackAudio.release()
         updateClock()
         savePosition()
     }
 
     /** 切换播放状态；完播后从头重播，不继承初次加载的断点。 */
     fun toggle() {
-        if (closed) {
+        if (closed || closing) {
+            return
+        }
+        if (!completed && !paused && loaded) {
+            pause()
+            return
+        }
+        if (!playbackAudio.acquire()) {
             return
         }
         if (completed) {
@@ -582,10 +659,6 @@ internal class LocalPlayer(
             seekTarget = 0
             engine.setPropertyString("start", "0")
             loadFile()
-        }
-        if (!paused && loaded) {
-            pause()
-            return
         }
         engine.setPropertyBoolean("pause", false)
         paused = false
@@ -646,6 +719,7 @@ internal class LocalPlayer(
     /** 销毁页面时不等待跳转；移除所有待执行回调后再异步解绑输出。 */
     private fun releaseNow(detached: () -> Unit) {
         deferredRelease = null
+        playbackAudio.release()
         savePosition()
         closed = true
         closing = true

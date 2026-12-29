@@ -201,6 +201,8 @@ internal class SubtitleSession(
         private set
     var editing by mutableStateOf(false)
         private set
+    var tuning by mutableStateOf(false)
+    val nested get() = searching || tuning
     val searching get() = browsing || editing
     var results by mutableStateOf<List<SubtitleMatch>?>(null)
         private set
@@ -244,6 +246,7 @@ internal class SubtitleSession(
     /** 返回优先丢弃草稿，取消加载只回到结果，退出搜索才恢复选轨。 */
     fun back() {
         when {
+            tuning -> tuning = false
             editing -> editing = false
             applying != null && pending != null -> {
                 pending?.cancel()
@@ -256,6 +259,7 @@ internal class SubtitleSession(
 
     /** 退回当前影片的轨道，已经返回的结果可再次展开。 */
     fun leave() {
+        tuning = false
         pending?.cancel()
         pending = null
         applying = null

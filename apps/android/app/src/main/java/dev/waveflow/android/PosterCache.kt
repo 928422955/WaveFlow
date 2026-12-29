@@ -21,6 +21,7 @@ private const val MAX_POSTER_BYTES = 4L * 1024 * 1024
 internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) {
     private val directory = File(cacheDir, "shelf-art")
     private val diskLock = Any()
+    private var storedBytes: Long? = null
     @Volatile private var generation = 0L
     private val slots = List(3) { Mutex() }
     private val images = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
@@ -41,6 +42,8 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
             }
             try {
                 directory.mkdirs()
+                val before = storedBytes ?: diskBytes()
+                val previous = file.length()
                 val part = File.createTempFile("cover-", ".tmp", directory)
                 try {
                     part.writeBytes(data)
@@ -50,19 +53,21 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
                 } finally {
                     part.delete()
                 }
-                val files = directory.listFiles().orEmpty()
-                var size = files.sumOf { it.length() }
+                var size = before - previous + data.size
                 if (size > DISK_LIMIT) {
+                    val files = directory.listFiles().orEmpty()
+                    size = files.sumOf { it.length() }
                     for (old in files.sortedBy { it.lastModified() }) {
+                        if (size <= DISK_LIMIT * 3 / 4) {
+                            break
+                        }
                         val bytes = old.length()
                         if (old.delete()) {
                             size -= bytes
                         }
-                        if (size <= DISK_LIMIT * 3 / 4) {
-                            break
-                        }
                     }
                 }
+                storedBytes = size
             } catch (_: IOException) {
                 return
             }
@@ -72,6 +77,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
     /** 删除账号或清理缓存时只移除对应的在线图片。 */
     fun removeAccount(account: String? = null): Long = synchronized(diskLock) {
         generation++
+        storedBytes = null
         var removed = 0L
         for (file in directory.listFiles().orEmpty()) {
             if (account == null || file.name.startsWith("$account-")) {

@@ -114,7 +114,7 @@ class LiveOriginalTest {
                 downloader.discard(id)
             }
             history.edit { remove(uri.toString()) }
-            screen.runOnIdle { app.refresh() }
+            runBlocking { app.refresh() }
         }
         assertTrue(!file.exists() && !File(file.parentFile, "$id.part").exists())
         instrumentation.sendStatus(0, Bundle().apply {

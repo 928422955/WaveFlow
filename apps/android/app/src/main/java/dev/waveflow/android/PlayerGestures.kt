@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Window
 import androidx.compose.animation.AnimatedVisibility
@@ -54,6 +55,9 @@ private enum class Axis { TIME, LIGHT, SOUND }
 
 internal class PlayerControls {
     var visible by mutableStateOf(true)
+    var locked by mutableStateOf(false)
+    private var lastSkipAt = 0L
+    private var skipped = 0
     var interaction by mutableIntStateOf(0)
     var scrubbing by mutableStateOf(false)
         private set
@@ -67,6 +71,26 @@ internal class PlayerControls {
     var hint by mutableStateOf("")
     var mirrored by mutableStateOf(false)
     var symbol by mutableIntStateOf(R.drawable.ic_play)
+
+    /** 连续同向跳转按实际可跳秒数累加，反向或拖动后重新计算。 */
+    fun skip(player: LocalPlayer, step: Int) {
+        if (!player.ready || player.completed || player.duration <= 0) {
+            return
+        }
+        val start = player.displaySeconds
+        val target = (start + step).coerceIn(0, player.duration)
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSkipAt > 750L || skipped * step <= 0 || hint.isEmpty() || symbol != R.drawable.ic_replay10) {
+            skipped = 0
+        }
+        skipped += target - start
+        lastSkipAt = now
+        if (start != target) {
+            player.seek(target)
+        }
+        val sign = if (step > 0) { "+" } else { "−" }
+        feedback(R.drawable.ic_replay10, sign + clock(abs(skipped)), forward = step > 0)
+    }
 
     /** 反馈只延续到本次交互结束，不会永久阻挡字幕。 */
     fun feedback(icon: Int, message: String, forward: Boolean = false) {
@@ -127,6 +151,9 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
             }
         }
     }
+    if (controls.locked) {
+        return
+    }
     Box(
         Modifier.fillMaxSize().semantics {
             contentDescription = toggle
@@ -150,11 +177,7 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
                         controls.visible = player.paused
                         return@detectTapGestures
                     }
-                    if (player.ready && !player.completed && player.duration > 0) {
-                        val target = (player.displaySeconds + skip).coerceIn(0, player.duration)
-                        player.seek(target)
-                        controls.feedback(R.drawable.ic_replay10, clock(target), forward = skip > 0)
-                    }
+                    controls.skip(player, skip)
                 },
                 onLongPress = {
                     if (player.ready && !player.paused && !player.completed) {
@@ -246,7 +269,7 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
     val active = controls.dragging || controls.holding
     val message = controls.hint
     var last by remember { mutableStateOf("") }
-    LaunchedEffect(message, active) {
+    LaunchedEffect(message, active, controls.interaction) {
         if (message.isNotEmpty()) {
             last = message
             if (!active) {

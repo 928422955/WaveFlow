@@ -151,7 +151,7 @@ internal fun LazyListScope.onlineShelves(
     val movies = catalog.section("Movie")
     val shows = catalog.section("Series")
     val featured = resume.ifEmpty { (movies + shows).sortedByDescending { it.item.date } }.take(6)
-    if (featured.isEmpty() && !localResume && (source.listingServers || catalog.feeds.any { it.loading })) {
+    if (featured.isEmpty() && !localResume && (source.restoring || source.listingServers || catalog.feeds.any { it.loading })) {
         item("catalog-loading") {
             Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).aspectRatio(1.12f).clip(RoundedCornerShape(24.dp)).background(Panel))
         }

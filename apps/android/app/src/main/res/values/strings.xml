@@ -39,6 +39,18 @@
     <string name="sub_toggle">Show subtitles</string>
     <string name="sub_hide">Hide subtitles</string>
     <string name="caption_edit">Edit title</string>
+    <string name="caption_tune">Adjust subtitles</string>
+    <string name="caption_size">Size</string>
+    <string name="caption_raise">Raise</string>
+    <string name="caption_delay">Timing</string>
+    <string name="caption_seconds">%1$s s</string>
+    <string name="caption_reset">Reset</string>
+    <string name="caption_ahead">%1$s s earlier</string>
+    <string name="caption_later">%1$s s later</string>
+    <string name="caption_earlier">Earlier</string>
+    <string name="caption_after">Later</string>
+    <string name="caption_less">Decrease %1$s</string>
+    <string name="caption_more">Increase %1$s</string>
     <string name="no_audio">No audio tracks</string>
     <string name="forward">Forward 10 seconds</string>
     <string name="rewind">Back 10 seconds</string>
@@ -47,6 +59,8 @@
     <string name="track_number">Track %1$d</string>
     <string name="dismiss">Close</string>
     <string name="toggle_controls">Show or hide controls</string>
+    <string name="lock_controls">Lock playback controls</string>
+    <string name="unlock_controls">Unlock playback controls</string>
     <string name="fn_title">FN Media</string>
     <string name="server_address">Server URL</string>
     <string name="username">Username</string>

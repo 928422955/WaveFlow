@@ -100,7 +100,7 @@ class MainActivity : ComponentActivity() {
                         videos, failed, opening && !startingPlayer, source,
                         playVideo = ::open,
                         onStream = ::stream,
-                        onFavorite = ::favorite,
+                        onFavorite = app::favorite,
                         onRemove = ::forget,
                         onAdd = { picker.launch(arrayOf("video/*")) },
                     )
@@ -266,12 +266,6 @@ class MainActivity : ComponentActivity() {
                 opening = false
             }
         }
-    }
-
-    /** 立即同步首页与详情中的收藏标记。 */
-    private fun favorite(video: Video) {
-        library.favorite(video)
-        app.refresh()
     }
 
     /** 移除索引后刷新片库，不删除用户视频。 */

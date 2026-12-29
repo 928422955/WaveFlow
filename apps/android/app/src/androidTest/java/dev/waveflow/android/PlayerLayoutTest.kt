@@ -2,7 +2,12 @@ package dev.waveflow.android
 
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.view.FrameMetrics
+import android.view.Window
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.isDisplayed
@@ -12,14 +17,15 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
-import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import java.io.File
 import java.util.UUID
+import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -44,13 +50,61 @@ class PlayerLayoutTest {
         }
     }
 
+    /** 仅显式采样时运行，分开统计同步点击处理和整轮开合的窗口帧，不计测试框架找节点耗时。 */
+    private fun measureCaptions(activity: MainActivity) {
+        val button = screen.onNodeWithContentDescription(activity.getString(R.string.tracks))
+        val scrim = screen.onNodeWithTag("sheet-scrim")
+        val clicks = mutableListOf<Long>()
+        val frames = mutableListOf<Long>()
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+            val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+            if (duration > 0 && metrics.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
+                frames.add(duration)
+            }
+        }
+        screen.runOnIdle {
+            activity.window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
+        }
+        try {
+            repeat(12) { index ->
+                button.performSemanticsAction(SemanticsActions.OnClick) { click ->
+                    val elapsed = measureNanoTime { check(click()) }
+                    if (index >= 2) {
+                        clicks.add(elapsed)
+                    }
+                }
+                screen.waitUntil(5000) { screen.onNodeWithTag("subtitle-toggle").isDisplayed() }
+                screen.waitForIdle()
+                scrim.performSemanticsAction(SemanticsActions.OnClick)
+                screen.waitUntil(5000) { button.isDisplayed() && !scrim.isDisplayed() }
+                screen.waitForIdle()
+                if (index == 1) {
+                    screen.runOnIdle { frames.clear() }
+                }
+            }
+        } finally {
+            screen.runOnUiThread { activity.window.removeOnFrameMetricsAvailableListener(listener) }
+        }
+        val ordered = screen.runOnIdle { frames.sorted() }
+        assertTrue(ordered.isNotEmpty())
+        val report = "CC callbacks (us): ${clicks.map { it / 1000 }}; " +
+            "window frames=${ordered.size}, p50=${ordered[ordered.size / 2] / 1000}us, " +
+            "p95=${ordered[(ordered.size - 1) * 95 / 100] / 1000}us"
+        InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", report) })
+    }
+
     /** 只使用一分钟样片，核验全幅遮罩、底栏边距、旋转、暂停保持及退出。 */
     @Test
     fun rotateAndReturn() {
         assumeTrue(args.getString("playerLayout") == "true")
         val activity = activity()
         val clip = File(activity.cacheDir, "layout-" + UUID.randomUUID() + ".mp4")
-        val fixture = if (external) { "/data/local/tmp/waveflow-layout-test.mp4" } else { "/sdcard/Download/WaveFlow-fixture.mp4" }
+        val sample = args.getString("frameSample") == "true" && !external
+        val fixture = when {
+            external -> "/data/local/tmp/waveflow-layout-test.mp4"
+            sample -> "/sdcard/Download/WaveFlow-ManyTracks.mkv"
+            else -> "/sdcard/Download/WaveFlow-fixture.mp4"
+        }
         val input = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("cat $fixture")
         ParcelFileDescriptor.AutoCloseInputStream(input).use { stream ->
             clip.outputStream().use { output -> stream.copyTo(output) }
@@ -72,6 +126,11 @@ class PlayerLayoutTest {
             }
             screen.waitUntil(12_000) { player.ready }
             screen.runOnIdle { player.pause() }
+            if (sample) {
+                assertEquals(32, player.subtitles.size)
+                measureCaptions(activity)
+                return
+            }
             val landscape = activity.getString(R.string.player_landscape)
             val portrait = activity.getString(R.string.player_portrait)
             val density = activity.resources.displayMetrics.density
@@ -107,6 +166,7 @@ class PlayerLayoutTest {
                     }
                     field.top >= 0f && field.height >= 48 * density - 1 && field.bottom <= window.height - keyboard
                 }
+                screen.waitForIdle()
                 screen.onNodeWithContentDescription(activity.getString(R.string.cancel)).performClick()
                 screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-action").isDisplayed() }
                 screen.onNodeWithContentDescription(activity.getString(R.string.dismiss))

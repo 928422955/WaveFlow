@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.core.content.edit
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,7 +73,7 @@ internal class MediaSource(
     private val app: WaveFlowApp,
     private val scope: CoroutineScope,
     private val library: VideoLibrary,
-    private val refresh: () -> Unit,
+    private val refresh: suspend () -> Unit,
 ) {
     private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
     private val accounts = SavedServers(app)
@@ -526,11 +527,21 @@ internal class MediaSource(
         }
     }
 
-    /** 首页从原账号查找已下载的同一作品，找不到才允许询问蜂窝流量。 */
-    fun homeCopy(title: HomeTitle): Video? {
-        val identity = title.feed.connection?.downloadScope() ?: return null
-        return app.videos.firstOrNull { library.copyKey(it, identity)?.item == title.entry.key }
+    private val homeCopies by derivedStateOf {
+        val downloaded = app.videos.filter(Video::downloaded)
+        catalog.feeds.associateWith { feed ->
+            val identity = feed.owner ?: return@associateWith emptyMap()
+            buildMap {
+                for (video in downloaded) {
+                    val key = library.copyKey(video, identity) ?: continue
+                    putIfAbsent(key.item, video)
+                }
+            }
+        }
     }
+
+    /** 每个账号仅核对一次本机副本，多个版本仍优先最近入库的文件。 */
+    fun homeCopy(title: HomeTitle): Video? = homeCopies[title.feed]?.get(title.entry.key)
 
     /** 续播直接解析同一来源的版本，优先使用有进度的原片，不切换目录或中断下载。 */
     fun playHome(title: HomeTitle, approved: Network?, online: (OnlineMovie) -> Unit) {

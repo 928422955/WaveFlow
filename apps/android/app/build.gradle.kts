@@ -26,6 +26,15 @@ val buildBridge = tasks.register<NativeGenerator>("buildBridge") {
         "-o", destination.get().asFile, "build", "--locked", "--lib",
     )
 }
+val buildOptimizedBridge = tasks.register<NativeGenerator>("buildOptimizedBridge") {
+    workingDir(nativeDir)
+    inputs.files(nativeInputs)
+    destination.set(bridge.map { it.dir("releaseJniLibs") })
+    commandLine(
+        "cargo", "ndk", "--platform", "29", "-t", "x86_64", "-t", "arm64-v8a",
+        "-o", destination.get().asFile, "build", "--locked", "--lib", "--release",
+    )
+}
 val generateBindings = tasks.register<NativeGenerator>("generateBindings") {
     dependsOn(buildBridge)
     workingDir(nativeDir)
@@ -60,6 +69,9 @@ android {
         }
         release {
             ndk.abiFilters += "arm64-v8a"
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         create("preview") {
             initWith(getByName("release"))
@@ -94,7 +106,8 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("preview
 }
 
 androidComponents.onVariants { variant ->
-    variant.sources.jniLibs?.addGeneratedSourceDirectory(buildBridge, NativeGenerator::destination)
+    val nativeBuild = if (variant.buildType == "debug") { buildBridge } else { buildOptimizedBridge }
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(nativeBuild, NativeGenerator::destination)
     variant.sources.kotlin?.addGeneratedSourceDirectory(generateBindings, NativeGenerator::destination)
 }
 

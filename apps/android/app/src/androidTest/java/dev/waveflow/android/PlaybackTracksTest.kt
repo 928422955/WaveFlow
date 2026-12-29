@@ -17,6 +17,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
@@ -56,6 +57,14 @@ class PlaybackTracksTest {
     /** 暂停后双击、横滑都应只改变时钟，不自动恢复播放；切换倍速不丢失选轨入口。 */
     private fun verifyGestures(id: String) {
         screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNodeWithContentDescription(app.getString(R.string.lock_controls)).performClick()
+        screen.onNodeWithTag("locked-surface").performTouchInput {
+            doubleClick(Offset(width * 0.8f, centerY))
+            swipe(center, Offset(width * 0.9f, centerY), 250)
+        }
+        assertTrue(app.library.videos().single { it.uri.lastPathSegment == id }.position < 10)
+        screen.runOnUiThread { screen.activity.onBackPressedDispatcher.onBackPressed() }
+        screen.onNodeWithContentDescription(app.getString(R.string.unlock_controls)).performClick()
         screen.onNodeWithContentDescription(app.getString(R.string.pause)).performClick()
         val surface = screen.onNodeWithContentDescription(app.getString(R.string.toggle_controls))
         val timeline = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
@@ -96,6 +105,7 @@ class PlaybackTracksTest {
             app.library.videos().single { it.uri.lastPathSegment == id }.position == 0
         }
         screen.onNodeWithContentDescription(app.getString(R.string.forward)).performTouchInput { doubleClick() }
+        screen.onNodeWithText("+00:20").assertExists()
         screen.waitUntil(5000) {
             app.library.videos().single { it.uri.lastPathSegment == id }.position == 20
         }
@@ -135,12 +145,26 @@ class PlaybackTracksTest {
             }
             assertTrue(file.length() > 0)
             runBlocking { app.library.downloaded(file, task) }
-            screen.runOnIdle { app.refresh() }
+            runBlocking { app.refresh() }
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(title).performClick()
             openTracks()
             verifyGestures(id)
             screen.onNodeWithText("Chinese", substring = true).performClick().assertIsSelected()
+            screen.onNodeWithContentDescription(app.getString(R.string.caption_tune)).performClick()
+            val size = app.getString(R.string.caption_size)
+            val raise = app.getString(R.string.caption_raise)
+            screen.onNodeWithText(app.getString(R.string.caption_reset)).performClick()
+            screen.onNodeWithContentDescription(app.getString(R.string.caption_more, size)).performClick()
+            screen.onNodeWithText("110%").assertExists()
+            screen.onNodeWithContentDescription(app.getString(R.string.caption_more, raise)).performClick()
+            screen.onNodeWithText("2%").assertExists()
+            screen.onNodeWithContentDescription(app.getString(R.string.caption_after)).performClick()
+            screen.onNodeWithText(app.getString(R.string.caption_later, "0.1")).assertExists()
+            screen.onNodeWithText(app.getString(R.string.caption_reset)).performClick()
+            screen.onNodeWithText("100%").assertExists()
+            screen.onNodeWithText("0%").assertExists()
+            screen.onNodeWithContentDescription(app.getString(R.string.caption_hide)).performClick()
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").performClick().assertIsSelected()
             leavePlayer()

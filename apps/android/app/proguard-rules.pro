@@ -1,0 +1,9 @@
+-keep class com.sun.jna.** { *; }
+-keep class uniffi.waveflow_mobile.** extends com.sun.jna.Structure { *; }
+-keep class uniffi.waveflow_mobile.*UniffiLib { *; }
+-keep interface uniffi.waveflow_mobile.** extends com.sun.jna.Callback { *; }
+-keep class dev.jdtech.mpv.** { *; }
+-dontwarn java.awt.Component
+-dontwarn java.awt.GraphicsEnvironment
+-dontwarn java.awt.HeadlessException
+-dontwarn java.awt.Window

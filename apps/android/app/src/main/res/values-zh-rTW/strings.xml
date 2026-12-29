@@ -39,6 +39,18 @@
     <string name="sub_toggle">顯示字幕</string>
     <string name="sub_hide">隱藏字幕</string>
     <string name="caption_edit">修改片名</string>
+    <string name="caption_tune">字幕調整</string>
+    <string name="caption_size">字級</string>
+    <string name="caption_raise">上移</string>
+    <string name="caption_delay">同步</string>
+    <string name="caption_seconds">%1$s 秒</string>
+    <string name="caption_reset">重設</string>
+    <string name="caption_ahead">提前 %1$s 秒</string>
+    <string name="caption_later">延後 %1$s 秒</string>
+    <string name="caption_earlier">提前</string>
+    <string name="caption_after">延後</string>
+    <string name="caption_less">減小%1$s</string>
+    <string name="caption_more">增大%1$s</string>
     <string name="no_audio">沒有音軌</string>
     <string name="forward">快轉 10 秒</string>
     <string name="rewind">倒轉 10 秒</string>
@@ -47,6 +59,8 @@
     <string name="track_number">軌道 %1$d</string>
     <string name="dismiss">關閉</string>
     <string name="toggle_controls">顯示或隱藏控制列</string>
+    <string name="lock_controls">鎖定播放控制</string>
+    <string name="unlock_controls">解除鎖定</string>
     <string name="fn_title">飛牛影視</string>
     <string name="server_address">服務位址</string>
     <string name="username">帳號</string>

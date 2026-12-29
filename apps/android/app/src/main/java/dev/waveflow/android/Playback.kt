@@ -114,6 +114,7 @@ internal fun Playback(
     val controls = remember { PlayerControls() }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
     var lastPanel by remember { mutableStateOf(PlayerPanel.TRACKS) }
+    var visitedTracks by remember { mutableStateOf(false) }
     val close = {
         panel = null
         controls.visible = true
@@ -126,6 +127,9 @@ internal fun Playback(
         close()
     }
     val openPanel: (PlayerPanel) -> Unit = {
+        if (it == PlayerPanel.TRACKS) {
+            visitedTracks = true
+        }
         lastPanel = it
         panel = it
         controls.interaction++
@@ -134,20 +138,24 @@ internal fun Playback(
         if (initialTracks) {
             snapshotFlow { player.ready || player.failed }.first { it }
             if (player.ready && !player.failed) {
-                player.refreshTracks()
                 openPanel(PlayerPanel.TRACKS)
             }
         }
     }
     BackHandler {
         when {
+            controls.locked -> {
+                controls.visible = true
+                controls.interaction++
+            }
             panel == null -> back()
-            captions.searching -> captions.back()
+            captions.nested -> captions.back()
             else -> dismiss()
         }
     }
     LaunchedEffect(player.paused, player.completed, player.failed) {
         if (player.paused || player.completed || player.failed) {
+            controls.locked = false
             controls.visible = true
         }
         if (player.completed || player.failed) {
@@ -183,7 +191,7 @@ internal fun Playback(
             val message = if (player.online) { R.string.stream_stopped } else { R.string.cannot_open }
             Text(stringResource(message), Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
         }
-        val shown = panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
+        val shown = !controls.locked && panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val portrait = maxHeight > maxWidth
             val landscape = maxWidth > maxHeight
@@ -273,19 +281,38 @@ internal fun Playback(
                 else -> 0.dp
             }
             SeekPreview(player, controls, Modifier.align(Alignment.Center).offset(y = previewOffset))
+            if (controls.locked) {
+                Box(Modifier.fillMaxSize().testTag("locked-surface").clickable(
+                    interactionSource = null, indication = null,
+                ) {
+                    controls.visible = !controls.visible
+                    controls.interaction++
+                })
+                AnimatedVisibility(
+                    visible = controls.visible,
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = side - 12.dp),
+                    enter = fadeIn(tween(120)), exit = fadeOut(tween(120)),
+                ) {
+                    RoundIcon(R.drawable.ic_locked, R.string.unlock_controls) {
+                        controls.locked = false
+                        controls.visible = true
+                        controls.interaction++
+                    }
+                }
+            }
             val sheet = panel
-            if (portrait && sheet != null) {
-                val label = when (sheet) {
+            if (portrait && (sheet != null || (visitedTracks && lastPanel == PlayerPanel.TRACKS))) {
+                val label = when (lastPanel) {
                     PlayerPanel.TRACKS -> R.string.tracks
                     PlayerPanel.INFO -> R.string.media_info
                 }
                 GestureSheet(
-                    label = stringResource(label), dismiss = dismiss, background = Panel,
-                    previous = if (captions.searching) { captions::back } else { null },
+                    label = stringResource(label), visible = sheet != null, dismiss = dismiss, background = Panel,
+                    previous = if (captions.nested) { captions::back } else { null },
                 ) {
                     val frame = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
-                    when (sheet) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame.imePadding(), null, captions)
+                    when (lastPanel) {
+                        PlayerPanel.TRACKS -> TrackPicker(player, frame.imePadding(), null, captions, sheet != null)
                         PlayerPanel.INFO -> MediaInfo(player, frame, null)
                     }
                 }
@@ -339,7 +366,7 @@ private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolea
     val idle = controls.visible && !menu && !controls.dragging && !controls.holding && !controls.scrubbing
     LaunchedEffect(running, idle, controls.interaction) {
         if (running && idle) {
-            delay(3600)
+            delay(if (controls.locked) { 2000L } else { 3600L })
             controls.visible = false
         }
     }
@@ -356,6 +383,16 @@ private fun PlayerHeader(
         }
         Text(title, Modifier.weight(1f).padding(start = 6.dp, end = 12.dp), color = Color.White,
             fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (player.ready && !player.paused && !player.completed) {
+            IconButton(onClick = {
+                controls.locked = true
+                controls.visible = true
+                controls.hint = ""
+                controls.interaction++
+            }) {
+                Icon(painterResource(R.drawable.ic_unlocked), stringResource(R.string.lock_controls), Modifier.size(22.dp), Color.White)
+            }
+        }
         IconButton(onClick = { player.toggleCrop(); controls.interaction++ }, enabled = player.ready) {
             val fit = if (player.cropped) { R.string.fit } else { R.string.fill }
             Icon(painterResource(R.drawable.ic_aspect), stringResource(fit), Modifier.size(24.dp),
@@ -384,8 +421,7 @@ private fun SkipButton(player: LocalPlayer, forward: Boolean, controls: PlayerCo
         }.background(Color.Black.copy(alpha = 0.22f), CircleShape),
         onClick = {
             val distance = if (forward) { 10 } else { -10 }
-            player.seek(player.displaySeconds + distance)
-            controls.interaction++
+            controls.skip(player, distance)
         },
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -567,14 +603,13 @@ private fun CaptionButton(player: LocalPlayer, controls: PlayerControls, open: (
             }
         }.combinedClickable(
             enabled = enabled, role = Role.Button,
-            onClick = { player.refreshTracks(); open() },
+            onClick = open,
             onLongClickLabel = stringResource(when {
                 player.subtitles.isEmpty() -> R.string.tracks
                 player.subtitlesEnabled -> R.string.sub_hide
                 else -> R.string.sub_toggle
             }),
             onLongClick = {
-                player.refreshTracks()
                 if (player.subtitles.isEmpty()) {
                     open()
                 } else {
@@ -637,14 +672,18 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 
 /** 面板直接读取当前文件轨道，音轨与字幕的相同编号互不影响。 */
 @Composable
-private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession) {
-    var sound by remember { mutableStateOf(false) }
+private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession, visible: Boolean = true) {
+    var sound by remember(visible) { mutableStateOf(false) }
     val tracks = if (sound) {
         player.audio
     } else {
         player.subtitles
     }
     Column(modifier.animateContentSize(tween(170))) {
+        if (captions.tuning) {
+            SubtitleTuning(player, captions::back)
+            return@Column
+        }
         if (captions.searching) {
             SubtitlePicker(captions) {}
             return@Column
@@ -668,6 +707,12 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                 }
             }
             if (!sound && tracks.isNotEmpty()) {
+                if (player.subtitlesEnabled) {
+                    IconButton(onClick = { captions.tuning = true }) {
+                        Icon(painterResource(R.drawable.ic_tune), stringResource(R.string.caption_tune),
+                            Modifier.size(21.dp), Color.White)
+                    }
+                }
                 val label = stringResource(R.string.sub_toggle)
                 Switch(
                     checked = player.subtitlesEnabled,
@@ -681,7 +726,7 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             }
         }
         val choices: @Composable () -> Unit = {
-            LazyColumn(Modifier.padding(top = 8.dp)) {
+            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp)) {
                 if (sound && tracks.isEmpty()) {
                     item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
                 }

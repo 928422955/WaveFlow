@@ -231,7 +231,7 @@ class ProviderTest {
                     assertEquals(type.mediaServer, app.source.canFetchCaptions(copy))
                 } finally {
                     runBlocking { app.library.forget(copy) }
-                    screen.runOnIdle { app.refresh() }
+                    runBlocking { app.refresh() }
                 }
                 screen.runOnIdle { app.source.disconnect() }
                 screen.activityRule.scenario.recreate()

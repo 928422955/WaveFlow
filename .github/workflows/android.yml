@@ -84,6 +84,13 @@ jobs:
               done
             done
           done
+      - name: Archive Android retrace mapping
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-mapping-${{ steps.version.outputs.code }}
+          path: apps/android/app/build/outputs/mapping/preview/mapping.txt
+          retention-days: 30
+          if-no-files-found: error
       - name: Upload debug build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

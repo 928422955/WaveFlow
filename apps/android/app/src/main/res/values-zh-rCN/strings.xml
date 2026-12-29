@@ -39,6 +39,18 @@
     <string name="sub_toggle">显示字幕</string>
     <string name="sub_hide">隐藏字幕</string>
     <string name="caption_edit">修改片名</string>
+    <string name="caption_tune">字幕调整</string>
+    <string name="caption_size">字号</string>
+    <string name="caption_raise">上移</string>
+    <string name="caption_delay">同步</string>
+    <string name="caption_seconds">%1$s 秒</string>
+    <string name="caption_reset">重置</string>
+    <string name="caption_ahead">提前 %1$s 秒</string>
+    <string name="caption_later">延后 %1$s 秒</string>
+    <string name="caption_earlier">提前</string>
+    <string name="caption_after">延后</string>
+    <string name="caption_less">减小%1$s</string>
+    <string name="caption_more">增大%1$s</string>
     <string name="no_audio">没有音轨</string>
     <string name="forward">快进 10 秒</string>
     <string name="rewind">后退 10 秒</string>
@@ -47,6 +59,8 @@
     <string name="track_number">轨道 %1$d</string>
     <string name="dismiss">关闭</string>
     <string name="toggle_controls">显示或隐藏控制栏</string>
+    <string name="lock_controls">锁定播放控件</string>
+    <string name="unlock_controls">解除锁定</string>
     <string name="fn_title">飞牛影视</string>
     <string name="server_address">服务地址</string>
     <string name="username">账号</string>

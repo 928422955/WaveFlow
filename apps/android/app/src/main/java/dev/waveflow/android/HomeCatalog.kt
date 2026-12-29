@@ -1,6 +1,7 @@
 package dev.waveflow.android
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -38,6 +39,8 @@ internal class ServerFeed(
 ) : Closeable {
     var connection: MediaLibrary? = null
         private set
+    var owner by mutableStateOf<String?>(null)
+        private set
     private var job: Job? = null
     var sections by mutableStateOf(emptyMap<String, List<HomeTitle>>())
         private set
@@ -62,6 +65,7 @@ internal class ServerFeed(
                 val saved = if (server != null && sections.isEmpty()) { async { cache.read(id) } } else { null }
                 val library = connection ?: temporary ?: accounts.restore(requireNotNull(server))
                 connection = library
+                owner = library.downloadScope()
                 val snapshot = saved?.await()
                 if (snapshot != null && snapshot.timestamp >= (server?.savedAt ?: Long.MAX_VALUE)) {
                     publish(snapshot.sections)
@@ -142,12 +146,12 @@ internal class ServerFeed(
     /** 封面不依赖当前浏览的账号，切换来源时仍使用原片的认证信息。 */
     suspend fun poster(entry: LibraryEntry, wide: Boolean): Bitmap? {
         val library = connection ?: return null
-        val owner = library.downloadScope()
+        val identity = owner ?: return null
         val account = server?.id
         if (wide && entry.backdropTag.isNotBlank()) {
-            posters.get(library, owner, entry.key, entry.backdropTag, wide = true, account = account)?.let { return it }
+            posters.get(library, identity, entry.key, entry.backdropTag, wide = true, account = account)?.let { return it }
         }
-        return posters.get(library, owner, entry.key, entry.coverTag, account = account)
+        return posters.get(library, identity, entry.key, entry.coverTag, account = account)
     }
 
     /** 只关闭片架自己恢复的会话，临时连接由浏览器管理。 */
@@ -157,6 +161,7 @@ internal class ServerFeed(
             connection?.close()
         }
         connection = null
+        owner = null
     }
 }
 
@@ -191,10 +196,16 @@ internal class HomeCatalog(
         }
     }
 
-    /** 不使用标题去重，避免同名电影或不同年份的重拍作品被覆盖。 */
-    fun section(type: String): List<HomeTitle> =
-        feeds.flatMap { it.sections[type].orEmpty() }.sortedByDescending { it.item.date }
-            .distinctBy { if (type == "Resume") { it.key } else { it.item.work ?: it.key } }
+    private val sections = listOf("Movie", "Series", "Resume").associateWith { type ->
+        derivedStateOf {
+            feeds.flatMap { it.sections[type].orEmpty() }.sortedByDescending { it.item.date }
+                .distinctBy { if (type == "Resume") { it.key } else { it.item.work ?: it.key } }
+        }
+    }
+    val searchable by derivedStateOf { sections.values.flatMap { it.value }.distinctBy(HomeTitle::key) }
+
+    /** 只在片架变动时重新排序和按作品去重，输入关键词时复用同一份索引。 */
+    fun section(type: String): List<HomeTitle> = sections[type]?.value.orEmpty()
 
     /** 失去网络或最后一个页面退出后释放各来源的会话。 */
     override fun close() {

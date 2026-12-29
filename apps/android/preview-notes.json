@@ -1,23 +1,23 @@
 {
   "zh": [
-    "首页先显示上次的续播和海报，再后台刷新。服务器可在「我的」或「＋」管理",
-    "电影详情新增全幅剧照和吸顶片名，可展开简介、查看演职人员，切换原片时同步显示对应音轨和字幕",
-    "播放控制栏避开挖孔和手势区，左上角返回，右下角切换横竖屏，画幅和媒体信息移到顶部",
-    "轻点 CC 选字幕，长按关闭或恢复上次的字幕。点「搜索字幕」直接查找，点铅笔修改片名",
-    "剧集详情新增横向分集预览、演职人员和下载选集，浏览其他集不改变续播位置"
+    "打开 CC 不再逐条读取音轨和字幕，反复展开时复用面板",
+    "字幕开启后可调字号、高度和同步时间，切换字幕会清除时间偏移",
+    "播放时点锁形图标防误触，连续快进或快退会显示累计时间",
+    "耳机断开即将外放或其他应用抢占音频时暂停播放",
+    "本机片库在后台加载，收藏、搜索和海报更新时减少重复读取"
   ],
   "zh-Hant": [
-    "首頁先顯示上次的續播和海報，再於背景更新。可從「我的」或「＋」管理伺服器",
-    "電影詳情新增全幅劇照，捲動時片名保留在頂端。可展開簡介、查看演職人員和不同版本的音軌與字幕",
-    "播放控制列避開相機開孔和手勢區，左上角返回，右下角切換橫直向，畫面比例和媒體資訊移到頂端",
-    "輕點 CC 選字幕，長按關閉或恢復上次的字幕。點「搜尋字幕」直接查找，點鉛筆修改片名",
-    "影集詳情新增橫向分集預覽、演職人員和下載選集，瀏覽其他集不改變續播位置"
+    "開啟 CC 不再逐條讀取音軌和字幕，重複展開時沿用面板",
+    "開啟字幕後可調字級、高度和同步時間，切換字幕會清除時間偏移",
+    "播放時點鎖頭防誤觸，連續快轉或倒轉會顯示累計時間",
+    "耳機斷開即將外放或其他應用程式取得音訊焦點時暫停播放",
+    "本機媒體庫在背景載入，收藏、搜尋和海報更新時減少重複讀取"
   ],
   "en": [
-    "Home shows saved titles and posters before refreshing. Manage servers from your profile or the + button.",
-    "Movie details now feature full-width art, a pinned title, cast, and audio and subtitles for each version.",
-    "Player controls avoid cutouts and gesture areas. Switch orientation at bottom right and adjust framing at the top.",
-    "Tap CC to pick or find subtitles. Hold to hide or restore the last track. Tap the pencil to edit the title.",
-    "Browse stills, cast and episode details. Preview or select downloads without changing what you resume."
+    "CC now opens from the current track list without querying every track again.",
+    "Adjust subtitle size, height and timing. Switching tracks resets the timing offset.",
+    "Lock controls during playback. Repeated skips show the total time skipped.",
+    "Playback pauses when headphones disconnect before speaker output or another app takes audio focus.",
+    "Local titles load in the background. Favorites, searches and posters reuse cached data."
   ]
 }

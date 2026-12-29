@@ -1,5 +1,7 @@
 package dev.waveflow.android
 
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.view.SurfaceView
@@ -163,15 +165,33 @@ class SubtitleSearchTest {
                 }
             }
             screen.waitUntil(12_000) { player.ready }
+            val manager = activity.getSystemService(AudioManager::class.java)
+            val interruption = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setOnAudioFocusChangeListener {}.build()
+            assertTrue(!player.paused)
+            try {
+                assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, manager.requestAudioFocus(interruption))
+                screen.waitUntil(5000) { player.paused }
+            } finally {
+                manager.abandonAudioFocusRequest(interruption)
+            }
+            screen.runOnIdle {
+                assertTrue(player.paused)
+                player.toggle()
+                assertTrue(!player.paused)
+            }
             val data = "1\n00:00:00,000 --> 00:00:50,000\nSample\n".toByteArray()
             val file = app.library.captions.store(uri, "srt", data)
             screen.runOnIdle {
                 assertTrue(player.applyCaption(file, "Sample caption"))
                 assertEquals("Sample caption", player.subtitles.single { it.selected }.name)
+                player.adjustSubtitles(offset = 2)
+                assertEquals(2, player.subtitleOffset)
             }
             val next = app.library.captions.store(uri, "srt", data)
             screen.runOnIdle {
                 assertTrue(player.applyCaption(next, "Second caption"))
+                assertEquals(0, player.subtitleOffset)
                 assertEquals("Second caption", player.subtitles.single().name)
                 assertTrue(player.subtitles.single().selected)
                 player.toggleSubtitles()
