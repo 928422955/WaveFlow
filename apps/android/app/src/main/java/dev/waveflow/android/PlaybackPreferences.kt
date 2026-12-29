@@ -62,6 +62,15 @@ internal class PlaybackPreferences(context: Context) {
     var sync by mutableStateOf(store.getBoolean("sync", false))
         private set
 
+    var autoplay by mutableStateOf(store.getBoolean("autoplay", false))
+        private set
+
+    /** 连播只在已确认的播放场景生效，不自动下载或越过缺集。 */
+    fun allowNext(enabled: Boolean) {
+        autoplay = enabled
+        store.edit { putBoolean("autoplay", enabled) }
+    }
+
     /** 只影响没有手动选择的影片。 */
     fun prefer(choice: CaptionLanguage) {
         language = choice
@@ -112,6 +121,7 @@ internal fun PlaybackSettings() {
     var choosing by remember { mutableStateOf(false) }
     Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
         SettingsRow(R.drawable.ic_cc, R.string.caption_preference, stringResource(settings.language.label)) { choosing = true }
+        PreferenceSwitch(R.string.allow_next, settings.autoplay, "autoplay", icon = R.drawable.ic_next, change = settings::allowNext)
         PreferenceSwitch(R.string.sync_automatic, settings.sync, "sync-auto", icon = R.drawable.ic_cloud, change = settings::allowSync)
     }
     if (choosing) {

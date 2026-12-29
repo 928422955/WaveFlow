@@ -29,7 +29,7 @@ import kotlin.math.abs
 
 /** 保持播放画面可见并即时生效；位图字幕仅提供时间调整。 */
 @Composable
-internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Boolean = false) {
+internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Boolean = false, align: () -> Unit = {}) {
     val selected = player.subtitles.firstOrNull { if (secondary) { it.id == player.secondaryId } else { it.selected } }
     val bitmap = selected?.codec in setOf("HDMV_PGS_SUBTITLE", "DVD_SUBTITLE", "DVB_SUBTITLE", "PGS", "VOBSUB")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -42,9 +42,8 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
                 player.adjustSecondary(90, 76)
                 return@TextButton
             }
-            if (bitmap) {
-                player.adjustSubtitles(offset = 0)
-            } else {
+            player.resetTiming()
+            if (!bitmap) {
                 player.adjustSubtitles(100, 0, 0)
             }
         }) {
@@ -75,6 +74,9 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
                 player.adjustSubtitles(raise = it)
             }
         }
+        if (!bitmap && player.activeCaption != null) {
+            TextButton(onClick = align) { Text(stringResource(R.string.alignment)) }
+        }
         val offset = player.subtitleOffset
         val time = String.format(LocalConfiguration.current.locales[0], "%.1f", abs(offset) / 10.0)
         val value = when {
@@ -82,7 +84,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
             offset > 0 -> stringResource(R.string.caption_later, time)
             else -> stringResource(R.string.caption_seconds, time)
         }
-        Adjustment(stringResource(R.string.caption_delay), value, offset, -300..300, 1,
+        Adjustment(stringResource(R.string.caption_delay), value, offset, -3000..3000, 1,
             stringResource(R.string.caption_earlier), stringResource(R.string.caption_after)) {
             player.adjustSubtitles(offset = it)
         }
@@ -91,7 +93,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
 
 /** 两侧步进按钮固定位置，触底禁用，数值变化时不挤动触控区。 */
 @Composable
-private fun Adjustment(
+internal fun Adjustment(
     label: String, value: String, current: Int, range: IntRange, step: Int,
     decrease: String = stringResource(R.string.caption_less, label),
     increase: String = stringResource(R.string.caption_more, label),

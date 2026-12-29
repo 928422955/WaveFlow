@@ -1,23 +1,23 @@
 {
   "zh": [
-    "首页汇集多个媒体源，可在「我的」调整栏目顺序。长按海报可收藏影片或移出续播",
-    "资料库可以组合筛选来源、年份和类型，搜索会保留最近的关键词",
-    "优先播放已下载的影片，离线也能观看。在线播放中断后可从断点重试",
-    "在 CC 中搜索字幕、开启双字幕，分别调整字号和位置。修复竖屏时字幕遮挡控件的问题",
-    "双指缩放画面，双击复位。支持智能裁黑边、跳过有标记的片头和画中画"
+    "首页新增观看历史、未看完的剧集和电影合集。资料库可按评分、年份和时长排序，双指调整海报大小",
+    "支持用拼音、首字母、原名和演员搜索。相同影片可以切换来源和版本",
+    "播放中可以选集、跳章节、调整音频延迟，或设为播完本集后停止",
+    "字幕可先预览再使用，也可以导入本机字幕。按对白校准时间，换轨再切回会保留设置",
+    "优化片库缓存和在线预读，小窗里也可以暂停、快进和切换到已下载的下一集"
   ],
   "zh-Hant": [
-    "首頁整合多個媒體來源，可在「我的」調整欄目順序。長按海報可收藏影片或從繼續觀看中移除",
-    "媒體庫可以組合篩選來源、年份和類型，搜尋會保留最近的關鍵字",
-    "優先播放已下載的影片，離線也能觀看。線上播放中斷後可從斷點重試",
-    "在 CC 中搜尋字幕、開啟雙字幕，分別調整字級和位置。修正直向播放時字幕遮住控制項的問題",
-    "雙指縮放畫面，點兩下還原。支援智慧裁黑邊、跳過有標記的片頭和子母畫面"
+    "首頁新增觀看記錄、未看完的影集和電影合集。媒體庫可依評分、年份和片長排序，雙指調整海報大小",
+    "支援用拼音、首字母、原名和演員搜尋。相同影片可以切換來源和版本",
+    "播放中可以選集、跳到章節、調整音訊延遲，或設定播完本集後停止",
+    "字幕可以先預覽再使用，也可以匯入本機字幕。依對白校正時間，切換字幕後仍保留設定",
+    "改善媒體庫快取和線上預讀，子母畫面可以暫停、快轉和切換到已下載的下一集"
   ],
   "en": [
-    "Browse all sources on Home. Reorder sections in your profile or long-press a poster to save a favorite.",
-    "Filter your library by source, year and genre. Find recent searches when you open search.",
-    "Play downloaded copies first, even offline. Retry interrupted streams from your last position.",
-    "Search and adjust two subtitle tracks in CC. Subtitles now stay clear of playback controls in portrait mode.",
-    "Pinch to zoom and double-tap to reset. Try smart cropping, marked intro skips and picture-in-picture."
+    "Find watch history, unfinished shows and collections on Home. Pinch to resize posters in Library.",
+    "Search by original title, actor, pinyin or initials. Switch sources and editions for the same film.",
+    "Choose an episode or chapter, adjust audio delay or set a sleep timer without leaving playback.",
+    "Preview or import subtitles. Match a line to the dialogue and use a second line to correct drift.",
+    "Improved library caching and streaming buffers. Pause, skip ahead or play the next download in picture-in-picture."
   ]
 }

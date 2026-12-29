@@ -1,0 +1,136 @@
+package dev.waveflow.android
+
+import android.icu.text.Transliterator
+import android.util.LruCache
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
+
+private val aliases = LruCache<String, String>(8192)
+private val latin = ThreadLocal.withInitial { Transliterator.getInstance("Han-Latin; Latin-ASCII; Lower") }
+
+private val separator = Regex("[^a-z0-9]+")
+private val alternateReading = Regex("[地重行长長乐樂]")
+
+/** 保留系统读音，同时补充常见另一种读法；不枚举多音字的所有组合。 */
+private fun aliasesFor(text: String): String {
+    val converter = requireNotNull(latin.get())
+    val readings = mutableListOf(converter.transliterate(text))
+    if (alternateReading.containsMatchIn(text)) {
+        readings.add(converter.transliterate(alternateReading.replace(text) { match ->
+            when (match.value) {
+                "地" -> " di "
+                "重" -> " chong "
+                "行" -> " hang "
+                "长", "長" -> " zhang "
+                else -> " yue "
+            }
+        }))
+    }
+    return readings.joinToString(" ") { reading ->
+        val parts = reading.split(separator).filter(String::isNotEmpty)
+        parts.joinToString("") + " " + parts.joinToString("") { it.take(1) }
+    }
+}
+
+/** 在工作线程按需转写中文，缓存全拼及首字母，不保存用户查询。 */
+internal fun matchesWords(text: String, words: List<String>): Boolean = words.all { word ->
+    when {
+        text.contains(word, ignoreCase = true) -> true
+        word.any { !it.isLetterOrDigit() || it.code > 127 } || text.none { it.code in 0x3400..0x9fff } -> false
+        else -> {
+            val alias = aliases.get(text) ?: run {
+                val value = aliasesFor(text)
+                aliases.put(text, value)
+                value
+            }
+            alias.contains(word, ignoreCase = true)
+        }
+    }
+}
+
+internal enum class CatalogSort(val label: Int) {
+    ADDED(R.string.sort_new), TITLE(R.string.sort), RATING(R.string.by_rating),
+    RELEASE(R.string.by_release), LENGTH(R.string.by_length)
+}
+
+/** 按可用字段排序，缺少评分和时长的影片置后。 */
+internal fun List<Video>.localOrder(mode: CatalogSort): List<Video> = when (mode) {
+    CatalogSort.ADDED -> sortedByDescending { it.added }
+    CatalogSort.TITLE -> sortedBy { it.title.lowercase() }
+    CatalogSort.RATING -> sortedByDescending { it.info.summary.substringAfter("★ ", "").substringBefore(" ").toDoubleOrNull() }
+    CatalogSort.RELEASE -> sortedByDescending { mediaYear(it.info.summary + " " + it.title) }
+    CatalogSort.LENGTH -> sortedByDescending { it.duration }
+}
+
+/** 同一作品仅保留一个入口，优先本机有副本的来源。 */
+internal fun MediaSource.merged(titles: List<HomeTitle>): List<HomeTitle> {
+    val chosen = linkedMapOf<String, HomeTitle>()
+    for (title in titles) {
+        val key = title.workKey
+        val previous = chosen[key]
+        if (previous == null || (homeCopy(previous) == null && homeCopy(title) != null)) {
+            chosen[key] = title
+        }
+    }
+    return chosen.values.toList()
+}
+
+/** 已合并的服务器候选只按作品展示字段排序。 */
+internal fun List<HomeTitle>.remoteOrder(mode: CatalogSort): List<HomeTitle> = when (mode) {
+    CatalogSort.ADDED -> sortedByDescending { it.item.date }
+    CatalogSort.TITLE -> sortedBy { it.entry.name.lowercase() }
+    CatalogSort.RATING -> sortedByDescending { it.entry.rating }
+    CatalogSort.RELEASE -> sortedByDescending { mediaYear(it.entry.detail) }
+    CatalogSort.LENGTH -> sortedByDescending { it.entry.minutes }
+}
+
+/** 排序菜单不改变当前分类或筛选条件。 */
+@Composable
+internal fun OrderMenu(options: CollectionOptions) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        RoundIcon(R.drawable.ic_arrow_down_up, R.string.order_by) { expanded = true }
+        DropdownMenu(expanded, { expanded = false }, containerColor = Panel) {
+            for (choice in CatalogSort.entries) {
+                DropdownMenuItem(text = {
+                    Text(stringResource(choice.label), color = if (choice == options.sort) { Orange } else { Color.White })
+                }, onClick = { options.sortBy(choice); expanded = false })
+            }
+        }
+    }
+}
+
+/** 仅双指拉伸才接管手势，每次最多改一档，避免滚动中反复切列。 */
+internal fun Modifier.posterDensity(options: CollectionOptions): Modifier = pointerInput(options) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        var factor = 1f
+        var applied = false
+        do {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.changes.count { it.pressed } >= 2) {
+                factor *= event.calculateZoom()
+                if (!applied && factor !in 0.82f..1.22f) {
+                    options.resize(if (factor > 1) { -1 } else { 1 })
+                    applied = true
+                }
+                event.changes.forEach { it.consume() }
+            }
+        } while (event.changes.any { it.pressed })
+    }
+}

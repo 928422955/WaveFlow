@@ -20,11 +20,12 @@ private const val DISK_LIMIT = 64L * 1024 * 1024
 private const val MAX_POSTER_BYTES = 4L * 1024 * 1024
 
 internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) {
+    val unmeteredRoute get() = runCatching { transport.downloadNetwork() }.getOrNull()
     private val directory = File(cacheDir, "shelf-art")
     private val diskLock = Any()
     private var storedBytes: Long? = null
     @Volatile private var generation = 0L
-    private val slots = List(3) { Mutex() }
+    private val slots = List(8) { Mutex() }
     private val images = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         /** 按真实像素占用淘汰，限制在大目录内滚动时的内存。 */
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
@@ -86,6 +87,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
     /** 删除账号或清理缓存时只移除对应的在线图片。 */
     fun removeAccount(account: String? = null): Long = synchronized(diskLock) {
         generation++
+        images.evictAll()
         storedBytes = null
         var removed = 0L
         for (file in directory.listFiles().orEmpty()) {
@@ -126,7 +128,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
                         null
                     }
                 }
-                if (cached != null) {
+                if (cached != null && generation == started) {
                     images.put(key, cached)
                     return@withLock cached
                 }
@@ -167,7 +169,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
                     }
                 }
             }
-            if (result != null) {
+            if (result != null && generation == started) {
                 images.put(key, result)
             }
             result
@@ -184,7 +186,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
             return null
         }
         options.inJustDecodeBounds = false
-        val width = if (wide) { 1600 } else { 720 }
+        val width = if (wide) { 1440 } else { 512 }
         while (options.outWidth / options.inSampleSize.coerceAtLeast(1) > width ||
             options.outHeight / options.inSampleSize.coerceAtLeast(1) > 1080
         ) {

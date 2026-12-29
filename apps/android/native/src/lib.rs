@@ -81,6 +81,7 @@ pub struct EpisodeMedia {
 
 #[derive(uniffi::Record)]
 pub struct MovieDetails {
+    pub has_trailer: bool,
     pub entry: Option<LibraryEntry>,
     pub people: Vec<SeriesCast>,
     pub logo: Option<String>,
@@ -156,6 +157,16 @@ pub struct HomeItem {
     pub library: String,
     pub date: String,
     pub progress: i32,
+    pub people: Vec<String>,
+    pub collection: Option<String>,
+    pub original_title: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct CatalogPage {
+    pub items: Vec<HomeItem>,
+    pub folders: Vec<String>,
+    pub next: Option<i32>,
 }
 
 impl From<sources::Item> for LibraryEntry {
@@ -456,6 +467,21 @@ impl MediaLibrary {
             return Err(MediaError::Invalid);
         }
         Ok(sources::episode_media(&body))
+    }
+
+    /// 每次只读取一个账号的一页，页面切换或断网时由客户端停止翻页。
+    pub async fn catalog_page(
+        &self,
+        parent: String,
+        start: i32,
+    ) -> Result<CatalogPage, MediaError> {
+        Ok(sources::catalog_page(&self.source, &self.secret, &parent, start).await?)
+    }
+
+    /// 只使用服务器声明的本地预告，不解析外站链接。
+    pub async fn trailers(&self, key: String) -> Result<Vec<LibraryEntry>, MediaError> {
+        let id = key.strip_prefix("video:").ok_or(MediaError::Invalid)?;
+        Ok(sources::trailers(&self.source, &self.secret, id).await?)
     }
 
     /// 首页按类型读取有限的最近条目，单个片架超时不拖住其他来源。

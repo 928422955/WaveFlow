@@ -1,6 +1,15 @@
 package dev.waveflow.android
 
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.Context
+import android.content.BroadcastReceiver
+import android.graphics.drawable.Icon
+import androidx.core.content.ContextCompat
+import androidx.compose.runtime.rememberUpdatedState
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.os.Build
@@ -94,7 +103,7 @@ private suspend fun sample(view: SurfaceView, area: Rect): IntArray? = suspendCa
 
 /** 仅用户选择智能画幅才采样，连续两次一致才缩放；旋转后按新窗口重新计算。 */
 @Composable
-internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boolean) {
+internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boolean, next: (() -> Unit)?) {
     val activity = LocalActivity.current as? MainActivity
     var size by remember { mutableStateOf(IntSize.Zero) }
     val surface = remember(player) {
@@ -104,12 +113,41 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
     val aspect = player.aspect
     val area = remember(size, aspect) { contentRect(size.width, size.height, aspect) }
     val enabled = allowPip && player.ready && !player.paused && !player.completed && !player.failed && !player.closing
-    DisposableEffect(activity) {
-        onDispose { activity?.configurePip(false, 1f, Rect()) }
+    val advance by rememberUpdatedState(next)
+    val action = remember(player) { "dev.waveflow.android.pip." + System.identityHashCode(player) }
+    DisposableEffect(activity, player) {
+        val host = requireNotNull(activity)
+        val receiver = object : BroadcastReceiver() {
+            /** 小窗动作只控制当前播放实例，切集后旧操作立即失效。 */
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!host.miniature || player.closing || intent.action != action) {
+                    return
+                }
+                when (intent.getIntExtra("command", 0)) {
+                    1 -> player.toggle()
+                    2 -> player.seek(player.displaySeconds + 10)
+                    3 -> advance?.invoke()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(host, receiver, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose {
+            host.unregisterReceiver(receiver)
+            host.configurePip(false, 1f, Rect())
+        }
     }
-    LaunchedEffect(enabled, aspect, area, miniature, player.cropped) {
-        if (!miniature && !area.isEmpty) {
-            activity?.configurePip(enabled, aspect, if (player.cropped) { Rect(0, 0, size.width, size.height) } else { area })
+    LaunchedEffect(enabled, aspect, area, miniature, player.cropped, player.paused, next != null, player.completed) {
+        if (activity != null && !area.isEmpty) {
+            val actions = buildList {
+                val stopped = player.paused || player.completed
+                add(activity.pipAction(action, 1, if (stopped) { R.drawable.ic_play } else { R.drawable.ic_pause },
+                    if (stopped) { R.string.play } else { R.string.pause }))
+                add(activity.pipAction(action, 2, R.drawable.ic_replay10, R.string.forward))
+                if (next != null) {
+                    add(activity.pipAction(action, 3, R.drawable.ic_next, R.string.next_episode))
+                }
+            }
+            activity.configurePip(enabled, aspect, if (player.cropped) { Rect(0, 0, size.width, size.height) } else { area }, actions)
         }
     }
     LaunchedEffect(player.ready, player.smartFrame, area, miniature) {
@@ -134,12 +172,13 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
 }
 
 /** 仅正在播放且未打开面板时允许回桌面进入画中画，系统拒绝时保持普通后台暂停。 */
-internal fun MainActivity.configurePip(enabled: Boolean, aspect: Float, area: Rect) {
+internal fun MainActivity.configurePip(enabled: Boolean, aspect: Float, area: Rect, actions: List<RemoteAction> = emptyList()) {
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) || isDestroyed) {
         return
     }
     val ratio = aspect.takeIf { it > 0f }?.coerceIn(0.42f, 2.38f) ?: (16f / 9)
     val params = PictureInPictureParams.Builder().setAspectRatio(Rational((ratio * 1000).roundToInt(), 1000))
+    params.setActions(actions)
     if (!area.isEmpty) {
         params.setSourceRectHint(area)
     }
@@ -152,4 +191,11 @@ internal fun MainActivity.configurePip(enabled: Boolean, aspect: Float, area: Re
     } catch (_: IllegalStateException) {
         pipAllowed = false
     }
+}
+
+/** 广播绑定当前包与不可变操作号，不向外部暴露播放地址和标题。 */
+private fun MainActivity.pipAction(action: String, code: Int, icon: Int, label: Int): RemoteAction {
+    val intent = Intent(action).setPackage(packageName).putExtra("command", code)
+    val pending = PendingIntent.getBroadcast(this, code, intent, PendingIntent.FLAG_IMMUTABLE)
+    return RemoteAction(Icon.createWithResource(this, icon), getString(label), getString(label), pending)
 }

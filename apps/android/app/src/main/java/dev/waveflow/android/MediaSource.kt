@@ -88,7 +88,7 @@ internal class MediaSource(
 
     /** 收藏按账号与作品键隔离，不写回服务器。 */
     fun favoriteTitle(key: String, account: String? = session?.let(accounts::identity)): Boolean =
-        account != null && downloadId(account, key, "show") in savedShows
+        savedShows.isNotEmpty() && account != null && downloadId(account, key, "show") in savedShows
 
     /** 收藏当前作品后，资料库的收藏分类同步刷新。 */
     fun toggleTitle(key: String, identity: String? = null) {
@@ -234,6 +234,48 @@ internal class MediaSource(
         }
     }
 
+    /** 切网保留详情与用户当前页，取消旧网络的在途操作而不跨网络重试。 */
+    fun suspendNetwork() {
+        transfer?.cancel()
+        captionJob?.cancel()
+        posterJobs.toList().forEach { it.cancel() }
+        catalog.feeds.forEach(ServerFeed::suspendNetwork)
+    }
+
+    /** 未知账号不参与高亮。 */
+    fun currentFeed(title: HomeTitle): Boolean = owner != null && title.feed.owner == owner
+
+    /** 按账号及作品编号查找替代来源，不用相同片名猜测身份。 */
+    fun sourcesOf(entry: LibraryEntry, pending: HomeTitle?): List<HomeTitle> {
+        val found = pending ?: catalog.allTitles.firstOrNull { it.feed.owner == owner && it.entry.key == entry.key }
+        val work = found?.item?.work ?: return emptyList()
+        return catalog.alternatives[work].orEmpty()
+    }
+
+    /** 按当前账号和条目关联演职人员，避免同名跨服务器混入。 */
+    fun filmography(name: String): List<HomeTitle> =
+        catalog.allTitles.filter { it.feed.owner == owner && name in it.item.people }.take(24)
+
+    /** 按同一来源记住版本，服务端移除该版本后正常回退。 */
+    fun preferredVersion(key: String): String? = owner?.let { addresses.getString(downloadId(it, key, "edition"), null) }
+
+    /** 只持久化用户明确选择的版本标识。 */
+    fun chooseVersion(key: String, version: String) {
+        val identity = owner ?: return
+        addresses.edit { putString(downloadId(identity, key, "edition"), version) }
+    }
+
+    /** 只从本账号获取本地预告，不默认连接第三方站点。 */
+    fun playTrailer(entry: LibraryEntry, approved: Network?, start: (OnlineMovie) -> Unit) {
+        val library = session ?: return
+        val account = owner ?: return
+        request {
+            val trailer = library.trailers(entry.key).firstOrNull() ?: throw DownloadError(R.string.trailer_none)
+            val version = library.originals(trailer.key).firstOrNull() ?: throw DownloadError(R.string.trailer_none)
+            start(resolveMovie(library, account, trailer, version, approved, fresh = false))
+        }
+    }
+
     /** 从首页或搜索直接进入所选影片或剧集，内容按所属账号解析，不经过下载列表。 */
     fun openTitle(title: HomeTitle): Boolean {
         if (loading || offline || title.feed !in catalog.feeds) {
@@ -336,6 +378,7 @@ internal class MediaSource(
         refreshHome()
         scope.launch {
             homeCache.replace(server.id, emptyMap())
+            homeCache.replace("index:${server.id}", emptyMap())
             withContext(Dispatchers.IO) { posters.removeAccount(server.id) }
         }
         if (recentAddress(server.type) == server.address) {
@@ -470,7 +513,7 @@ internal class MediaSource(
     /** 只在当前账号和当前电影内推荐，候选跨版本去重，不追加网络请求。 */
     suspend fun recommendations(entry: LibraryEntry): List<HomeTitle> {
         val identity = owner ?: return emptyList()
-        val movies = catalog.feeds.firstOrNull { it.owner == identity }?.sections?.get("Movie") ?: return emptyList()
+        val movies = catalog.allTitles.filter { it.feed.owner == identity }
         return withContext(Dispatchers.Default) {
             movies.asSequence()
                 .filterNot { it.entry.key == entry.key || it.entry.folder }
@@ -517,6 +560,13 @@ internal class MediaSource(
         if (season != null && downloadId(identity, current.key, "season") == season) {
             addresses.edit { putString(downloadId(identity, show.key, "watch-season"), current.key) }
         }
+    }
+
+    /** 即便当前是最后一集，仍可以按同一账号的季标识回到任意分集。 */
+    fun sameSeason(origin: PlaybackOrigin?): Boolean {
+        val directory = folder ?: return false
+        val identity = owner ?: return false
+        return origin?.owner == identity && origin.season == downloadId(identity, directory.key, "season")
     }
 
     /** 在线下一集只匹配同账号、同季、紧邻集号，不自动发起传输。 */
@@ -642,7 +692,10 @@ internal class MediaSource(
             buildMap {
                 for (video in downloaded) {
                     val key = library.copyKey(video, identity) ?: continue
-                    putIfAbsent(key.item, video)
+                    val selected = addresses.getString(downloadId(identity, key.item, "edition"), null)
+                    if (key.item !in this || key.version == selected) {
+                        put(key.item, video)
+                    }
                 }
             }
         }
@@ -650,6 +703,16 @@ internal class MediaSource(
 
     /** 每个账号仅核对一次本机副本，多个版本仍优先最近入库的文件。 */
     fun homeCopy(title: HomeTitle): Video? = homeCopies[title.feed]?.get(title.entry.key)
+
+    /** 仅电影可按公共编号换源，剧集续播不可按整剧编号跨集匹配。 */
+    fun playableTitle(title: HomeTitle): HomeTitle {
+        val work = title.item.work?.takeIf { it.startsWith("Movie:") } ?: return title
+        if (homeCopy(title) != null) { return title }
+        val candidates = catalog.alternatives[work].orEmpty()
+        candidates.firstOrNull { homeCopy(it) != null }?.let { return it }
+        if (title.feed.connection != null && !title.feed.unavailable) { return title }
+        return candidates.firstOrNull { it.feed.connection != null && !it.feed.unavailable } ?: title
+    }
 
     /** 续播直接解析同一来源的版本，优先使用有进度的原片，不切换目录或中断下载。 */
     fun playHome(title: HomeTitle, approved: Network?, online: (OnlineMovie) -> Unit) {
@@ -660,7 +723,9 @@ internal class MediaSource(
         quickPlayKey = title.key
         request {
             val versions = connection.originals(title.entry.key)
-            val version = versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
+            val selected = addresses.getString(downloadId(connection.downloadScope(), title.entry.key, "edition"), null)
+            val version = versions.firstOrNull { it.id == selected }
+                ?: versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
                 ?: throw DownloadError(R.string.wrong_version)
             online(resolveMovie(connection, connection.downloadScope(), title.entry, version, approved))
         }

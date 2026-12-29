@@ -31,6 +31,7 @@ internal data class PlaybackTrack(
     val codec: String,
     val selected: Boolean,
     val language: String = "",
+    val attributes: String = "",
 ) {
     val identity get() = "$id:$codec:$name"
 }
@@ -56,7 +57,8 @@ internal class LocalPlayer(
     private var deferredRelease: Runnable? = null
     private var loaded = false
     private var confirmed = false
-    private var softwareOnly = false
+    private val policy = DecoderPolicy(context)
+    private var softwareOnly = policy.codecs.isEmpty()
     val streamForPreview get() = stream
     val season = stream?.origin?.season ?: history.episode(uri.toString())?.season
     private val mode = history.getString("framing:${season ?: uri}", null)
@@ -111,6 +113,58 @@ internal class LocalPlayer(
     var subtitles by mutableStateOf(emptyList<PlaybackTrack>())
         private set
     private var onlineTrack: Int? = null
+    private val external = mutableMapOf<Int, File>()
+    val activeCaption get() = external[subtitles.firstOrNull { it.selected }?.id]
+    var anchor by mutableStateOf<SyncPoint?>(null)
+        private set
+    private var timingKey: String? = null
+
+    /** 以原片 URI 和轨道身份隔离校准，换外挂时强制清除前一份文件的设置。 */
+    private fun restoreTiming(reset: Boolean = false) {
+        val selected = subtitles.firstOrNull { it.selected } ?: run {
+            timingKey = null
+            anchor = null
+            return
+        }
+        timingKey = downloadId(uri.toString(), selected.identity, "timing")
+        val key = timingKey ?: return
+        anchor = null
+        if (reset) {
+            history.edit { remove("$key:scale"); remove("$key:delay") }
+        }
+        val scale = history.getFloat("$key:scale", 1f).toDouble()
+        val shift = history.getFloat("$key:delay", 0f).toDouble()
+        engine.setPropertyDouble("sub-speed", scale)
+        engine.setPropertyDouble("sub-delay", shift)
+        subtitleOffset = (shift * 10).roundToInt()
+    }
+
+    /** 按实际解码时钟取点，校准时不移动影片播放头。 */
+    fun align(time: Double): Boolean {
+        val key = timingKey ?: return false
+        if (closed || closing || !loaded || !ready) { return false }
+        val now = engine.getPropertyDouble("time-pos") ?: return false
+        val point = SyncPoint(time, now)
+        val previous = anchor
+        val timing = if (previous == null) { captionTiming(point) } else { captionTiming(previous, point) }
+        if (timing == null) { return false }
+        engine.setPropertyDouble("sub-speed", timing.scale)
+        engine.setPropertyDouble("sub-delay", timing.delay)
+        subtitleOffset = (timing.delay * 10).roundToInt()
+        history.edit {
+            putFloat("$key:scale", timing.scale.toFloat())
+            putFloat("$key:delay", timing.delay.toFloat())
+        }
+        anchor = if (previous == null) { point } else { null }
+        return true
+    }
+
+    /** 重置时连同两点校正产生的时间倍率一起清除。 */
+    fun resetTiming() {
+        if (loaded && !closed && !closing) {
+            restoreTiming(reset = true)
+        }
+    }
     private var trackCount = 0
     private val app = context.applicationContext as WaveFlowApp
     val preferredLanguage = app.preferences.language
@@ -120,12 +174,25 @@ internal class LocalPlayer(
         !history.contains("sid:$uri") && subtitles.preferredCaption(preferredLanguage) == null &&
         subtitles.none { it.selected && season != null && it.language == history.getString("sid-language:$season", null) }
     val subtitlesEnabled get() = subtitles.any { it.selected }
-    var subtitleSize by mutableIntStateOf(history.getInt("subtitle-size", 100).coerceIn(60, 180))
+    var subtitleSize by mutableIntStateOf(history.getInt("subtitle-size:${season ?: uri}", history.getInt("subtitle-size", 100)).coerceIn(60, 180))
         private set
-    var subtitleRaise by mutableIntStateOf(history.getInt("subtitle-raise", 0).coerceIn(0, 40))
+    var subtitleRaise by mutableIntStateOf(history.getInt("subtitle-raise:${season ?: uri}", history.getInt("subtitle-raise", 0)).coerceIn(0, 40))
         private set
     var subtitleOffset by mutableIntStateOf(0)
         private set
+    var audioDelay by mutableIntStateOf(history.getInt("audio-delay:$uri", 0).coerceIn(-50, 50))
+        private set
+
+    /** 毫秒级音画修正单独记在当前版本，不改变字幕时间。 */
+    fun adjustAudio(tenths: Int) {
+        if (closed || closing || !loaded) {
+            return
+        }
+        engine.setPropertyDouble("audio-delay", tenths.coerceIn(-50, 50) / 10.0)
+        audioDelay = engine.getPropertyDouble("audio-delay")?.let { (it * 10).roundToInt() } ?: audioDelay
+        history.edit { putInt("audio-delay:$uri", audioDelay) }
+    }
+
     var audio by mutableStateOf(emptyList<PlaybackTrack>())
         private set
 
@@ -136,8 +203,21 @@ internal class LocalPlayer(
         engine.setOptionString("force-window", "no")
         engine.setOptionString("vo", "gpu")
         engine.setOptionString("gpu-context", "android")
-        engine.setOptionString("hwdec", "mediacodec-copy")
+        if (softwareOnly) {
+            engine.setOptionString("hwdec", "no")
+        } else {
+            engine.setOptionString("hwdec-codecs", policy.codecs)
+            engine.setOptionString("hwdec", "mediacodec-copy")
+            engine.setOptionString("hwdec-software-fallback", "yes")
+        }
+        if (!policy.hdr) {
+            engine.setOptionString("target-prim", "bt.709")
+            engine.setOptionString("target-trc", "bt.1886")
+            engine.setOptionString("tone-mapping", "mobius")
+        }
         engine.setOptionString("ao", "audiotrack,opensles")
+        engine.setOptionString("audio-delay", (audioDelay / 10.0).toString())
+        engine.setOptionString("sub-ass-override", "scale")
         engine.setOptionString("sub-auto", "no")
         engine.setOptionString("sub-use-margins", "no")
         engine.setOptionString("sub-scale-with-window", "no")
@@ -152,7 +232,7 @@ internal class LocalPlayer(
             engine.setOptionString("cache", "yes")
             engine.setOptionString("cache-on-disk", "no")
             engine.setOptionString("cache-secs", "4")
-            engine.setOptionString("demuxer-max-bytes", "24MiB")
+            engine.setOptionString("demuxer-max-bytes", "${readAheadMiB(0, 0, policy.lowRam)}MiB")
             engine.setOptionString("demuxer-max-back-bytes", "4MiB")
         }
         engine.init()
@@ -282,6 +362,16 @@ internal class LocalPlayer(
                     engine.getPropertyString("$path/codec").orEmpty().uppercase(),
                     if (target === textTracks) { id == mainSubtitle } else { engine.getPropertyBoolean("$path/selected") == true },
                     language,
+                    if (target === soundTracks) {
+                        val channels = engine.getPropertyInt("$path/demux-channel-count") ?: 0
+                        listOfNotNull(
+                            if (channels > 0) { app.getString(R.string.audio_channels, channels) } else { null },
+                            if (engine.getPropertyBoolean("$path/default") == true) { app.getString(R.string.audio_default) } else { null },
+                            if (engine.getPropertyBoolean("$path/commentary") == true || name.contains("commentary", true)) {
+                                app.getString(R.string.track_notes)
+                            } else { null },
+                        ).joinToString(" · ")
+                    } else { "" },
                 ),
             )
         }
@@ -321,6 +411,15 @@ internal class LocalPlayer(
         if (duration > 0) {
             rows.add(R.string.media_duration to clock(duration))
         }
+        engine.getPropertyInt("frame-drop-count")?.let { rows.add(R.string.frame_drops to it.toString()) }
+        engine.getPropertyDouble("video-bitrate")?.takeIf { it.isFinite() && it > 0 }?.let {
+            rows.add(R.string.video_rate to String.format(Locale.ROOT, "%.1f Mbps", it / 1_000_000))
+        }
+        if (online) {
+            engine.getPropertyDouble("demuxer-cache-duration")?.takeIf { it.isFinite() && it >= 0 }?.let {
+                rows.add(R.string.stream_ahead to String.format(Locale.ROOT, "%.1f s", it))
+            }
+        }
         return rows
     }
 
@@ -338,8 +437,9 @@ internal class LocalPlayer(
             refreshTracks()
         }
         onlineTrack = added.id
+        external[added.id] = file
         captions = captions.filterNot { it.name.startsWith("9.online.") } + file
-        adjustSubtitles(offset = 0)
+        restoreTiming(reset = true)
         history.edit {
             putString("online-label:$uri", label)
             if (!automatic) {
@@ -358,16 +458,17 @@ internal class LocalPlayer(
         if (size != subtitleSize) {
             engine.setPropertyDouble("sub-scale", size.coerceIn(60, 180) / 100.0)
             subtitleSize = engine.getPropertyDouble("sub-scale")?.let { (it * 100).roundToInt() } ?: subtitleSize
-            history.edit { putInt("subtitle-size", subtitleSize) }
+            history.edit { putInt("subtitle-size:${season ?: uri}", subtitleSize) }
         }
         if (raise != subtitleRaise) {
             engine.setPropertyString("sub-pos", (100 - raise.coerceIn(0, 40)).toString())
             subtitleRaise = engine.getPropertyDouble("sub-pos")?.let { 100 - it.roundToInt() } ?: subtitleRaise
-            history.edit { putInt("subtitle-raise", subtitleRaise) }
+            history.edit { putInt("subtitle-raise:${season ?: uri}", subtitleRaise) }
         }
         if (offset != subtitleOffset) {
-            engine.setPropertyDouble("sub-delay", offset.coerceIn(-300, 300) / 10.0)
+            engine.setPropertyDouble("sub-delay", offset.coerceIn(-3000, 3000) / 10.0)
             subtitleOffset = engine.getPropertyDouble("sub-delay")?.let { (it * 10).roundToInt() } ?: subtitleOffset
+            timingKey?.let { key -> history.edit { putFloat("$key:delay", subtitleOffset / 10f) } }
         }
     }
 
@@ -421,8 +522,8 @@ internal class LocalPlayer(
             !isAudio && last.id == onlineTrack -> "online"
             else -> last.identity
         }
-        if (!isAudio && selected != null && selected != previous && identity != history.getString("last-sid:$uri", null)) {
-            adjustSubtitles(offset = 0)
+        if (!isAudio && selected != null && selected != previous) {
+            restoreTiming()
         }
         history.edit {
             if (season != null && selected?.language?.isNotBlank() == true) {
@@ -598,6 +699,7 @@ internal class LocalPlayer(
                 if (seekTarget > 0) {
                     main.postDelayed(seekTimeout, 2500)
                 }
+                external.clear()
                 for (caption in captions) {
                     val language = caption.nameWithoutExtension.substringAfter('.')
                     if (caption.name.startsWith("9.online.")) {
@@ -607,11 +709,15 @@ internal class LocalPlayer(
                         engine.command(arrayOf("sub-add", caption.absolutePath, "auto", label, "und"))
                         refreshTracks()
                         onlineTrack = subtitles.firstOrNull { it.id !in before }?.id
+                        onlineTrack?.let { external[it] = caption }
                     } else {
                         engine.command(arrayOf("sub-add", caption.absolutePath, "auto", language, language))
+                        val count = engine.getPropertyInt("track-list/count") ?: 0
+                        engine.getPropertyInt("track-list/${count - 1}/id")?.let { external[it] = caption }
                     }
                 }
                 restoreTracks()
+                restoreTiming()
                 val second = history.getString("second:$uri", null)
                 subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
                 chapters = readChapters()
@@ -724,6 +830,10 @@ internal class LocalPlayer(
                 "duration" -> {
                     if (number > 0) {
                         duration = number
+                        stream?.let { input ->
+                            val budget = readAheadMiB(input.onGetSize(), number, policy.lowRam)
+                            engine.setPropertyString("demuxer-max-bytes", "${budget}MiB")
+                        }
                         if (ready) {
                             history.edit { putInt("duration:$uri", duration) }
                         }

@@ -136,6 +136,17 @@ internal fun SeriesScreen(
     val episodes = remember(folder, source.videos, source.playbackRevision) { source.episodeStates(folder) }
     val current = remember(episodes) { episodes.watchIndex() }
     val watching = episodes.getOrNull(current)
+    var filter by remember(folder) { mutableStateOf(LibraryGroup.ALL) }
+    val selection = remember(episodes, filter) {
+        episodes.withIndex().filter { (_, row) ->
+            when (filter) {
+                LibraryGroup.WATCHED -> row.finished
+                LibraryGroup.UNWATCHED -> !row.finished && row.position == 0
+                LibraryGroup.STARTED -> !row.finished && row.position > 0
+                else -> true
+            }
+        }
+    }
     val season = folder.seasons.firstOrNull { it.key == folder.key }
     val entry = details?.entry ?: show ?: season
     val overview = entry?.overview.orEmpty().ifBlank { show?.overview.orEmpty() }
@@ -177,6 +188,10 @@ internal fun SeriesScreen(
                     it.backdropTag.isNotBlank() || it.coverTag.isNotBlank()
                 }
                 SeriesHero(source, artwork, folder.title, summary, episodes.size)
+                val alternatives = show?.let { source.sourcesOf(it, null) }.orEmpty()
+                if (alternatives.size > 1) {
+                    SourceChoices(source, alternatives)
+                }
             }
             if (watching != null) {
                 item {
@@ -243,15 +258,32 @@ internal fun SeriesScreen(
                 if (watching == null) {
                     Text(stringResource(R.string.series_no_episodes), Modifier.padding(20.dp), Muted)
                 } else {
-                    val rail = rememberLazyListState(initialFirstVisibleItemIndex = current)
-                    LaunchedEffect(folder, current) {
-                        if (current !in rail.layoutInfo.visibleItemsInfo.map { it.index }) {
-                            rail.scrollToItem(current)
+                    if (episodes.size > 1) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+                            for (group in listOf(LibraryGroup.ALL, LibraryGroup.STARTED, LibraryGroup.UNWATCHED, LibraryGroup.WATCHED)) {
+                                item {
+                                    TextButton(onClick = { filter = group }) {
+                                        Text(stringResource(if (group == LibraryGroup.ALL) { R.string.start_filter } else { group.label }),
+                                            color = if (filter == group) { Orange } else { Muted })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (selection.isEmpty()) {
+                        Text(stringResource(R.string.results_empty), Modifier.padding(20.dp), color = Muted)
+                    }
+                    val offset = selection.indexOfFirst { it.index == current }.coerceAtLeast(0)
+                    val rail = rememberLazyListState(initialFirstVisibleItemIndex = offset)
+                    LaunchedEffect(folder, current, filter) {
+                        if (selection.isNotEmpty()) {
+                            rail.scrollToItem(offset)
                         }
                     }
                     LazyRow(state = rail, contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        itemsIndexed(episodes, key = { _, episode -> episode.entry.key }) { index, episode ->
+                        itemsIndexed(selection, key = { _, row -> row.value.entry.key }) { _, row ->
+                            val (index, episode) = row
                             Column(Modifier.width(176.dp)) {
                                 EpisodeImage(source, episode, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                                     .clickable(enabled = !source.loading) { start(episode, false) }, playIcon = true)
@@ -488,6 +520,15 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                     val role = if (actor.director) { stringResource(R.string.series_director) } else { actor.role }
                     if (role.isNotBlank()) {
                         Text(role, color = Muted)
+                    }
+                    val titles = remember(actor, source.catalog.allTitles) { source.filmography(actor.name) }
+                    if (titles.isNotEmpty()) {
+                        Text(stringResource(R.string.more_credits), color = Muted, fontSize = 13.sp)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            itemsIndexed(titles, key = { _, title -> title.key }) { _, title ->
+                                HomePoster(title, Modifier.width(96.dp), { focused = null; source.openTitle(it) }, "person:${actor.id}")
+                            }
+                        }
                     }
                 }
             }

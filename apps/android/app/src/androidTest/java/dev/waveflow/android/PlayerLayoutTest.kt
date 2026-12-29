@@ -77,8 +77,26 @@ class PlayerLayoutTest {
             }
             screen.waitUntil(12000) { player.ready && player.subtitles.size == 2 && player.duration > 0 }
             screen.runOnIdle { player.pause() }
+            screen.runOnIdle {
+                player.adjustAudio(2)
+                assertEquals(2, player.audioDelay)
+                player.adjustAudio(0)
+                assertTrue(player.align(1.0))
+                player.resetTiming()
+                assertEquals(0, player.subtitleOffset)
+            }
             screen.onNodeWithText(host.getString(R.string.skip_intro)).performClick()
             screen.waitUntil(5000) { player.seconds in 11..13 }
+            screen.onNodeWithContentDescription(host.getString(R.string.play_tools)).performClick()
+            screen.onNodeWithText("Feature").assertExists()
+            screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
+            screen.onNodeWithText(host.getString(R.string.sleep_timer)).assertExists()
+            screen.onNodeWithText(host.getString(R.string.timer_minutes, 15)).performClick()
+            screen.runOnIdle { assertEquals(15, host.sleep.minutes) }
+            screen.onNodeWithText(host.getString(R.string.sleep_off)).performClick()
+            screen.onNodeWithTag("tools-${R.string.chapter_list}").performClick()
+            screen.onNodeWithText("Feature").performClick()
+            screen.waitUntil(5000) { screen.onNodeWithContentDescription(host.getString(R.string.tracks)).isDisplayed() }
             screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
             screen.onNodeWithText(host.getString(R.string.secondary_caption)).performClick()
             screen.onNodeWithText("Chinese", substring = true).performClick()

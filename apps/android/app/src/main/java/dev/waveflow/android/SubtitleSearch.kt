@@ -54,7 +54,7 @@ internal fun subtitleMatch(item: JSONObject): SubtitleMatch? {
 }
 
 /** 公共字幕请求不复用媒体库授权头，限制解压后的响应大小，不跟随重定向。 */
-private suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
+internal suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
     val transfer = WifiTransfer(app)
     val limit = 4L * 1024 * 1024
     return transfer.execute(transfer.currentNetwork(), Request.Builder().url(url).build()) { response ->
@@ -84,7 +84,7 @@ private suspend fun searchSubtitles(app: WaveFlowApp, query: String): List<Subti
 }
 
 /** 字幕文本统一为 UTF-8，兼容带字节序标记的 UTF-16 和常见中文旧编码。 */
-private fun normalized(bytes: ByteArray): ByteArray {
+internal fun normalized(bytes: ByteArray): ByteArray {
     val prefix = bytes.take(2).map { it.toInt() and 255 }
     val encoding = when (prefix) {
         listOf(255, 254), listOf(254, 255) -> Charsets.UTF_16
@@ -208,6 +208,7 @@ internal fun rankedSubtitles(
     val episode = episodeTag.find(term)?.episodeCode()
     val name = episodeTag.replace(term, "").filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
     val preferred = languageChoice.preferred(locale)
+    val year = mediaYear(term)
     return rows.mapNotNull { row ->
         val tags = episodeTag.findAll(row.name).map { it.episodeCode() }.toList()
         if (episode != null && tags.isNotEmpty() && tags.none { tag ->
@@ -227,7 +228,9 @@ internal fun rankedSubtitles(
         val distance = if (row.seconds > 0 && seconds > 0) { abs(row.seconds - seconds) } else { Int.MAX_VALUE }
         val titlePenalty = if (name.length >= 3 && !row.name.filter(Char::isLetterOrDigit).lowercase(Locale.ROOT).contains(name)) { 4 } else { 0 }
         val episodePenalty = if (episode != null && tags.isEmpty()) { 8 } else { 0 }
-        Triple(row, priority + titlePenalty + episodePenalty, distance)
+        val otherYear = mediaYear(row.name)
+        val yearPenalty = if (year != null && otherYear != null && year != otherYear) { 6 } else { 0 }
+        Triple(row, priority + titlePenalty + episodePenalty + yearPenalty, distance)
     }.sortedWith(compareBy({ it.second }, { it.third })).map { it.first }
 }
 
@@ -236,7 +239,7 @@ internal class SubtitleSession(
     initial: String,
     private val scope: CoroutineScope,
     private val lookup: suspend (String) -> List<SubtitleMatch>,
-    private val apply: suspend (SubtitleMatch) -> Unit,
+    private val apply: suspend SubtitleSession.(SubtitleMatch) -> Unit,
 ) {
     var query by mutableStateOf(initial)
         private set
@@ -245,6 +248,18 @@ internal class SubtitleSession(
     var editing by mutableStateOf(false)
         private set
     var tuning by mutableStateOf(false)
+    var aligning by mutableStateOf(false)
+    var preview by mutableStateOf<SubtitleMatch?>(null)
+    private var sample: Pair<SubtitleMatch, ByteArray>? = null
+
+    /** 仅保留当前面板最后一份预览，应用时沿用已经检查过的内容。 */
+    suspend fun previewBytes(app: WaveFlowApp, match: SubtitleMatch): ByteArray {
+        sample?.takeIf { it.first == match }?.let { return it.second }
+        val bytes = withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
+        sample = match to bytes
+        return bytes
+    }
+
     val nested get() = searching || tuning
     val searching get() = browsing || editing
     var results by mutableStateOf<List<SubtitleMatch>?>(null)
@@ -289,6 +304,8 @@ internal class SubtitleSession(
     /** 返回优先丢弃草稿，取消加载只回到结果，退出搜索才恢复选轨。 */
     fun back() {
         when {
+            aligning -> aligning = false
+            preview != null -> preview = null
             tuning -> tuning = false
             editing -> editing = false
             applying != null && pending != null -> {
@@ -302,6 +319,9 @@ internal class SubtitleSession(
 
     /** 退回当前影片的轨道，已经返回的结果可再次展开。 */
     fun leave() {
+        sample = null
+        preview = null
+        aligning = false
         tuning = false
         pending?.cancel()
         pending = null
@@ -339,7 +359,7 @@ internal class SubtitleSession(
     fun select(match: SubtitleMatch) {
         if (pending == null && browsing && results?.contains(match) == true) {
             run(match) {
-                apply(match)
+                apply(this@SubtitleSession, match)
                 ensureActive()
                 browsing = false
             }
@@ -371,9 +391,9 @@ internal class SubtitleSession(
 }
 
 /** 手选和自动匹配共用校验与解码；手动介入后废弃在途的自动结果。 */
-private suspend fun loadCaption(app: WaveFlowApp, player: LocalPlayer, match: SubtitleMatch, automatic: Boolean) {
+private suspend fun loadCaption(app: WaveFlowApp, player: LocalPlayer, match: SubtitleMatch, automatic: Boolean, preview: ByteArray? = null) {
     val file = withContext(Dispatchers.IO) {
-        val bytes = normalized(subtitleBytes(app, match.url))
+        val bytes = preview ?: normalized(subtitleBytes(app, match.url))
         ensureActive()
         app.library.captions.store(player.uri, match.format, bytes)
     }
@@ -431,7 +451,7 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
                 rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language)
             }
         }, apply = { match ->
-            loadCaption(app, player, match, automatic = false)
+            loadCaption(app, player, match, automatic = false, preview = previewBytes(app, match))
             Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()
             dismiss()
         })

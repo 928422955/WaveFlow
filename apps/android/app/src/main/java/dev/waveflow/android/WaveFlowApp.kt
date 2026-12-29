@@ -43,8 +43,7 @@ class WaveFlowApp : Application(), Configuration.Provider {
             scope.launch {
                 if (network.value == lost && connectivity.activeNetwork == null) {
                     network.value = null
-                    source.disconnect()
-                    source.catalog.close()
+                    source.suspendNetwork()
                 }
             }
         }

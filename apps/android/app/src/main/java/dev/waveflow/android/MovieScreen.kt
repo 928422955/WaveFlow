@@ -1,6 +1,9 @@
 package dev.waveflow.android
 
 import android.graphics.Bitmap
+import android.text.format.Formatter
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.scale
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
@@ -65,9 +68,10 @@ internal fun MovieScreen(
     val watch = rememberTransferAction(playing = true)
     val begin = rememberTransferAction()
     var options by remember { mutableStateOf(false) }
-    var chosen by rememberSaveable { mutableStateOf<String?>(null) }
+    var chosen by rememberSaveable(entry.key, source.libraryName) { mutableStateOf<String?>(null) }
     val versions = editions?.versions.orEmpty()
-    val version = versions.find { it.id == chosen }
+    val selected = chosen ?: source.preferredVersion(entry.key)
+    val version = versions.find { it.id == selected }
         ?: versions.firstOrNull { source.localVersion(it) != null }
         ?: versions.firstOrNull { it.resumeAt > 0 }
         ?: versions.firstOrNull()
@@ -117,7 +121,10 @@ internal fun MovieScreen(
         },
         format = {
             if (version != null) {
-                MovieFormat(source, versions, version, media, copy != null) { chosen = it }
+                MovieFormat(source, versions, version, media, copy != null) {
+                    chosen = it
+                    source.chooseVersion(entry.key, it)
+                }
             } else {
                 Spacer(Modifier.height(30.dp))
             }
@@ -143,6 +150,18 @@ internal fun MovieScreen(
             }
         },
     ) {
+        val alternatives = source.sourcesOf(entry, pending)
+        if (alternatives.size > 1) {
+            SourceChoices(source, alternatives)
+        }
+        if (details?.hasTrailer == true) {
+            TextButton(modifier = Modifier.padding(horizontal = 12.dp), onClick = {
+                watch { approved -> source.playTrailer(entry, approved) { stream(it, false) } }
+            }) {
+                Icon(painterResource(R.drawable.ic_play), null, Modifier.size(16.dp))
+                Text(stringResource(R.string.trailer_clip), Modifier.padding(start = 6.dp))
+            }
+        }
         if (details != null && details.people.isNotEmpty()) {
             TitlePeople(source, details.people)
         }
@@ -195,7 +214,7 @@ private fun MovieFormat(
     val video = media?.video.orEmpty()
     val label = when {
         multiple -> current.title
-        video.startsWith("3840 × ") || video.startsWith("4096 × ") -> "4K  " + video.substringAfterLast(' ')
+        video.startsWith("3840 × ") || video.startsWith("4096 × ") -> "4K  " + video.substringAfter(" × ").substringAfter(" ")
         else -> video
     }
     if (label.isBlank() && !downloaded && !multiple) {
@@ -233,7 +252,19 @@ private fun MovieFormat(
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Panel) {
             for (option in versions) {
                 DropdownMenuItem(
-                    text = { Text(option.title, color = if (option.id == current.id) { Orange } else { Color.White }) },
+                    text = {
+                        val facts = source.editions?.details?.media?.get(option.id)
+                        val context = LocalContext.current
+                        Column {
+                            Text(option.title, color = if (option.id == current.id) { Orange } else { Color.White })
+                            val description = listOfNotNull(facts?.video, facts?.audio?.firstOrNull(),
+                                (option.bytes ?: facts?.bytes)?.let { Formatter.formatFileSize(context, it) })
+                                .filter(String::isNotBlank).joinToString(" · ")
+                            if (description.isNotBlank()) {
+                                Text(description, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    },
                     trailingIcon = {
                         if (source.localVersion(option) != null) {
                             Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(18.dp), Orange)
@@ -289,4 +320,23 @@ internal fun artworkTone(image: ImageBitmap?): Color {
     }
     val color by animateColorAsState(sampled, label = "movie-tone")
     return color
+}
+
+/** 切源只打开对应版本页，不直接耗费流量播放；离线时仍可从本机入口播放。 */
+@Composable
+internal fun SourceChoices(source: MediaSource, titles: List<HomeTitle>) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp)) {
+        items(titles, key = { it.key }) { candidate ->
+            val server = candidate.feed.server
+            val label = listOfNotNull(server?.label, candidate.item.library, server?.username)
+                .filter(String::isNotBlank).distinct().joinToString(" · ")
+            val active = source.currentFeed(candidate) && candidate.entry.key == source.editions?.video?.key
+            TextButton(onClick = { source.openTitle(candidate) }, enabled = !active && !source.loading && !source.offline) {
+                if (source.homeCopy(candidate) != null) {
+                    Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(16.dp))
+                }
+                Text(label.ifBlank { stringResource(R.string.sources) }, color = if (active) { Orange } else { Color.White })
+            }
+        }
+    }
 }

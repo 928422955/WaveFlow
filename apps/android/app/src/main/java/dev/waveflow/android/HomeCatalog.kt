@@ -5,14 +5,18 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import java.io.Closeable
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.waveflow_mobile.HomeItem
@@ -25,6 +29,7 @@ private const val HOME_FRESH_MS = 120_000L
 internal data class HomeTitle(val feed: ServerFeed, val item: HomeItem) {
     val entry get() = item.entry
     val key = feed.id + ":" + entry.key
+    val workKey = item.work?.takeUnless { it.startsWith("Episode:") } ?: key
 }
 
 /** 每个账号持有独立的只读片架，目录切换不会挤掉其他来源。临时账号只借用当前会话。 */
@@ -42,6 +47,112 @@ internal class ServerFeed(
     var owner by mutableStateOf<String?>(null)
         private set
     private var job: Job? = null
+    private var indexJob: Job? = null
+    var index by mutableStateOf(emptyList<HomeTitle>())
+        private set
+    var indexing by mutableStateOf(false)
+        private set
+    private var indexedAt = 0L
+
+    /** 检索与片架分开：已保存账号先恢复上一次完整索引，刷新中断不丢旧片。 */
+    private fun indexLibrary(scope: CoroutineScope, library: MediaLibrary) {
+        if (server == null || indexJob?.isActive == true) {
+            return
+        }
+        indexJob = scope.launch {
+            val key = "index:$id"
+            indexing = true
+            try {
+                if (index.isEmpty()) {
+                    val saved = cache.read(key)
+                    if (saved != null && saved.timestamp >= server.savedAt) {
+                        index = withContext(Dispatchers.Default) {
+                            saved.sections["all"].orEmpty().map { HomeTitle(this@ServerFeed, it) }
+                        }
+                        indexedAt = saved.timestamp
+                    }
+                }
+                val age = System.currentTimeMillis() - indexedAt
+                if (age in 0 until 900_000L) {
+                    indexing = false
+                    delay(900_000L - age)
+                }
+                delay(1500)
+                val network = posters.unmeteredRoute ?: return@launch
+                indexing = true
+                val rows = withContext(Dispatchers.IO) {
+                    enumerate(library) { posters.unmeteredRoute == network }
+                } ?: return@launch
+                ensureActive()
+                cache.replace(key, mapOf("all" to rows))
+                index = withContext(Dispatchers.Default) { rows.map { HomeTitle(this@ServerFeed, it) } }
+                indexedAt = System.currentTimeMillis()
+            } catch (_: MediaException) {
+                ensureActive()
+            } catch (_: IllegalStateException) {
+                ensureActive()
+            } finally {
+                if (isActive) {
+                    indexing = false
+                }
+            }
+        }
+    }
+
+    /** 同一目录按实际返回条数前进，遇到重复页、异常数量或网络变化就放弃这次快照。 */
+    private suspend fun enumerate(library: MediaLibrary, connected: () -> Boolean): List<HomeItem>? {
+        val folders = ArrayDeque<Pair<String, String>>()
+        if (type == Provider.FN) {
+            for (root in library.children("")) {
+                if (root.key.startsWith("folder:")) {
+                    folders.add(root.key.substringAfter(':') to root.name)
+                }
+            }
+            if (folders.isEmpty()) {
+                return null
+            }
+        } else {
+            folders.add("" to "")
+        }
+        val visited = mutableSetOf<String>()
+        val rows = linkedMapOf<String, HomeItem>()
+        var requests = 0
+        while (folders.isNotEmpty()) {
+            val (parent, label) = folders.removeFirst()
+            if (!visited.add(parent)) {
+                continue
+            }
+            var offset = 0
+            val pages = mutableSetOf<Pair<String?, String?>>()
+            while (true) {
+                if (!connected() || ++requests > 1500) {
+                    return null
+                }
+                val page = library.catalogPage(parent, offset)
+                if (page.items.isNotEmpty() && !pages.add(page.items.first().entry.key to page.items.last().entry.key)) {
+                    return null
+                }
+                for (item in page.items) {
+                    rows.putIfAbsent(item.entry.key, if (label.isBlank()) { item } else { item.copy(library = label) })
+                    if (rows.size > 50000) { return null }
+                }
+                if (parent.isNotEmpty()) {
+                    for (child in page.folders) {
+                        folders.add(child to label)
+                    }
+                }
+                val next = page.next ?: break
+                if (next <= offset) { return null }
+                offset = next
+            }
+        }
+        return rows.values.toList()
+    }
+
+    /** 可见海报优先命中内存，不为首帧启动多余协程。 */
+    fun thumbnail(entry: LibraryEntry, wide: Boolean): Bitmap? =
+        owner?.let { posters.peek(it, if (wide) { entry } else { entry.copy(backdropTag = "") }) }
+
     var sections by mutableStateOf(emptyMap<String, List<HomeTitle>>())
         private set
     var loading by mutableStateOf(true)
@@ -53,6 +164,9 @@ internal class ServerFeed(
 
     /** 首屏先恢复本机快照；短时间重启复用缓存，到期或网络切换才拉取。 */
     fun refresh(scope: CoroutineScope, force: Boolean = false) {
+        if (force) {
+            suspendNetwork()
+        }
         if (job?.isActive == true && !force) {
             return
         }
@@ -67,6 +181,7 @@ internal class ServerFeed(
                 connection = library
                 owner = library.downloadScope()
                 val snapshot = saved?.await()
+                indexLibrary(scope, library)
                 if (snapshot != null && snapshot.timestamp >= (server?.savedAt ?: Long.MAX_VALUE)) {
                     publish(snapshot.sections)
                     loading = false
@@ -95,6 +210,9 @@ internal class ServerFeed(
             } finally {
                 if (isActive) {
                     if (expired) {
+                        indexJob?.cancel()
+                        index = emptyList()
+                        indexing = false
                         sections = emptyMap()
                     }
                     loading = false
@@ -102,6 +220,7 @@ internal class ServerFeed(
             }
             if (expired && server != null) {
                 cache.replace(id, emptyMap())
+                cache.replace("index:$id", emptyMap())
             }
         }
     }
@@ -154,15 +273,58 @@ internal class ServerFeed(
         return posters.get(library, identity, entry.key, entry.coverTag, account = account)
     }
 
+    /** 网络消失时中断分页和轮询，保留当前快照并允许下次刷新。 */
+    fun suspendNetwork() {
+        indexJob?.cancel()
+        indexJob = null
+        job?.cancel()
+        job = null
+        indexing = false
+        loading = false
+    }
+
     /** 只关闭片架自己恢复的会话，临时连接由浏览器管理。 */
     override fun close() {
         job?.cancel()
+        indexJob?.cancel()
         if (temporary == null) {
             connection?.close()
         }
         connection = null
         owner = null
     }
+}
+
+internal class LibraryIndex(
+    val titles: List<HomeTitle> = emptyList(),
+    val searchable: List<HomeTitle> = emptyList(),
+    val alternatives: Map<String, List<HomeTitle>> = emptyMap(),
+    val collections: Map<String, List<HomeTitle>> = emptyMap(),
+)
+
+/** 固定本次片架与分页结果，在后台合并同一账号的重复条目，保留不同来源的版本。 */
+internal fun buildIndex(parts: List<Pair<Map<String, List<HomeTitle>>, List<HomeTitle>>>): LibraryIndex {
+    val unique = linkedMapOf<String, HomeTitle>()
+    for ((shelves, index) in parts) {
+        for (section in listOf("Movie", "Series")) {
+            for (title in shelves[section].orEmpty()) {
+                unique[title.key] = title
+            }
+        }
+        for (title in index) {
+            unique[title.key] = title
+        }
+    }
+    val titles = unique.values.sortedByDescending { it.item.date }
+    for ((shelves, _) in parts) {
+        for (row in shelves["Resume"].orEmpty()) {
+            unique.putIfAbsent(row.key, row)
+        }
+    }
+    val works = titles.filter { it.item.work != null }.groupBy(HomeTitle::workKey)
+    val sets = titles.filter { !it.item.collection.isNullOrBlank() }.groupBy { it.item.collection.orEmpty() }
+        .mapValues { (_, rows) -> rows.distinctBy(HomeTitle::workKey) }.filterValues { it.size > 1 }
+    return LibraryIndex(titles, unique.values.toList(), works, sets)
 }
 
 /** 多来源片架按日期交叉排列，电影和剧集只按外部作品编号合并，续播按账号和具体文件区分。 */
@@ -187,6 +349,7 @@ internal class HomeCatalog(
                 next.add(existing.firstOrNull { it.temporary === session } ?: ServerFeed(id, null, session, type, accounts, posters, cache))
             }
         }
+        if (existing.any { it !in next }) { index = LibraryIndex() }
         feeds = next
         existing.filterNot { it in next }.forEach(ServerFeed::close)
         for (feed in next) {
@@ -202,7 +365,22 @@ internal class HomeCatalog(
                 .distinctBy { if (type == "Resume") { it.key } else { it.item.work ?: it.key } }
         }
     }
-    val searchable by derivedStateOf { sections.values.flatMap { it.value }.distinctBy(HomeTitle::key) }
+    private var index by mutableStateOf(LibraryIndex())
+    val allTitles get() = index.titles
+    val searchable get() = index.searchable
+    val alternatives get() = index.alternatives
+    val collections get() = index.collections
+
+    init {
+        scope.launch {
+            snapshotFlow { feeds.map { it.sections to it.index } }.collectLatest { parts ->
+                val updated = withContext(Dispatchers.Default) { buildIndex(parts) }
+                if (parts == feeds.map { it.sections to it.index }) {
+                    index = updated
+                }
+            }
+        }
+    }
 
     /** 只在片架变动时重新排序和按作品去重，输入关键词时复用同一份索引。 */
     fun section(type: String): List<HomeTitle> = sections[type]?.value.orEmpty()
@@ -211,5 +389,6 @@ internal class HomeCatalog(
     override fun close() {
         feeds.forEach(ServerFeed::close)
         feeds = emptyList()
+        index = LibraryIndex()
     }
 }

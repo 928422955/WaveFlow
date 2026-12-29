@@ -29,6 +29,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
@@ -73,7 +75,7 @@ internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeT
 @Composable
 private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = false) {
     val poster by key(title.feed, title.entry.key, wide) {
-        produceState<ImageBitmap?>(null, title.entry.coverTag, title.entry.backdropTag) {
+        produceState(title.feed.thumbnail(title.entry, wide)?.asImageBitmap(), title.entry.coverTag, title.entry.backdropTag) {
             title.feed.poster(title.entry, wide)?.let { value = it.asImageBitmap() }
         }
     }
@@ -91,6 +93,13 @@ internal fun FeaturedTitles(
     titles: List<HomeTitle>, source: MediaSource, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
 ) {
     val pager = rememberPagerState { titles.size }
+    LaunchedEffect(pager.settledPage, titles) {
+        delay(380)
+        val next = titles.getOrNull(pager.settledPage + 1) ?: return@LaunchedEffect
+        if (source.posters.unmeteredRoute != null) {
+            next.feed.poster(next.entry, true)
+        }
+    }
     HorizontalPager(
         state = pager, contentPadding = PaddingValues(horizontal = 18.dp), pageSpacing = 12.dp,
         key = { titles[it].key },
@@ -220,6 +229,10 @@ internal fun OnlineActions(
                     close()
                 }
                 RoundIcon(R.drawable.ic_info, R.string.detail) { close(); open(title) }
+            }
+            val watched = source.collection.seen(title.key, title.entry.finished)
+            TextButton(onClick = { source.collection.mark(title.key, !watched); close() }) {
+                Text(stringResource(if (watched) { R.string.mark_unseen } else { R.string.mark_seen }))
             }
             if (title.item.progress > 0 && source.collection.visible(title.key, title.item.date)) {
                 TextButton(onClick = { source.collection.dismiss(title.key, title.item.date); close() }) {

@@ -95,6 +95,99 @@ pub(super) async fn home_items(
         .collect())
 }
 
+/// 只读取受支持的媒体条目；返回实际偏移，避免服务器缩小分页长度时漏片。
+fn catalog_rows(body: &Value, start: i32) -> Result<super::CatalogPage> {
+    let rows = body["Items"].as_array().ok_or("protocol")?;
+    let mut items = Vec::new();
+    let mut folders = Vec::new();
+    for row in rows {
+        let kind = row["Type"].as_str().unwrap_or_default();
+        if matches!(kind, "Movie" | "Series" | "Video") {
+            if let Some(title) = home_item(row, kind) {
+                items.push(title);
+            }
+            continue;
+        }
+        if row["IsFolder"] == true
+            && let Some(id) = row["Id"].as_str().and_then(|raw| identifier(raw).ok())
+        {
+            folders.push(id.to_string());
+        }
+    }
+    let count = i32::try_from(rows.len()).map_err(|_| "tooLarge")?;
+    let end = start.checked_add(count).ok_or("tooLarge")?;
+    let more = body["TotalRecordCount"]
+        .as_i64()
+        .map_or(count >= 150, |total| i64::from(end) < total);
+    if more && count == 0 {
+        return Err("protocol".into());
+    }
+    Ok(super::CatalogPage {
+        items,
+        folders,
+        next: more.then_some(end),
+    })
+}
+
+/// 飞牛按父目录遍历，其他媒体服务器从用户可见根目录递归读取，不向服务器发送搜索词。
+pub(super) async fn catalog_page(
+    source: &Source,
+    secret: &str,
+    parent: &str,
+    start: i32,
+) -> Result<super::CatalogPage> {
+    if !source.kind.is_media_server() || start < 0 {
+        return Err("invalid".into());
+    }
+    let user = identifier(&source.account)?;
+    let route = if source.kind == Kind::Jellyfin {
+        format!("Items?UserId={user}")
+    } else {
+        format!("Users/{user}/Items")
+    };
+    let mut request = client()?.get(format!("{}{route}", source.endpoint))
+        .timeout(Duration::from_secs(12))
+        .query(&[("StartIndex", start), ("Limit", 150)])
+        .query(&[("Fields", "OriginalTitle,People,Genres,UserData,ProviderIds,DateCreated,CollectionName,Overview"),
+                 ("EnableUserData","true"),("SortBy","SortName"),("SortOrder","Ascending")]);
+    if parent.is_empty() {
+        request = request.query(&[
+            ("Recursive", "true"),
+            ("IncludeItemTypes", "Movie,Series,Video"),
+        ]);
+    } else {
+        request = request.query(&[("ParentId", identifier(parent)?)]);
+    }
+    catalog_rows(
+        &json_body(source.media_request(request, secret)).await?,
+        start,
+    )
+}
+
+/// 预告片仅从同一账号的本地预告接口取得标识，播放时仍经原片授权。
+pub(super) async fn trailers(
+    source: &Source,
+    secret: &str,
+    id: &str,
+) -> Result<Vec<super::LibraryEntry>> {
+    if !source.kind.is_media_server() {
+        return Err("invalid".into());
+    }
+    let url = format!("{}Items/{}/LocalTrailers", source.endpoint, identifier(id)?);
+    let request = client()?
+        .get(url)
+        .query(&[("UserId", identifier(&source.account)?)]);
+    let body = json_body(source.media_request(request, secret)).await?;
+    Ok(body
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["Type"] == "Trailer")
+        .filter_map(|item| home_item(item, "Trailer").map(|title| title.entry))
+        .take(8)
+        .collect())
+}
+
 /// 飞牛的顶层 Items 只有资料库目录。带 ParentId 逐库取首页，限制每库数量、子目录深度和总请求数。
 async fn library_shelves(source: &Source, secret: &str) -> Result<Vec<super::HomeItem>> {
     let roots = source.browse(secret, "").await?;
@@ -214,6 +307,14 @@ fn home_item(item: &Value, section: &str) -> Option<super::HomeItem> {
         &item["DateCreated"]
     };
     Some(super::HomeItem {
+        people: cast(item).into_iter().map(|person| person.name).collect(),
+        collection: feature.film_set.clone(),
+        original_title: item["OriginalTitle"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect(),
         entry: Item {
             name,
             key: format!("{prefix}:{id}"),
@@ -272,6 +373,7 @@ pub(super) fn movie_details(
         })
         .collect();
     super::MovieDetails {
+        has_trailer: body["LocalTrailerCount"].as_u64().unwrap_or(0) > 0,
         entry,
         people: cast(body),
         logo: body["ImageTags"]["Logo"]
@@ -395,8 +497,24 @@ pub(super) fn episode_media(body: &Value) -> Vec<super::EpisodeMedia> {
                             (Some(width), Some(height)) => format!("{width} × {height} {codec}"),
                             _ => codec,
                         };
+                        let range = label(&stream["VideoRangeType"]);
+                        let range = if range.is_empty() {
+                            label(&stream["VideoRange"])
+                        } else {
+                            range
+                        };
+                        if !range.is_empty() {
+                            result.video.push_str(&format!(" · {range}"));
+                        }
                     }
-                    Some("Audio") if !name.is_empty() => result.audio.push(name),
+                    Some("Audio") if !name.is_empty() => {
+                        if let Some(channels) =
+                            stream["Channels"].as_u64().filter(|channels| *channels > 0)
+                        {
+                            name.push_str(&format!(" · {channels}ch"));
+                        }
+                        result.audio.push(name);
+                    }
                     Some("Subtitle") if !name.is_empty() => result.subtitles.push(name),
                     _ => {}
                 }
@@ -404,4 +522,26 @@ pub(super) fn episode_media(body: &Value) -> Vec<super::EpisodeMedia> {
             result
         })
         .collect()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    /// 分页使用原始条数推进，不能因为过滤目录或附加内容而重复同一页。
+    #[test]
+    fn page_offsets_and_credits() {
+        let body = serde_json::json!({"TotalRecordCount":11,"Items":[
+            {"Type":"Folder","Id":"root","IsFolder":true},
+            {"Type":"Movie","Id":"movie","Name":"Film","OriginalTitle":"Original","People":[{"Type":"Actor","Name":"Actor"}]},
+            {"Type":"Audio","Id":"song"}
+        ]});
+        let page = catalog_rows(&body, 6).unwrap();
+        assert_eq!(page.next, Some(9));
+        assert_eq!(page.folders, ["root"]);
+        assert_eq!(page.items[0].original_title, "Original");
+        assert_eq!(page.items[0].people, ["Actor"]);
+        assert!(catalog_rows(&body, 8).unwrap().next.is_none());
+        assert!(catalog_rows(&body, i32::MAX).is_err());
+    }
 }

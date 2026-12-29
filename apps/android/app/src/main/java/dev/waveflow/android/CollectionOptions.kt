@@ -22,6 +22,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,7 +39,8 @@ import org.json.JSONArray
 
 internal enum class Shelf(val label: Int) {
     RESUME(R.string.resume), MOVIES(R.string.home_movies), SHOWS(R.string.home_shows),
-    RECENT(R.string.recent), FAVORITES(R.string.favorites)
+    RECENT(R.string.recent), FAVORITES(R.string.favorites),
+    HISTORY(R.string.history_row), UNFINISHED(R.string.show_progress), SETS(R.string.movie_sets)
 }
 
 private val yearPattern = Regex("""(?<!\d)(?:19|20)\d{2}(?!\d)""")
@@ -66,6 +68,42 @@ internal data class Refinement(
 
 internal class CollectionOptions(context: Context) {
     private val store = context.getSharedPreferences("collection_options", Context.MODE_PRIVATE)
+    var sort by mutableStateOf(CatalogSort.entries.find { it.name == store.getString("sort", null) } ?: CatalogSort.ADDED)
+        private set
+    var columns by mutableIntStateOf(store.getInt("columns", 3).coerceIn(2, 6))
+        private set
+    private var marked by mutableStateOf(store.getStringSet("seen", null).orEmpty())
+    private var unseen by mutableStateOf(store.getStringSet("unseen", null).orEmpty())
+
+    /** 只改变本机观看分类，不改服务器记录和原始断点。 */
+    fun mark(key: String, seen: Boolean) {
+        val id = downloadId("local", key, "watched")
+        marked = if (seen) { marked + id } else { marked - id }
+        unseen = if (seen) { unseen - id } else { unseen + id }
+        store.edit { putStringSet("seen", marked); putStringSet("unseen", unseen) }
+    }
+
+    /** 手动标记优先于原始状态。 */
+    fun seen(key: String, fallback: Boolean): Boolean {
+        if (marked.isEmpty() && unseen.isEmpty()) {
+            return fallback
+        }
+        val id = downloadId("local", key, "watched")
+        return id in marked || (id !in unseen && fallback)
+    }
+
+    /** 记忆海报墙密度，限制最小可点面积。 */
+    fun resize(delta: Int) {
+        columns = (columns + delta).coerceIn(2, 6)
+        store.edit { putInt("columns", columns) }
+    }
+
+    /** 切换排序时保存用户明确选择的规则。 */
+    fun sortBy(mode: CatalogSort) {
+        sort = mode
+        store.edit { putString("sort", mode.name) }
+    }
+
     private val saved = store.getString("order", "").orEmpty().split(',')
     var order by mutableStateOf((saved.mapNotNull { name -> Shelf.entries.find { it.name == name } } + Shelf.entries).distinct())
         private set

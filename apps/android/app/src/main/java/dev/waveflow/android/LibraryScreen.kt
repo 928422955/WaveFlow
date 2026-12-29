@@ -3,7 +3,6 @@ package dev.waveflow.android
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -75,6 +74,11 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.animation.core.Animatable
+import kotlinx.coroutines.flow.collect
+import androidx.activity.compose.PredictiveBackHandler
+import kotlinx.coroutines.CancellationException
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
@@ -114,15 +118,17 @@ internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val ico
     DOWNLOADED(R.string.downloaded, R.drawable.ic_download),
     FAVORITES(R.string.favorites, R.drawable.ic_heart),
     STARTED(R.string.started, R.drawable.ic_screen),
-    UNWATCHED(R.string.unwatched, R.drawable.ic_bookmark);
+    UNWATCHED(R.string.unwatched, R.drawable.ic_bookmark),
+    WATCHED(R.string.watched, R.drawable.ic_play);
 
     /** 分类只依赖本地索引，不把过期或未播放文件当成观看中。 */
-    fun includes(video: Video): Boolean = when (this) {
+    fun includes(video: Video, options: CollectionOptions): Boolean = when (this) {
         ALL -> true
         DOWNLOADED -> video.downloaded
         FAVORITES -> video.favorite
         STARTED -> video.position > 0
-        UNWATCHED -> video.position == 0 && video.played == 0L
+        UNWATCHED -> !options.seen(video.uri.toString(), video.position > 0 || video.played > 0)
+        WATCHED -> options.seen(video.uri.toString(), video.played > 0 && video.position == 0)
     }
 }
 
@@ -142,7 +148,7 @@ internal fun LibraryScreen(
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var group by rememberSaveable { mutableStateOf(LibraryGroup.ALL) }
     var query by remember { mutableStateOf("") }
-    var byName by rememberSaveable { mutableStateOf(false) }
+    val order = source.collection.sort
     var detailKey by rememberSaveable { mutableStateOf<String?>(null) }
     var browsing by rememberSaveable { mutableStateOf(false) }
     var storage by rememberSaveable { mutableStateOf(false) }
@@ -172,7 +178,7 @@ internal fun LibraryScreen(
         reconnecting && source.provider != null && !source.offline -> Page.BROWSE
         downloads -> Page.DOWNLOADS
         storage -> Page.STORAGE
-        browsing && source.provider != null && !source.offline -> Page.BROWSE
+        browsing && source.provider != null -> Page.BROWSE
         detail != null -> Page.DETAIL
         else -> Page.LIBRARY
     }
@@ -185,7 +191,7 @@ internal fun LibraryScreen(
         reconnecting = false
         browsing = false
     }
-    BackHandler(enabled = page == Page.BROWSE) { source.back(exitBrowser) }
+    var backProgress by remember { mutableFloatStateOf(0f) }
     val addMedia = {
         if (source.offline) {
             onAdd()
@@ -210,7 +216,7 @@ internal fun LibraryScreen(
         }
     }
     LaunchedEffect(source.addedServer, source.offline) {
-        if (lastAdded != source.addedServer || source.offline) {
+        if (lastAdded != source.addedServer) {
             lastAdded = source.addedServer
             browsing = false
             searching = false
@@ -226,11 +232,12 @@ internal fun LibraryScreen(
     }
     val confirmStream = rememberTransferAction(playing = true)
     val playTitle: (HomeTitle) -> Unit = { title ->
-        val copy = source.homeCopy(title)
-        if (copy == null) {
-            confirmStream { source.playHome(title, it) { movie -> onStream(movie, false) } }
-        } else {
-            onPlay(copy)
+        val preferred = source.playableTitle(title)
+        val copy = source.homeCopy(preferred)
+        when {
+            copy != null -> onPlay(copy)
+            preferred.feed.connection == null || preferred.feed.unavailable -> openTitle(preferred)
+            else -> confirmStream { source.playHome(preferred, it) { movie -> onStream(movie, false) } }
         }
     }
     val openDownloads = {
@@ -258,7 +265,22 @@ internal fun LibraryScreen(
         Modifier.fillMaxSize().background(Ink)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
     ) {
-        SharedTransitionLayout {
+        PredictiveBackHandler(enabled = page == Page.BROWSE || page == Page.DETAIL) { events ->
+            try {
+                events.collect { backProgress = it.progress }
+                if (page == Page.BROWSE) { source.back(exitBrowser) } else { detailKey = null }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } finally {
+                backProgress = 0f
+            }
+        }
+        SharedTransitionLayout(Modifier.graphicsLayer {
+            val amount = backProgress
+            scaleX = 1f - amount * 0.08f
+            scaleY = scaleX
+            translationX = size.width * amount * 0.16f
+        }) {
             val transitions = this
             AnimatedContent(
                 targetState = route,
@@ -311,8 +333,7 @@ internal fun LibraryScreen(
                                     letterSpacing = (-0.8).sp, fontWeight = FontWeight.Bold, maxLines = 1)
                                 if (tab == Tab.LIBRARY) {
                                     RoundIcon(R.drawable.ic_tune, R.string.refine) { filtering = true }
-                                    val action = if (byName) { R.string.sort_new } else { R.string.sort }
-                                    RoundIcon(R.drawable.ic_arrow_down_up, action) { byName = !byName }
+                                    OrderMenu(source.collection)
                                 }
                                 RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
                                 if (tab != Tab.PROFILE) {
@@ -325,11 +346,7 @@ internal fun LibraryScreen(
                                 Text(stringResource(message), Modifier.padding(20.dp), MaterialTheme.colorScheme.error)
                             }
                             Box(Modifier.weight(1f)) {
-                                AnimatedContent(tab, transitionSpec = {
-                                    val direction = targetState.ordinal.compareTo(initialState.ordinal)
-                                    (fadeIn(tween(155)) + slideInHorizontally(tween(185)) { direction * it / 18 })
-                                        .togetherWith(fadeOut(tween(95)))
-                                }, label = "library-section") { section ->
+                                TabPane(tab) { section ->
                                     pages.SaveableStateProvider(section.name) {
                                         Column(Modifier.fillMaxSize()) {
                                             when (section) {
@@ -349,28 +366,27 @@ internal fun LibraryScreen(
                                                 Tab.LIBRARY -> {
                                                     Filters(group) { group = it }
                                                     val filters = source.collection.filters
-                                                    val local = remember(group, videos) { videos.filter(group::includes) }
-                                                    val filtered = remember(local, filters, byName) {
+                                                    val local by remember(group, videos) {
+                                                        derivedStateOf { videos.filter { group.includes(it, source.collection) } }
+                                                    }
+                                                    val filtered = remember(local, filters, order) {
                                                         val matches = local.filter(filters::accepts)
-                                                        if (byName) { matches.sortedBy { it.title.lowercase() } } else { matches }
+                                                        matches.localOrder(order)
                                                     }
-                                                    val online by remember(source, group) {
-                                                        derivedStateOf { source.libraryTitles(group) }
-                                                    }
-                                                    val titles = remember(online, filters, byName) {
-                                                        val matches = online.filter(filters::accepts).distinctBy { it.item.work ?: it.key }
-                                                        if (byName) { matches.sortedBy { it.entry.name.lowercase() } } else { matches }
-                                                    }
+                                                    val rows = catalogRows(source, group, filters, order)
+                                                    val online = rows?.first.orEmpty()
+                                                    val titles = rows?.second.orEmpty()
                                                     if (filtering && tab == Tab.LIBRARY && page == Page.LIBRARY) {
                                                         FilterSheet(source, local, online) { filtering = false }
                                                     }
                                                     when {
                                                         videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
+                                                        filtered.isEmpty() && rows == null -> Unit
                                                         filtered.isEmpty() && titles.isEmpty() -> EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
                                                             group = LibraryGroup.ALL
                                                             source.collection.apply(Refinement())
                                                         }
-                                                        else -> key(group, filters, byName) {
+                                                        else -> key(group, filters, order) {
                                                             PosterGrid(filtered, show, quick, titles, openTitle, source.collection, group)
                                                         }
                                                     }
@@ -584,4 +600,20 @@ internal fun SearchBar(query: String, @StringRes hint: Int = R.string.search_hin
             }
         }
     }
+}
+
+/** 切栏不同时布局两棵海报树；偏移和渐显只更新新页图层。 */
+@Composable
+private fun TabPane(tab: Tab, content: @Composable (Tab) -> Unit) {
+    var last by remember { mutableStateOf(tab) }
+    val progress = remember(tab) { Animatable(if (last == tab) { 1f } else { 0.76f }) }
+    val direction = remember(tab) { (tab.ordinal - last.ordinal).compareTo(0) }
+    LaunchedEffect(tab) {
+        last = tab
+        progress.animateTo(1f, tween(165))
+    }
+    Box(Modifier.fillMaxSize().graphicsLayer {
+        alpha = progress.value
+        translationX = direction * (1f - alpha) * 42.dp.toPx()
+    }) { content(tab) }
 }

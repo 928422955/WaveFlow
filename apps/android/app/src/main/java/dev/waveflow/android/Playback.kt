@@ -59,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -69,6 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
@@ -112,6 +114,7 @@ internal fun Playback(
     play: (Video) -> Unit,
     initialTracks: Boolean,
     onlineNext: (() -> Unit)? = null,
+    queue: List<QueueEntry> = emptyList(),
     retry: (suspend (Network?) -> Unit)? = null,
 ) {
     val controls = remember { PlayerControls() }
@@ -169,8 +172,16 @@ internal fun Playback(
     }
     AutoHide(player, controls, panel != null)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        val miniature = (LocalActivity.current as? MainActivity)?.miniature == true
-        VideoSurface(player, miniature, panel == null)
+        val activity = LocalActivity.current as? MainActivity
+        val miniature = activity?.miniature == true
+        val sleep = activity?.sleep ?: remember { SleepTimer() }
+        val advance: (() -> Unit)? = if (next == null) { onlineNext } else { { play(next) } }
+        val activeIndex = queue.indexOfFirst { it.active }
+        val preview = next?.title ?: queue.getOrNull(activeIndex + 1)?.label
+        VideoSurface(player, miniature, panel == null, if (next == null) { null } else { advance })
+
+        PlaybackEnd(player, sleep, advance, preview, !miniature && panel == null && !controls.locked,
+            Modifier.zIndex(1f).align(Alignment.Center).padding(horizontal = 28.dp).widthIn(max = 400.dp).fillMaxWidth())
         if (miniature) {
             return@Box
         }
@@ -216,7 +227,6 @@ internal fun Playback(
                 tween(if (shown) { 190 } else { 145 }), label = "playerChrome",
             )
             val placed = remember(progress) { derivedStateOf { progress.value > 0f } }
-            val advance: (() -> Unit)? = if (next == null) { onlineNext } else { { play(next) } }
             val required = if (advance == null) { 280 } else { 394 }
             val compact = (maxWidth - side * 2).value / density.fontScale < required
             val topGap = if (portrait && !player.cropped && player.aspect > 0f) {
@@ -319,7 +329,9 @@ internal fun Playback(
                     val frame = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
                     when (lastPanel) {
                         PlayerPanel.TRACKS -> TrackPicker(player, frame.imePadding(), null, captions, sheet != null)
-                        PlayerPanel.INFO -> MediaInfo(player, frame, null)
+                        PlayerPanel.INFO -> PlaybackTools(player, queue, sleep, frame, dismiss) {
+                            MediaInfo(player, Modifier)
+                        }
                     }
                 }
             }
@@ -337,7 +349,9 @@ internal fun Playback(
                         .clip(RoundedCornerShape(26.dp)).background(Panel.copy(alpha = 0.98f)).padding(12.dp)
                     when (lastPanel) {
                         PlayerPanel.TRACKS -> TrackPicker(player, Modifier.imePadding().then(frame), dismiss, captions)
-                        PlayerPanel.INFO -> MediaInfo(player, frame, dismiss)
+                        PlayerPanel.INFO -> PlaybackTools(player, queue, sleep, frame, dismiss) {
+                            MediaInfo(player, Modifier)
+                        }
                     }
                 }
             }
@@ -464,7 +478,7 @@ private fun PlayerHeader(
                 if (player.cropped || player.smartFrame || player.zoom != 1f) { Orange } else { Color.White })
         }
         IconButton(onClick = { open(PlayerPanel.INFO) }, enabled = player.ready) {
-            Icon(painterResource(R.drawable.ic_info), stringResource(R.string.media_info), Modifier.size(23.dp), Color.White)
+            Icon(painterResource(R.drawable.ic_more), stringResource(R.string.play_tools), Modifier.size(23.dp), Color.White)
         }
     }
 }
@@ -690,16 +704,15 @@ private fun CaptionButton(player: LocalPlayer, controls: PlayerControls, open: (
 
 /** 信息面板只显示播放器返回的可用字段，横屏时可滚动。 */
 @Composable
-private fun MediaInfo(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?) {
+private fun MediaInfo(player: LocalPlayer, modifier: Modifier) {
     val context = LocalContext.current
-    val rows = remember(player) { player.mediaInfo(context) }
-    Column(modifier) {
-        if (dismiss != null) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.media_info), Modifier.weight(1f).padding(start = 12.dp), Color.White, fontWeight = FontWeight.Bold)
-                RoundIcon(R.drawable.ic_close, R.string.dismiss, click = dismiss)
-            }
+    val rows by produceState(player.mediaInfo(context), player) {
+        while (true) {
+            delay(1500)
+            value = player.mediaInfo(context)
         }
+    }
+    Column(modifier) {
         LazyColumn {
             items(rows) { (label, value) ->
                 Row(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -745,12 +758,16 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
         player.subtitles
     }
     Column(modifier) {
+        if (captions.aligning) {
+            CaptionTimeline(player, captions::back)
+            return@Column
+        }
         if (captions.tuning) {
-            SubtitleTuning(player, captions::back, secondary)
+            SubtitleTuning(player, captions::back, secondary) { captions.aligning = true }
             return@Column
         }
         if (captions.searching) {
-            SubtitlePicker(captions) {}
+            SubtitlePicker(captions, player) {}
             return@Column
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -823,14 +840,14 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                 }
                 items(tracks, key = { it.id }) { track ->
                     val name = track.name.ifBlank { stringResource(R.string.track_number, track.id) }
-                    TrackRow(name, track.codec, track.selected) { player.selectTrack(sound, track.id) }
+                    TrackRow(name, listOf(track.attributes, track.codec).filter(String::isNotBlank).joinToString(" · "), track.selected) { player.selectTrack(sound, track.id) }
                 }
             }
         }
         if (sound) {
             choices()
         } else {
-            SubtitlePicker(captions, choices)
+            SubtitlePicker(captions, player, choices)
         }
     }
 }

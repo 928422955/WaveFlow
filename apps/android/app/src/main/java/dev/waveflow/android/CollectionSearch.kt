@@ -22,6 +22,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.flowOn
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** 保留来源和作品的对应关系；收藏、续播和未看分类同时支持已连接片库。 */
@@ -29,19 +33,37 @@ internal fun MediaSource.libraryTitles(group: LibraryGroup): List<HomeTitle> {
     if (group == LibraryGroup.DOWNLOADED) {
         return emptyList()
     }
-    return catalog.feeds.flatMap { feed ->
-        if (group == LibraryGroup.STARTED) {
-            feed.sections["Resume"].orEmpty()
-        } else {
-            feed.sections["Movie"].orEmpty() + feed.sections["Series"].orEmpty()
-        }
-    }.filter { title ->
+    val candidates = if (group == LibraryGroup.STARTED) {
+        catalog.section("Resume")
+    } else {
+        catalog.allTitles
+    }
+    return candidates.filter { title ->
         when (group) {
             LibraryGroup.FAVORITES -> favoriteTitle(title.entry.key, title.feed.id)
-            LibraryGroup.UNWATCHED -> !title.entry.finished && title.entry.position == 0 && homeCopy(title) == null
+            LibraryGroup.WATCHED -> collection.seen(title.key, title.entry.finished) && homeCopy(title) == null
+            LibraryGroup.UNWATCHED -> !collection.seen(title.key, title.entry.finished || title.entry.position > 0) && homeCopy(title) == null
             else -> homeCopy(title) == null
         }
-    }.sortedByDescending { it.item.date }
+    }
+}
+
+/** 订阅本机副本、已看和收藏的变更；大库筛选、去重、排序不占用绘制线程。 */
+@Composable
+internal fun catalogRows(source: MediaSource, group: LibraryGroup, filters: Refinement? = null,
+    order: CatalogSort = CatalogSort.ADDED): Pair<List<HomeTitle>, List<HomeTitle>>? {
+    val result by produceState<Pair<List<HomeTitle>, List<HomeTitle>>?>(null, source, group, filters to order) {
+        snapshotFlow {
+            val rows = source.libraryTitles(group)
+            if (filters == null) {
+                rows to rows
+            } else {
+                val matches = rows.filter(filters::accepts).distinctBy(HomeTitle::workKey)
+                rows to if (order == CatalogSort.ADDED) { matches } else { matches.remoteOrder(order) }
+            }
+        }.flowOn(Dispatchers.Default).collect { value = it }
+    }
+    return result
 }
 
 /** 组合关键词只在本地索引内匹配，输入变化时撤销旧结果。 */
@@ -70,21 +92,27 @@ internal fun CollectionSearch(
     }
     val remote = source.catalog.searchable
     val words = remember(term) { term.split(Regex("""\s+""")).filter { it.isNotBlank() } }
-    val results by produceState<Pair<List<Video>, List<HomeTitle>>?>(null, videos, remote, words) {
+    val results by produceState<Triple<List<Video>, List<HomeTitle>, List<String>>?>(null, videos, remote, words) {
+        if (words.isNotEmpty()) { delay(100) }
         value = withContext(Dispatchers.Default) {
             val local = videos.filter { video ->
                 val text = video.title + " " + video.info.summary + " " + video.episode?.label.orEmpty()
-                words.all { text.contains(it, ignoreCase = true) }
+                matchesWords(text, words)
             }
+            val people = linkedSetOf<String>()
             val online = remote.filter { title ->
+                ensureActive()
                 val entry = title.entry
                 val text = entry.name + " " + entry.detail + " " + entry.genres.joinToString(" ") + " " + title.item.library
-                words.all { text.contains(it, ignoreCase = true) }
+                val cast = if (words.isEmpty()) { emptyList() } else { title.item.people.filter { matchesWords(it, words) } }
+                people.addAll(cast)
+                cast.isNotEmpty() || matchesWords(text + " " + title.item.originalTitle + " " +
+                    title.item.collection.orEmpty() + " " + title.item.people.joinToString(" "), words)
             }
-            local to online
+            Triple(local, source.merged(online), people.take(12))
         }
     }
-    results?.let { (local, online) ->
-        key(words) { SearchResults(local, show, quick, online, open) }
+    results?.let { (local, online, people) ->
+        key(words) { SearchResults(local, show, quick, online, open, people, change, source.catalog.feeds.any { it.indexing }) }
     }
 }

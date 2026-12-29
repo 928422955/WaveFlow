@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     private val videos get() = app.videos
     private var player by mutableStateOf<LocalPlayer?>(null)
     internal var pipAllowed = false
+    internal val sleep = SleepTimer()
     internal var miniature by mutableStateOf(false)
         private set
     private var openTracks = false
@@ -138,7 +139,32 @@ class MainActivity : ComponentActivity() {
                         } else {
                             null
                         }
-                        Playback(active, window, videoName, { leavePlayback() }, episode, next, { leavePlayback(it) }, openTracks, onlineNext) {
+                        val queue = remember(active, videos, source.folder, source.offline) {
+                            val season = active.season
+                            val remote = source.folder?.takeIf { following != null || source.sameSeason(active.origin) }
+                            when {
+                                season == null -> emptyList()
+                                remote != null && !source.offline -> source.episodeStates(remote).map { row ->
+                                    QueueEntry(row.entry.detail + "  " + row.entry.name,
+                                        row.entry.key == active.origin?.entry?.key, row.copy != null) {
+                                        if (row.copy != null) {
+                                            leavePlayback(row.copy)
+                                        } else {
+                                            confirm { network ->
+                                                source.playEpisode(row.entry, network) { movie ->
+                                                    if (player === active && !active.closing) { leavePlayback(online = movie) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> videos.filter { it.downloaded && it.episode?.season == season }
+                                    .sortedBy { it.episode?.number }.map { video ->
+                                        QueueEntry(video.title, video.uri == active.uri, true) { leavePlayback(video) }
+                                    }
+                            }
+                        }
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, { leavePlayback(it) }, openTracks, onlineNext, queue) {
                             retryStream(active, it)
                         }
                     }
@@ -379,6 +405,7 @@ class MainActivity : ComponentActivity() {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             show(WindowInsetsCompat.Type.systemBars())
         }
+        sleep.set(0)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         previousRotationAnimation?.let { previous ->
             window.attributes = window.attributes.apply { rotationAnimation = previous }

@@ -70,6 +70,8 @@ try {
     Invoke-Suite 'PreviewUpdateTest' 4 @()
     Invoke-Suite 'ProviderTest' 4 @()
     Invoke-Suite 'WatchSyncTest' 2 @('-e','isolated','true')
+    Invoke-Suite 'LibraryPlaybackTest' 6 @()
+    Invoke-Suite 'HomeCacheTest' 2 @()
     Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
     Invoke-Suite 'StreamRecoveryTest' 2 @('-e','fixture','true','-e','isolated','true')
     adb -s $Device shell test -s /sdcard/Download/WaveFlow-Letterbox.mkv

@@ -28,6 +28,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,7 +65,11 @@ import androidx.compose.ui.unit.sp
 
 /** 搜索入口直接使用当前片名，铅笔单独进入编辑，不把输入表单常驻在轨道列表上方。 */
 @Composable
-internal fun SubtitlePicker(session: SubtitleSession, tracks: @Composable () -> Unit) {
+internal fun SubtitlePicker(session: SubtitleSession, player: LocalPlayer? = null, tracks: @Composable () -> Unit) {
+    session.preview?.let { match ->
+        PreviewSubtitle(session, match)
+        return
+    }
     if (session.searching) {
         SubtitleSearchBar(session)
         if (!session.editing) {
@@ -83,6 +91,7 @@ internal fun SubtitlePicker(session: SubtitleSession, tracks: @Composable () -> 
                 }
             }
         }
+        if (player != null) { CaptionFile(player) }
         if (session.query.isNotBlank()) {
             IconButton(onClick = session::beginEdit, modifier = Modifier.testTag("subtitle-edit")) {
                 Icon(painterResource(R.drawable.ic_edit_title), stringResource(R.string.caption_edit), Modifier.size(19.dp), Muted)
@@ -226,7 +235,7 @@ private fun SubtitleResults(session: SubtitleSession) {
             items(visible, key = { it.url.toString() }) { match ->
                 val current = session.applying == match
                 val language = match.languageLabel()?.let { stringResource(it) } ?: match.language
-                val subtitle = listOf(language, match.format.uppercase()).filter { it.isNotBlank() }.joinToString("  ·  ")
+                val subtitle = listOf(language, match.format.uppercase(), if (match.seconds > 0) { clock(match.seconds) } else { "" }).filter { it.isNotBlank() }.joinToString("  ·  ")
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = session.pending == null, role = Role.Button,
@@ -247,8 +256,48 @@ private fun SubtitleResults(session: SubtitleSession) {
                         current && session.pending != null ->
                             CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
                         current && error != null -> Text(stringResource(R.string.retry), color = Orange, fontSize = 14.sp)
-                        match.seconds > 0 -> Text(clock(match.seconds), color = Muted, fontSize = 13.sp)
+                        else -> TextButton(onClick = { session.preview = match }, enabled = session.pending == null) {
+                            Text(stringResource(R.string.preview_lines))
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+/** 预览按需取前几句，返回不写字幕文件、不切换音轨。 */
+@Composable
+private fun PreviewSubtitle(session: SubtitleSession, match: SubtitleMatch) {
+    val app = LocalContext.current.applicationContext as WaveFlowApp
+    val sample by produceState<List<CaptionLine>?>(null, match) {
+        value = try {
+            val data = session.previewBytes(app, match)
+            withContext(Dispatchers.Default) { captionLines(data.decodeToString(), 10) }
+        } catch (_: IOException) {
+            emptyList()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = session::back) {
+            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(20.dp), Color.White)
+        }
+        Text(match.name, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TextButton(onClick = { session.preview = null; session.select(match) }, enabled = !sample.isNullOrEmpty()) {
+            Text(stringResource(R.string.use_sub))
+        }
+    }
+    val rows = sample
+    when {
+        rows == null -> CircularProgressIndicator(Modifier.padding(18.dp).size(24.dp), color = Orange)
+        rows.isEmpty() -> Text(stringResource(R.string.no_lines), Modifier.padding(14.dp), color = Muted)
+        else -> LazyColumn(Modifier.heightIn(max = 300.dp)) {
+            items(rows) { line ->
+                Row(Modifier.padding(12.dp)) {
+                    Text(clock(line.time.toInt()), color = Muted)
+                    Text(line.text, Modifier.padding(start = 12.dp), color = Color.White, maxLines = 2)
                 }
             }
         }

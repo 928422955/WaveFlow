@@ -165,18 +165,25 @@ internal fun Home(
         }
     }
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
-    val remoteFavorites by remember(source) { derivedStateOf { source.libraryTitles(LibraryGroup.FAVORITES) } }
+    val remoteFavorites = catalogRows(source, LibraryGroup.FAVORITES)?.first.orEmpty()
     val catalog = source.catalog
+    val history = remember(videos) { videos.filter { it.played > 0L }.sortedByDescending { it.played }.take(12) }
+    val activeShows = remember(videos) {
+        videos.filter { it.position > 0 && it.episode != null }.sortedByDescending { it.played }.distinctBy { it.episode?.season }
+    }
     val resume by remember(source) {
         derivedStateOf { catalog.section("Resume").filter { options.visible(it.key, it.item.date) && source.homeCopy(it) == null } }
     }
-    val movies = catalog.section("Movie")
+    val movies by remember(source) { derivedStateOf { catalog.section("Movie").map(source::playableTitle) } }
     val shows = catalog.section("Series")
     val fallback = remember(movies, shows) { (movies + shows).sortedByDescending { it.item.date }.take(6) }
     val hasRows = options.order.any { shelf ->
         shelf.name !in hidden && when (shelf) {
             Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || fallback.isNotEmpty() ||
                 (catalog.feeds.isEmpty() && videos.any { it.position == 0 })
+            Shelf.HISTORY -> history.isNotEmpty()
+            Shelf.UNFINISHED -> activeShows.isNotEmpty()
+            Shelf.SETS -> catalog.collections.isNotEmpty()
             Shelf.RECENT -> videos.isNotEmpty()
             Shelf.MOVIES -> movies.isNotEmpty()
             Shelf.SHOWS -> shows.isNotEmpty()
@@ -216,6 +223,23 @@ internal fun Home(
                     }
                     if (local.isNotEmpty() || resume.size > 6) {
                         onlineShelf(shelf, resume, openTitle)
+                    }
+                }
+                Shelf.HISTORY -> if (history.isNotEmpty()) {
+                    item("history") { VideoShelf(history, shelf.label, show, quick) { browse(LibraryGroup.ALL) } }
+                }
+                Shelf.UNFINISHED -> if (activeShows.isNotEmpty()) {
+                    item("unfinished") { VideoShelf(activeShows, shelf.label, show, quick) { browse(LibraryGroup.STARTED) } }
+                }
+                Shelf.SETS -> for ((name, films) in catalog.collections.entries.take(6)) {
+                    item("set:$name") {
+                        Text(name, Modifier.padding(start = 20.dp, bottom = 12.dp), Color.White,
+                            fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(films, key = { it.key }) { film ->
+                                HomePoster(film, Modifier.fillParentMaxWidth(0.31f), openTitle, "set:$name")
+                            }
+                        }
                     }
                 }
                 Shelf.MOVIES -> onlineShelf(shelf, movies, openTitle)
@@ -429,6 +453,10 @@ internal fun QuickActions(
                 RoundIcon(icon, label) { close(); favorite(video) }
                 RoundIcon(R.drawable.ic_info, R.string.detail) { close(); show(video) }
             }
+            val watched = options.seen(video.uri.toString(), video.played > 0 && video.position == 0)
+            TextButton(onClick = { options.mark(video.uri.toString(), !watched); close() }) {
+                Text(stringResource(if (watched) { R.string.mark_unseen } else { R.string.mark_seen }))
+            }
             if (video.position > 0 && options.visible(video.uri.toString(), video.played.toString())) {
                 TextButton(onClick = {
                     options.dismiss(video.uri.toString(), video.played.toString())
@@ -492,8 +520,8 @@ internal fun PosterGrid(
     }
     LazyVerticalGrid(
         state = state,
-        modifier = Modifier.testTag("library-posters"),
-        columns = GridCells.Adaptive(98.dp),
+        modifier = Modifier.testTag("library-posters").posterDensity(options),
+        columns = GridCells.Fixed(options.columns),
         contentPadding = PaddingValues(20.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -512,19 +540,30 @@ internal fun PosterGrid(
 internal fun SearchResults(
     matches: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
     online: List<HomeTitle>, open: (HomeTitle) -> Unit,
+    people: List<String>, change: (String) -> Unit, indexing: Boolean,
 ) {
     LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (online.isNotEmpty()) {
+        if (people.isNotEmpty()) {
             item {
+                Text(stringResource(R.string.performers), color = Muted)
+                LazyRow {
+                    items(people) { name -> TextButton(onClick = { change(name) }) { Text(name, color = Orange) } }
+                }
+            }
+        }
+        for ((series, rows) in online.groupBy { it.entry.folder }) {
+            item {
+                Text(stringResource(if (series) { R.string.kind_show } else { R.string.kind_movie }),
+                    Modifier.padding(bottom = 10.dp), color = Muted)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(online, key = { it.key }) { title ->
+                    items(rows, key = { it.key }) { title ->
                         HomePoster(title, Modifier.fillParentMaxWidth(0.34f), open)
                     }
                 }
             }
         }
         if (matches.isEmpty() && online.isEmpty()) {
-            item { Text(stringResource(R.string.results_empty), color = Muted) }
+            item { Text(stringResource(if (indexing) { R.string.index_active } else { R.string.results_empty }), color = Muted) }
         }
         items(matches, key = { it.uri.toString() }) { video ->
             Row(

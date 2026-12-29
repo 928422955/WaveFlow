@@ -10,6 +10,34 @@ import uniffi.waveflow_mobile.HomeItem
 import uniffi.waveflow_mobile.LibraryEntry
 
 class HomeCacheTest {
+    /** 同名但编号不同的影片不合并，同一作品的多个来源仍可切换；续播不吞掉另一集。 */
+    @Test
+    fun mergeCatalog() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val app = context.applicationContext as WaveFlowApp
+        val accounts = SavedServers(context)
+        HomeCache(context).use { cache ->
+            val first = ServerFeed("one", null, null, Provider.FN, accounts, app.source.posters, cache)
+            val second = ServerFeed("two", null, null, Provider.JELLYFIN, accounts, app.source.posters, cache)
+            val entry = LibraryEntry("video:1", "One", false, "2024", "", "", "", emptyList(), null,
+                45, 123, false, "today", null)
+            val movie = HomeItem(entry, "Movie:tmdb:1", "Library", "2024", 7, listOf("演员"), "系列", "Original")
+            val firstTitle = HomeTitle(first, movie)
+            val duplicate = HomeTitle(second, movie)
+            val remake = HomeTitle(second, movie.copy(entry = entry.copy(key = "video:2"), work = "Movie:tmdb:2"))
+            val episode = HomeTitle(second, movie.copy(entry = entry.copy(key = "video:3"), work = "Episode:tmdb:1"))
+            val next = HomeTitle(second, episode.item.copy(entry = entry.copy(key = "video:4")))
+            val index = buildIndex(listOf(
+                mapOf("Movie" to listOf(firstTitle)) to listOf(firstTitle),
+                mapOf("Resume" to listOf(episode, next)) to listOf(duplicate, remake),
+            ))
+            assertEquals(3, index.titles.size)
+            assertEquals(2, index.alternatives["Movie:tmdb:1"]?.size)
+            assertEquals(2, index.collections["系列"]?.size)
+            assertEquals(4, index.searchable.distinctBy(HomeTitle::workKey).size)
+        }
+    }
+
     /** 重开数据库仍能恢复片架顺序和断点，更新或删除一个账号不会影响另一个。 */
     @Test
     fun restoreAndReplaceByAccount() = runBlocking<Unit> {
@@ -18,7 +46,7 @@ class HomeCacheTest {
         val second = UUID.randomUUID().toString()
         val entry = LibraryEntry("video:one", "One", false, "2024", "poster", "wide", "Summary",
             listOf("Drama", "History"), null, 45, 123, false, "today", null)
-        val movie = HomeItem(entry, null, "Library", "2024-01", 7)
+        val movie = HomeItem(entry, null, "Library", "2024-01", 7, listOf("演员"), "系列", "Original")
         val another = movie.copy(entry = entry.copy(key = "video:two", name = "Two", rating = 8.2), work = "id")
         val rows = mapOf("Movie" to listOf(another, movie), "Resume" to listOf(movie))
         try {
