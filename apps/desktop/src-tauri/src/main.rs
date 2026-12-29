@@ -1512,6 +1512,16 @@ async fn control(
         state.generation.fetch_add(1, Ordering::SeqCst);
         return session.stop();
     }
+    if let Control::RemoveSubtitle(track) = action {
+        if generation.is_none() {
+            return Err("invalid".into());
+        }
+        session.player.as_mut().ok_or("playback")?.control(action)?;
+        session.subtitle_choice.begin(false)?;
+        session.external.retain(|_, id| *id != track);
+        session.files.retain(|_, (id, _)| *id != track);
+        return Ok(None);
+    }
     if matches!(action, Control::Subtitle(_)) {
         session.subtitle_choice.begin(restore == Some(true))?;
     }

@@ -1,22 +1,18 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ArrowDown, ArrowUp, ChevronRight, Eye, EyeOff, SlidersHorizontal, X } from 'lucide-vue-next'
+import { ChevronRight, Eye, EyeOff, GripVertical, RotateCcw, SlidersHorizontal, X } from 'lucide-vue-next'
+import { ReorderGroup, ReorderItem } from 'motion-v'
 import { useI18n } from 'vue-i18n'
 import { homeLayout, type HomeLayout } from './discovery'
 
 const props=defineProps<{unified:boolean,settings?:boolean}>()
 const layout=defineModel<HomeLayout>({required:true})
 const dialog=ref<HTMLDialogElement>()
+const editing=ref(false)
 const {t}=useI18n()
 
-/** 移动一格并保留键盘焦点，边界操作不写偏好。 */
-function shift(index:number,step:number) {
-  const order=layout.value.order.slice()
-  const target=index+step
-  if (target<0 || target>=order.length) {
-    return
-  }
-  order.splice(target,0,...order.splice(index,1))
+/** 排序只改变显示顺序，不改变各栏目的可见性。 */
+function reorder(order:string[]) {
   layout.value={...layout.value,order}
 }
 
@@ -31,40 +27,44 @@ function toggle(name:string) {
 </script>
 
 <template>
-  <button v-if="settings" class="pref-link" data-testid="settings-layout" @click="dialog?.showModal()">{{t('settings.customize')}}<ChevronRight/></button>
-  <button v-else data-testid="home-layout" :aria-label="t('editHome')" :data-tip="t('editHome')" @click="dialog?.showModal()"><SlidersHorizontal/></button>
+  <button v-if="settings" class="pref-link" data-testid="settings-layout" @click="dialog?.showModal();editing=true">{{t('settings.customize')}}<ChevronRight/></button>
+  <button v-else data-testid="home-layout" :aria-label="t('editHome')" @click="dialog?.showModal();editing=true"><SlidersHorizontal/></button>
   <Teleport to="body">
-    <dialog ref="dialog" class="home-layout" aria-labelledby="layout-title" data-testid="layout-editor">
+    <dialog ref="dialog" class="home-layout" aria-labelledby="layout-title" data-testid="layout-editor" @close="editing=false">
       <header class="row">
         <h2 id="layout-title">{{t('editHome')}}</h2>
         <button :aria-label="t('close')" @click="dialog?.close()"><X/></button>
       </header>
-      <TransitionGroup tag="div" name="layout" class="layout-rows">
-        <div v-for="(name,index) in layout.order" :key="name" class="row">
-          <button :aria-pressed="!layout.hidden.includes(name)" :data-testid="'toggle-'+name"
-            :disabled="!layout.hidden.includes(name) && layout.hidden.length===layout.order.length-1" @click="toggle(name)">
-            <EyeOff v-if="layout.hidden.includes(name)"/><Eye v-else/>{{t(name)}}
+      <small id="reorder-hint">{{t('reorderHint')}}</small>
+      <ReorderGroup v-if="editing" axis="y" layout-scroll class="layout-rows" :values="layout.order" @update:values="reorder">
+        <ReorderItem v-for="name in layout.order" :key="name" :value="name" :data-testid="'shelf-'+name"
+          aria-describedby="reorder-hint" :aria-label="t(name)" :drag-momentum="false" :transition="{duration:0.18}"
+          :while-drag="{backgroundColor:'#424247',boxShadow:'0 6px 18px #0005'}" class="layout-item">
+          <GripVertical aria-hidden="true"/>
+          <span class="cut spacer">{{t(name)}}</span>
+          <button :aria-label="t(name)" :aria-pressed="!layout.hidden.includes(name)" :data-testid="'toggle-'+name"
+            :disabled="!layout.hidden.includes(name) && layout.hidden.length===layout.order.length-1" @pointerdown.stop @click="toggle(name)">
+            <EyeOff v-if="layout.hidden.includes(name)"/><Eye v-else/>
           </button>
-          <button :aria-label="t('moveShelfUp',{name:t(name)})" :data-testid="'up-'+name" :disabled="!index" @click="shift(index,-1)"><ArrowUp/></button>
-          <button :aria-label="t('moveShelfDown',{name:t(name)})" :data-testid="'down-'+name" :disabled="index===layout.order.length-1" @click="shift(index,1)"><ArrowDown/></button>
-        </div>
-      </TransitionGroup>
-      <button data-testid="reset-layout" @click="layout=homeLayout(props.unified)">{{t('restoreLayout')}}</button>
+        </ReorderItem>
+      </ReorderGroup>
+      <button class="reset" data-testid="reset-layout" @click="layout=homeLayout(props.unified)"><RotateCcw/>{{t('restoreLayout')}}</button>
     </dialog>
   </Teleport>
 </template>
 
 <style scoped>
 .home-layout { width: min(380px,80vw); padding: 18px; background: var(--menu) }
-.home-layout h2 { font-size: 17px; margin-left: 10px }
-.layout-rows { max-height: 55vh; overflow-y: auto; margin: 12px 0 }
-.layout-rows .row { gap: 3px }
-.home-layout button { padding: 9px; font-size: 14px; background: transparent }
-.home-layout button:hover:not(:disabled) { background: #ffffff10 }
-.layout-rows button:first-child { flex: 1; justify-content: start }
-.layout-rows button[aria-pressed=false] { color: var(--muted) }
-.layout-rows button[aria-pressed=true] svg,.home-layout>button { color: var(--accent) }
-@media (prefers-reduced-motion: no-preference) {
-  .layout-move { transition: transform .2s var(--ease) }
-}
+.home-layout h2 { font-size: 17px; margin-left: 6px }
+.home-layout small { margin-left: 6px }
+.layout-rows { max-height: min(55vh,400px); overflow-y: auto; overscroll-behavior: contain; margin: 12px 0; padding: 3px }
+.layout-item { position: relative; display: flex; align-items: center; gap: 10px; padding: 5px 6px 5px 12px; margin-bottom: 4px; border-radius: 11px; font-size: 14px; background: #ffffff08; cursor: grab; touch-action: none }
+.layout-item:active { cursor: grabbing }
+.layout-item:hover { background: #ffffff10 }
+.layout-item>svg,.layout-item:has([aria-pressed=false]) { color: var(--muted) }
+.home-layout :is(header,.layout-item) button { padding: 8px; background: transparent }
+.home-layout :is(header,.layout-item) button:hover:not(:disabled) { background: #ffffff12 }
+.home-layout .reset { width: 100%; min-height: 41px; font-size: 14px; font-weight: 600; background: #ffffff15; box-shadow: var(--rim); border-radius: 12px }
+.home-layout .reset:hover { background: #ffffff21 }
+.reset svg { width: 16px }
 </style>

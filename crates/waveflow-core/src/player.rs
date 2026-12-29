@@ -83,7 +83,6 @@ pub struct Track {
     pub id: i32,
     #[serde(skip)]
     pub stream_index: Option<u32>,
-    #[serde(skip)]
     pub external: bool,
     pub kind: String,
     pub lang: String,
@@ -215,6 +214,7 @@ pub enum Control {
     Mute(bool),
     Speed(f64),
     Subtitle(i32),
+    RemoveSubtitle(i32),
     SecondarySubtitle(i32),
     AudioDevice(String),
     Audio(i32),
@@ -648,7 +648,10 @@ impl Player {
     pub fn control(&mut self, action: Control) -> Result<()> {
         if matches!(
             action,
-            Control::Audio(_) | Control::Subtitle(_) | Control::SecondarySubtitle(_)
+            Control::Audio(_)
+                | Control::Subtitle(_)
+                | Control::SecondarySubtitle(_)
+                | Control::RemoveSubtitle(_)
         ) {
             self.drain();
             self.track_change = Some(Instant::now());
@@ -750,6 +753,17 @@ impl Player {
                 let value = if enabled { "yes" } else { "no" };
                 set("secondary-sub-visibility", value)?;
                 set("sub-visibility", value)
+            }
+            Control::RemoveSubtitle(id) => {
+                if id <= 0
+                    || !self
+                        .tracks()
+                        .iter()
+                        .any(|track| track.kind == "sub" && track.external && track.id == id)
+                {
+                    return Err("invalid".into());
+                }
+                self.run(&["sub-remove", &id.to_string()])
             }
             Control::SecondarySubtitle(0) => set("secondary-sid", "no"),
             Control::SecondarySubtitle(id) => {

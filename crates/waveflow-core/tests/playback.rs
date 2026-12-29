@@ -17,6 +17,38 @@ fn until(player: &mut Player, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
     }
 }
 
+/// 外挂允许卸载再挂载，不能移除内嵌字幕或删除用户文件。
+#[test]
+#[ignore = "需要已校验的 libmpv 和本地生成的样片"]
+fn remove_external_subtitle() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local")
+        .canonicalize()
+        .unwrap();
+    let mut player = Player::new(&folder.join("libmpv-2.dll"), None).unwrap();
+    player
+        .open(folder.join("fixture/WaveFlow 01.mkv").to_str().unwrap())
+        .unwrap();
+    until(&mut player, |state| state.loaded && state.tracks.len() == 4);
+    assert!(player.control(Control::RemoveSubtitle(1)).is_err());
+    let path = folder.join("fixture/en.srt");
+    for _ in 0..2 {
+        let id = player
+            .attach_named(path.to_str().unwrap(), "Test", "en")
+            .unwrap();
+        until(&mut player, |state| {
+            state
+                .tracks
+                .iter()
+                .any(|track| track.external && track.id == id)
+        });
+        player.control(Control::RemoveSubtitle(id)).unwrap();
+        until(&mut player, |state| state.tracks.len() == 4);
+        assert!(player.control(Control::RemoveSubtitle(id)).is_err());
+        assert!(path.is_file());
+    }
+}
+
 /// 独立于桌面窗口验证真实解码、字幕时轴、轨道与异常恢复。
 #[test]
 #[ignore = "需要已校验的 libmpv 和本地生成的样片"]

@@ -10,7 +10,7 @@ Windows 和 Android 上的个人媒体库播放器
 [![Windows 构建与升级测试](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/windows.yml)
 [![Android 构建与签名](https://github.com/928422955/WaveFlow/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/928422955/WaveFlow/actions/workflows/android.yml)
 
-下载 v0.3.0 &nbsp; **[Windows x64 安装包](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_x64-setup.exe)** &nbsp; · &nbsp; **[Android 10+ APK](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_android.apk)**
+下载 v0.4.0 &nbsp; **[Windows x64 安装包](https://github.com/928422955/WaveFlow/releases/download/v0.4.0/WaveFlow_0.4.0_x64-setup.exe)** &nbsp; · &nbsp; **[Android 10+ APK](https://github.com/928422955/WaveFlow/releases/download/v0.4.0/WaveFlow_0.4.0_android.apk)**
 
 [所有版本](https://github.com/928422955/WaveFlow/releases) &nbsp; · &nbsp; [更新日志](CHANGELOG.md) &nbsp; · &nbsp; [问题反馈](https://github.com/928422955/WaveFlow/issues)
 

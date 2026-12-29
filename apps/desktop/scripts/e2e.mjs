@@ -1072,7 +1072,34 @@ async function subtitleWorkspace() {
   await dropEvent('enter',[fixture+'WaveFlow 01.mkv'])
   await by('drop-hint').waitFor()
   await dropEvent('drop',[fixture+'WaveFlow 01.mkv'])
-  await until(async()=> (await snapshot()).loaded)
+  await until(async()=>await by('player').getAttribute('data-loaded')==='true' && await by('toggle').isEnabled())
+  stage='drop-unsupported'
+  await dropEvent('enter',[files[0],fixture+'WaveFlow 01.mkv'])
+  assert.equal(await by('playback-notice').count(),0)
+  await dropEvent('leave',[])
+  stage='drop-shortcut'
+  await page.keyboard.press('m')
+  await expectNotice(/^静音$/)
+  const feedback=await by('playback-notice').elementHandle()
+  stage='drop-subtitle'
+  await dropEvent('enter',[files[0]])
+  await expectNotice(/^松开加载字幕$/)
+  assert(await feedback.evaluate(element=>element.isConnected))
+  assert.equal(await page.locator('.player header, .player footer').getByText('松开加载字幕').count(),0)
+  await dropEvent('leave',[])
+  await by('playback-notice').waitFor({state:'detached'})
+  stage='drop-video'
+  await dropEvent('enter',[fixture+'WaveFlow 01.mkv'])
+  await expectNotice(/^松开切换影片$/)
+  await dropEvent('leave',[])
+  stage='drop-invalid'
+  await dropEvent('drop',[resolve(directory,'nonexistent.srt')])
+  await expectNotice(/字幕未能加载/)
+  assert.equal(await by('track-panel').count(),0)
+  stage='drop-notice'
+  await page.keyboard.press('m')
+  await expectNotice(/取消静音/)
+  checks.push(stage)
   stage='layout-attach'
   await page.evaluate(async paths=>{
     for (const path of paths) {
@@ -1096,15 +1123,18 @@ async function subtitleWorkspace() {
     assert(styleFits,'Subtitle adjustments should fit without scrolling at '+width+'×'+height)
     await by('style-back').click()
     await by('subtitle-tab').waitFor()
+    const bounds=await by('track-panel').boundingBox()
     for (const selector of ['.track-scroll','.sub-results']) {
       if (selector==='.sub-results') {
         await by('find-subs').click()
+        assert.deepEqual(await by('track-panel').boundingBox(),bounds)
         await by('sub-result').first().waitFor()
         assert.equal(await by('sub-result').count(),24)
         assert.match(await by('sub-result').first().innerText(),/字幕侠/)
         await by('sub-language').click()
         await by('sub-language-ja').click()
         await by('no-language').waitFor()
+        assert.deepEqual(await by('track-panel').boundingBox(),bounds)
         assert.equal(await by('sub-result').count(),0)
         await by('sub-language').click()
         await by('sub-language-zh').click()
@@ -1132,8 +1162,10 @@ async function subtitleWorkspace() {
       })
       assert.deepEqual(layout,{scrollable:true,compact:true,pinned:true,bounded:true,opaque:true})
       if (selector==='.sub-results') {
+        assert.deepEqual(await by('track-panel').boundingBox(),bounds)
         await by('back-subs').click()
         await by('subtitle-tab').waitFor()
+        assert.deepEqual(await by('track-panel').boundingBox(),bounds)
       }
     }
   }
@@ -1143,6 +1175,22 @@ async function subtitleWorkspace() {
   stage='layout-apply'
   await by('sub-result').filter({hasText:'123.srt'}).click()
   await until(async()=> (await snapshot()).tracks.length===20)
+  stage='subtitle-context'
+  await by('track-panel').waitFor({state:'detached'})
+  await by('tracks').click()
+  await by('subtitle-18').click({button:'right'})
+  stage='subtitle-remove'
+  await by('remove-subtitle').click()
+  await until(async()=> (await snapshot()).tracks.length===19)
+  await by('subtitle-18').waitFor({state:'detached'})
+  stage='subtitle-embedded'
+  await by('subtitle-1').click({button:'right'})
+  assert.equal(await by('remove-subtitle').count(),0)
+  await by('subtitle-1').click()
+  await until(async()=> (await snapshot()).tracks.some(track=>track.kind==='sub' && track.id===1 && track.selected))
+  await page.keyboard.press('Escape')
+  stage='subtitle-return'
+  await page.mouse.move(300,30)
   await by('back').click()
   await settings('subs')
   await by('forget-folder').click()
@@ -1392,7 +1440,6 @@ async function measureLibrary(count,extra) {
   const first=rail.locator('.tile').first()
   const initialWidth=await first.evaluate(element=>element.clientWidth)
   const shortcutWidth=await shortcuts.locator('button').first().evaluate(element=>element.clientWidth)
-  await by('sort').click()
   await by('poster-compact').click()
   await until(async()=>await first.evaluate(element=>element.clientWidth)<initialWidth)
   await by('poster-large').click()
@@ -2934,7 +2981,10 @@ async function playbackTools() {
   await by('drop-hint').waitFor()
   await dropEvent('drop',files)
   await until(async()=> (await snapshot()).position>0.5)
+  await dropEvent('enter',[fileURLToPath(new URL('.local/fixture/en.srt',root))])
+  await expectNotice(/^松开加载字幕$/)
   await dropEvent('drop',[fileURLToPath(new URL('.local/fixture/en.srt',root))])
+  await expectNotice(/^字幕.*en\.srt/s)
   await until(async()=> (await snapshot()).tracks.some(track=>track.kind==='sub' && track.id===3 && track.selected))
   await by('contents').click()
   stage='queue-edit'
@@ -3270,11 +3320,35 @@ async function discovery() {
     ['unrelated','雨夜',2021,undefined,['悬疑']]
   ].map(([Id,Name,ProductionYear,CollectionName,Genres])=>({Id,Name,ProductionYear,CollectionName,Genres,Type:'Movie'}))}
   fixture.design.entries.push({Id:'show',Name:'海岸',Type:'Series',ChildCount:2,ProviderIds:{Tmdb:786}})
+  Object.assign(fixture.design.entries.find(entry=>entry.Id==='first'),{
+    Studios:[{Name:'Harbour Pictures'}],ProductionLocations:['中国'],OfficialRating:'PG',
+    MediaSources:[{Id:'master',Size:4200000000,Container:'mkv',Path:'/private/Harbour.mkv',MediaStreams:[
+      {Type:'Video',Codec:'hevc',Width:3840,Height:1920,BitDepth:10,VideoRangeType:'HDR10'},
+      {Type:'Audio',Language:'eng',Codec:'truehd',SampleRate:48000},
+      {Type:'Subtitle',DisplayTitle:'简体中文'}
+    ]},{Id:'alternate',Size:500000000,Container:'mp4',Path:'/private/Alternate.mp4'}]
+  })
   const actor={Id:'actor1',Name:'林夏',Type:'Actor',Role:'船长'}
   const director={...actor,Type:'Director',Role:''}
   fixture.people={first:[actor,director,{Name:'无编号',Type:'Actor'}],second:[director],third:[{...actor,Id:'other'}],other:[actor]}
   fixture.peopleQueries=[]
   await add('emby','Library',mediaServer.url+'/emby')
+  stage='responsive-sidebar'
+  const viewport=await page.context().newCDPSession(page)
+  await viewport.send('Emulation.setDeviceMetricsOverride',{width:860,height:580,deviceScaleFactor:1,mobile:false})
+  await until(async()=>await by('toggle-sidebar').getAttribute('aria-expanded')==='false')
+  assert(await by('sidebar').evaluate(side=>side.offsetWidth<80))
+  for (const size of ['compact','large','regular']) {
+    const button=by('poster-'+size)
+    await button.click()
+    assert.equal(await button.getAttribute('aria-pressed'),'true')
+    assert.equal(await page.locator('.topbar .poster-sizing [aria-pressed=true]').count(),1)
+  }
+  await by('toggle-sidebar').click()
+  await by('search').waitFor()
+  await viewport.send('Emulation.clearDeviceMetricsOverride')
+  await viewport.detach()
+  checks.push(stage)
   stage='collection-stack'
   const stack=by('film-set')
   await stack.waitFor()
@@ -3293,6 +3367,15 @@ async function discovery() {
   stage='person-works'
   await by('actor-films').waitFor()
   assert.equal(await by('actor-films').count(),1)
+  assert.match(await by('studios').innerText(),/Harbour Pictures/)
+  assert.match(await by('info-video').innerText(),/HEVC.*HDR10.*10 bit/)
+  assert.match(await by('info-audio').innerText(),/TRUEHD.*48 kHz/)
+  assert.match(await by('info-subtitle').innerText(),/简体中文/)
+  assert.doesNotMatch(await by('media-info').innerText(),/private/)
+  await by('detail-version').click()
+  await by('detail-version-alternate').click()
+  assert.match(await by('media-info').innerText(),/Alternate.mp4/)
+  assert.equal(await by('info-audio').count(),0)
   assert.deepEqual(fixture.peopleQueries,[])
   fixture.peopleFailed=true
   await by('actor-films').click()
@@ -3334,8 +3417,24 @@ async function discovery() {
   checks.push(stage)
   stage='home-customization'
   await by('home-layout').click()
+  const list=by('layout-editor').locator('.layout-item')
+  const item=by('shelf-filmSets')
+  await item.waitFor()
+  await by('layout-editor').evaluate(element=>Promise.all(element.getAnimations().map(animation=>animation.finished)))
+  const position=await item.boundingBox()
+  const previous=await by('shelf-unwatched').boundingBox()
+  await page.mouse.move(position.x+20,position.y+position.height/2)
+  await page.mouse.down()
+  await page.mouse.move(position.x+20,previous.y+previous.height/3,{steps:12})
+  await page.mouse.up()
+  await until(async()=>await list.nth(2).getAttribute('data-testid')==='shelf-filmSets')
+  await by('reset-layout').click()
+  await until(async()=>await list.nth(3).getAttribute('data-testid')==='shelf-filmSets')
   await by('toggle-shortcuts').click()
-  await by('up-filmSets').click()
+  await by('shelf-filmSets').focus()
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('Space')
   await page.keyboard.press('Escape')
   await by('layout-editor').waitFor({state:'hidden'})
   const rails=page.locator('.sections [data-rail]')
@@ -3356,6 +3455,9 @@ async function discovery() {
   await by('tab-shows').click()
   await by('folder').filter({hasText:'海岸'}).click()
   await by('season').waitFor()
+  await by('studios').filter({hasText:'Coast Studio'}).waitFor()
+  await by('actor-films').waitFor()
+  await by('info-video').filter({hasText:'AV1'}).waitFor()
   assert.equal(await by('read-episodes').count(),0)
   fixture.design.episodes.push({Id:'two',Name:'Second',Type:'Episode',IndexNumber:2,ParentIndexNumber:1})
   fixture.episodePages=true

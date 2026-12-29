@@ -1,20 +1,35 @@
 <script setup lang="ts">
-import { onBeforeUnmount, shallowRef, type Component } from 'vue'
+import { computed, onBeforeUnmount, shallowRef, watch, type Component } from 'vue'
+import { Captions, MonitorPlay } from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
 
-defineProps<{belowHeader:boolean}>()
-const current=shallowRef<{icon:Component,label:string,value:string}>()
+const props=defineProps<{belowHeader:boolean,dragging?:'video'|'subtitle'}>()
+const {t}=useI18n()
+const transient=shallowRef<{icon:Component,label:string,value:string}>()
+const current=computed(()=>{
+  if (!props.dragging) {
+    return transient.value
+  }
+  const subtitle=props.dragging==='subtitle'
+  return {icon:subtitle?Captions:MonitorPlay,label:t(subtitle?'dropSubtitle':'dropSwitch'),value:''}
+})
+watch(()=>props.dragging,kind=>{
+  if (kind) {
+    clear()
+  }
+})
 let timer:number|undefined
 
 /** 切片或离开时取消旧提示，不让定时器跨播放会话生效。 */
 function clear() {
   window.clearTimeout(timer)
-  current.value=undefined
+  transient.value=undefined
 }
 
 /** 连按只替换内容并延长可见时间，不重播入场动画或叠加提示。 */
 function show(icon:Component,label:string,value='') {
   window.clearTimeout(timer)
-  current.value={icon,label,value}
+  transient.value={icon,label,value}
   timer=window.setTimeout(clear,1500)
 }
 

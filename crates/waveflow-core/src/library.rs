@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::Catalog,
-    sources::{Feature, Item, Kind, MovieIds, local_media},
+    sources::{Credit, Feature, Item, Kind, MovieIds, local_media},
 };
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -87,6 +87,12 @@ fn title(name: &str, cut: usize) -> String {
 #[serde(default)]
 struct Info {
     title: String,
+    actor: Vec<Actor>,
+    director: Vec<String>,
+    studio: Vec<String>,
+    country: Vec<String>,
+    mpaa: Option<String>,
+    premiered: Option<String>,
     year: Option<u16>,
     plot: String,
     genre: Vec<String>,
@@ -96,6 +102,13 @@ struct Info {
     tmdbid: String,
     uniqueid: Vec<UniqueId>,
     set: FilmSet,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Actor {
+    name: String,
+    role: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -248,6 +261,29 @@ fn identify(relative: &Path, sidecar: &Path) -> Indexed {
         item: Item {
             feature: (!info.title.is_empty()).then_some(Feature {
                 movie_ids,
+                credits: info
+                    .director
+                    .into_iter()
+                    .map(|name| (name, String::new(), true))
+                    .chain(
+                        info.actor
+                            .into_iter()
+                            .map(|actor| (actor.name, actor.role, false)),
+                    )
+                    .filter(|(name, _, _)| !name.trim().is_empty())
+                    .take(60)
+                    .map(|(name, role, director)| Credit {
+                        name,
+                        role,
+                        director,
+                        id: None,
+                        tag: None,
+                    })
+                    .collect(),
+                studios: info.studio,
+                countries: info.country,
+                age_rating: info.mpaa,
+                premiered: info.premiered,
                 film_set: [info.set.name, info.set.text]
                     .into_iter()
                     .map(|name| name.trim().to_owned())
@@ -796,7 +832,7 @@ impl Catalog {
             let mut stamp = format!(
                 "3:{}:{}:{:?}",
                 signature_video,
-                sidecar.map_or(String::new(), |file| format!("nfo4:{}", signature(file))),
+                sidecar.map_or(String::new(), |file| format!("nfo5:{}", signature(file))),
                 art
             );
             if let Some(show) = show {
@@ -1001,6 +1037,22 @@ mod tests {
         store.remove("disk").unwrap();
         assert!(store.custom_art_keys().unwrap().is_empty());
         assert_eq!(fs::read(bad).unwrap(), bytes);
+    }
+
+    /// 本地演员和厂牌来自对应 NFO，不把演员名当作可联网查询的服务器 ID。
+    #[test]
+    fn local_film_credits() {
+        let temp = tempfile::tempdir().unwrap();
+        let sidecar = temp.path().join("Harbour.nfo");
+        fs::write(&sidecar, "<movie><title>Harbour</title><director>Lin</director><actor><name>Chen</name><role>Captain</role></actor><studio>North</studio><country>China</country></movie>").unwrap();
+        let feature = identify(Path::new("Harbour.mkv"), &sidecar)
+            .item
+            .feature
+            .unwrap();
+        assert_eq!(feature.studios, ["North"]);
+        assert!(feature.credits[0].director);
+        assert_eq!(feature.credits[1].role, "Captain");
+        assert!(feature.credits[1].id.is_none());
     }
 
     /// 常见 NFO 独立编号字段与带类型的 uniqueid 都可识别，剧集不借用电影编号。

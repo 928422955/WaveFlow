@@ -407,8 +407,12 @@ async function handleFn(request,response,url,played,fixture) {
     case '/Users/demo/Items/ep3':
       response.end(JSON.stringify({Id:'ep3',Type:'Episode',SeriesId:'show',IndexNumber:1,ParentIndexNumber:2,SeriesName:'Show'}))
       return
+    case '/Users/demo/Items/one':
+      response.end(JSON.stringify({Id:'one',Type:'Episode',MediaSources:[{Id:'episode',MediaStreams:[{Type:'Video',Codec:'av1'}]}]}))
+      return
     case '/Users/demo/Items/show':
-      response.end(JSON.stringify({Id:'show',Type:'Series',OriginalTitle:fixture.originalTitle,ProviderIds:fixture.providerIds}))
+      response.end(JSON.stringify({Id:'show',Type:'Series',OriginalTitle:fixture.originalTitle,ProviderIds:fixture.providerIds,
+        Studios:['Coast Studio'],People:fixture.people?.first}))
       return
     case '/Users/demo/Items/film0':
       response.end(JSON.stringify({Id:'film0',Name:'Film 9999',Type:'Movie',RunTimeTicks:300000000,MediaSources:[{Id:'stream-A',DisplayTitle:'Original'}]}))

@@ -12,6 +12,8 @@ import type { useEpisodeUpdates } from './episodeUpdates'
 import { arrangeHome, filmSets, relatedFilms, type HomeLayout } from './discovery'
 import { fileKey, isSeparated, separateMovie } from './movieGroups'
 import ChoiceMenu from './ChoiceMenu.vue'
+import MediaInfo from './MediaInfo.vue'
+import { useEpisodeDetails } from './episodeDetails'
 import Artwork from './Artwork.vue'
 import ArtworkEditor from './ArtworkEditor.vue'
 import { artChoice } from './customArt'
@@ -58,11 +60,6 @@ const focusKey=ref('')
 const story=ref<HTMLElement>()
 const expandedStory=ref(false)
 const clippedStory=ref(false)
-const directors=computed(()=>props.selection?.feature?.credits?.filter(person=>person.director)??[])
-const cast=computed(()=>props.selection?.feature?.credits?.filter(person=>!person.director).slice(0,12).map(person=>({
-  person,name:person.name,detail:person.role,folder:false,key:'person:'+person.id,
-  feature:{cover:!!person.tag,backdrop:false,tags:[person.id && person.tag || '',''] as [string,string],overview:'',genres:[],rating:null,minutes:null}
-})))
 const detailProgress=computed(()=>{
   const item=props.selection
   if (!item) {
@@ -173,15 +170,46 @@ const cover=computed(()=>hero.value && (hero.value.feature?.cover || artChoice(s
 const current=computed(()=>props.selection??episode.value??hero.value)
 const position=computed(()=>props.selection?resumePosition.value:current.value && !watched(current.value)?progress(current.value):0)
 const duration=computed(()=>props.selection?detailProgress.value?.duration:current.value && progressByKey.value.get(current.value.key)?.duration)
-const summary=computed(()=>current.value?.feature?.overview || hero.value?.feature?.overview)
-const minutes=computed(()=>current.value?.feature?.minutes??hero.value?.feature?.minutes)
-const genresLabel=computed(()=>(current.value?.feature?.genres.length?current.value.feature:hero.value?.feature)?.genres.join(' / '))
+const episodeSource=computed(()=>season.value && !props.selection && !props.playing && !props.search &&
+  isMediaServer(props.source.kind) && !props.unavailable.has(props.source.id)?props.source.id:'')
+const showData=useEpisodeDetails(episodeSource,computed(()=>showKey.value.startsWith('series:')?showKey.value:''),80)
+const episodeData=useEpisodeDetails(episodeSource,computed(()=>episode.value?.key??''),320)
+const summary=computed(()=>episodeData.value?.[0].overview || current.value?.feature?.overview || showData.value?.[0].overview || hero.value?.feature?.overview)
+const minutes=computed(()=>episodeData.value?.[0].minutes??current.value?.feature?.minutes??hero.value?.feature?.minutes)
+const metadata=computed(()=>[episodeData.value?.[0],current.value?.feature,showData.value?.[0],hero.value?.feature])
+const genresLabel=computed(()=>metadata.value.find(entry=>entry?.genres.length)?.genres.join(' / '))
+const studios=computed(()=>metadata.value.find(entry=>entry?.studios?.length)?.studios??[])
+const countries=computed(()=>metadata.value.find(entry=>entry?.countries?.length)?.countries?.join(' / '))
+const ratingLabel=computed(()=>metadata.value.find(entry=>entry?.ageRating)?.ageRating)
+const premiered=computed(()=>metadata.value.find(entry=>entry?.premiered)?.premiered)
+const credits=computed(()=>{
+  const people=new Map<string,Credit>()
+  for (const entry of metadata.value) {
+    for (const person of entry?.credits??[]) {
+      const key=JSON.stringify([person.id||person.name,person.director])
+      if (!people.has(key)) {
+        people.set(key,person)
+      }
+    }
+  }
+  return [...people.values()]
+})
+const directors=computed(()=>credits.value.filter(person=>person.director))
+const cast=computed(()=>credits.value.map(person=>({
+  person,name:person.name,detail:person.director?t('director'):person.role,folder:false,key:'person:'+person.id,
+  feature:{cover:!!person.id && !!person.tag,backdrop:false,tags:[person.id && person.tag || '',''] as [string,string],overview:'',genres:[],rating:null,minutes:null}
+})))
+const mediaVersion=computed(()=>{
+  const versions=props.selection?.versions??episodeData.value?.[1]
+  const preferred=props.selection?.selectedVersion??(episode.value && progressByKey.value.get(episode.value.key)?.version)
+  return versions?.find(entry=>entry.id===preferred)??versions?.find(entry=>entry.active)??versions?.[0]
+})
 const editionFacts=computed(()=>{
   const selected=props.selection
   const version=selected?.versions?.find(entry=>entry.id===selected.selectedVersion)
   return qualityLabel(version)
 })
-const score=computed(()=>current.value?.feature?.rating??hero.value?.feature?.rating)
+const score=computed(()=>metadata.value.find(entry=>entry?.rating)?.rating)
 const shortcuts=[
   {label:'catalog',icon:MonitorPlay},{label:'movies',icon:Clapperboard},{label:'shows',icon:TvMinimalPlay},
   {label:'favorites',icon:Heart},{label:'continueWatching',icon:ListVideo},{label:'genres',icon:Layers}
@@ -204,7 +232,7 @@ function isFeatured(person:Credit) {
 
 /** 只向当前影片所属服务器查询。切片、返回或改选人物后忽略迟到的响应。 */
 async function featurePerson(person:Credit) {
-  if (!person.id || !props.selection) {
+  if (!person.id || !current.value) {
     return
   }
   if (isFeatured(person) && filmography.value?.status!=='failed') {
@@ -212,7 +240,7 @@ async function featurePerson(person:Credit) {
     return
   }
   const id=selectionSource.value
-  const key=props.selection.key
+  const key=props.selection?.key??showKey.value
   const pending={person,status:'loading' as const,items:[]}
   filmography.value=pending
   delete limits.value.related
@@ -244,7 +272,7 @@ function openRelated(item:Card) {
   details(item)
 }
 
-watch([()=>props.selection,selectionSource],()=>{
+watch([()=>props.selection,selectionSource,episode],()=>{
   filmography.value=undefined
 })
 const shelves=computed<{label:string,entries:Card[],shape:string}[]>(()=>{
@@ -355,7 +383,7 @@ onBeforeUnmount(()=>{
   cancelPreview()
   observer?.disconnect()
 })
-watch([shelves,library,related,()=>props.selection,()=>props.posterSize],measureRails,{flush:'post'})
+watch([shelves,library,related,cast,()=>props.selection,()=>props.posterSize],measureRails,{flush:'post'})
 watch(summary,()=>{
   expandedStory.value=false
   clippedStory.value=false
@@ -412,7 +440,7 @@ function selectSpecial(key?:string) {
   }
 }
 
-/** 鼠标短暂划过不跳集，也不为预览额外请求资料。 */
+/** 鼠标短暂划过不跳集，资料请求另行防抖。 */
 function previewEpisode(item:Card) {
   cancelPreview()
   if (!season.value || props.playing || item.key===episode.value?.key) {
@@ -548,7 +576,7 @@ function pin(item:Card) {
 
 /** 按可见宽度翻动一个分区，保留少量重叠以便用户跟踪位置。 */
 function slide(event:MouseEvent,direction:number) {
-  const rail=(event.currentTarget as HTMLElement).closest('.shelf')?.querySelector('.covers')
+  const rail=(event.currentTarget as HTMLElement).closest('.shelf')?.querySelector('.rail')
   if (rail) {
     rail.scrollBy({left:direction*rail.clientWidth*0.84,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
   }
@@ -718,6 +746,9 @@ function move(event:KeyboardEvent) {
             <span v-if="minutes">{{t('minutes',{n:minutes})}}</span>
             <span v-if="hero.detail">{{hero.detail}}</span>
             <span v-if="genresLabel">{{genresLabel}}</span>
+            <span v-if="countries">{{countries}}</span>
+            <span v-if="ratingLabel" class="media-badge">{{ratingLabel}}</span>
+            <span v-if="mediaVersion?.info?.range" class="media-badge">{{mediaVersion.info.range}}</span>
           </div>
           <p v-if="selection || summary" ref="story" :data-testid="selection?'synopsis':'episode-story'" :class="{full:expandedStory}">{{summary || t(detailLoading?'loading':'noOverview')}}</p>
           <button v-if="clippedStory || expandedStory" class="read-more" :aria-expanded="expandedStory" @click="expandedStory=!expandedStory">{{t(expandedStory?'collapseStory':'expandStory')}}</button>
@@ -747,37 +778,6 @@ function move(event:KeyboardEvent) {
           </div>
         </div>
       </div>
-      <section v-if="selection && cast?.length" class="cast">
-        <h2>{{t('cast')}}</h2>
-        <div class="row" data-rail="cast">
-          <component :is="actor.person.id?'button':'div'" v-for="actor in cast" :key="actor.key+actor.name+actor.detail" class="row credit"
-            :data-testid="actor.person.id?'actor-films':undefined" :aria-pressed="actor.person.id?isFeatured(actor.person):undefined"
-            :data-tip="actor.person.id?t('personFilms',{name:actor.name}):undefined" @click="featurePerson(actor.person)">
-            <span v-if="actor.feature.cover" class="portrait"><Artwork :id="selectionSource" :item="actor"/></span>
-            <span>{{actor.name}}<small v-if="actor.detail">{{actor.detail}}</small></span>
-          </component>
-        </div>
-      </section>
-      <section v-if="selection && (filmography || related.length)" ref="relatedRow" class="shelf related">
-        <div class="row shelf-heading">
-          <h2 class="cut">{{relatedHeading}}</h2>
-          <button v-if="filmography" class="see-all" data-testid="close-person" @click="filmography=undefined">{{t('close')}}</button>
-        </div>
-        <div v-if="filmography && !related.length" class="row" role="status" data-testid="person-status">
-          <small>{{t(filmography.status==='loading'?'loading':filmography.status==='failed'?'personFailed':'noPersonFilms')}}</small>
-          <button v-if="filmography.status==='failed'" class="see-all" data-testid="retry-person" @click="featurePerson(filmography.person)">{{t('retry')}}</button>
-        </div>
-        <div v-else :key="relatedHeading" class="covers rail poster" data-rail="related" :aria-label="relatedHeading" @scroll.passive="railScroll($event,'related',related.length)">
-          <div v-for="item in related.slice(0,visibleCount('related'))" :key="fileKey(sourceId(item),item.key)" class="tile">
-            <button class="cover-card" :data-testid="filmography?'person-film':'related-film'" :data-card="'related:'+fileKey(sourceId(item),item.key)" @focus="focusCard($event,item)" @click="openRelated(item)">
-              <span class="cover"><Artwork :item="item" :id="sourceId(item)" poster/></span>
-              <span class="caption">{{item.name}}</span>
-            </button>
-          </div>
-        </div>
-        <button v-if="related.length && overflow.related?.prev" class="slide prev" :aria-label="t('prevPage')" @click="slide($event,-1)"><ChevronLeft/></button>
-        <button v-if="related.length && overflow.related?.next" class="slide next" :aria-label="t('nextPage')" @click="slide($event,1)"><ChevronRight/></button>
-      </section>
     </motion.article>
     <motion.div v-show="!selection" :key="expanded" :initial="{opacity:0,y:7}" :animate="{opacity:1,y:0}" class="sections">
     <div v-if="!season && trail.length && !(singleLibrary && trail.length===1)" class="row path">
@@ -856,5 +856,44 @@ function move(event:KeyboardEvent) {
     <p v-else-if="library && !season && items.length && !shelves.length" class="empty">{{t('hiddenShelves')}}</p>
     <p v-else-if="expanded && !shelves.length && !genres.length" class="empty">{{t(unifiedHome?'unifiedEmpty':'noItems')}}</p>
     </motion.div>
+    <template v-if="hero && current">
+      <section v-if="cast.length" class="shelf cast">
+        <h2>{{t('castAndCrew')}}</h2>
+        <div class="row rail" data-rail="cast" @scroll.passive="measureRail($event.currentTarget as HTMLElement)">
+          <component :is="actor.person.id?'button':'div'" v-for="actor in cast" :key="actor.key+actor.name+actor.person.director" class="credit"
+            :data-testid="actor.person.id && !actor.person.director?'actor-films':undefined" :aria-pressed="actor.person.id?isFeatured(actor.person):undefined"
+            :data-tip="actor.person.id?t('personFilms',{name:actor.name}):undefined" @click="featurePerson(actor.person)">
+            <span class="portrait" aria-hidden="true">
+              <Artwork v-if="actor.feature.cover" :id="selectionSource" :item="actor"/>
+              <template v-else>{{actor.name.slice(0,1)}}</template>
+            </span>
+            <span class="cut">{{actor.name}}</span><small v-if="actor.detail" class="cut">{{actor.detail}}</small>
+          </component>
+        </div>
+        <button v-if="overflow.cast?.prev" class="slide prev" :aria-label="t('prevPage')" @click="slide($event,-1)"><ChevronLeft/></button>
+        <button v-if="overflow.cast?.next" class="slide next" :aria-label="t('nextPage')" @click="slide($event,1)"><ChevronRight/></button>
+      </section>
+      <MediaInfo :key="current.key+mediaVersion?.id" :version="mediaVersion" :studios="studios" :premiered="premiered"/>
+      <section v-if="filmography || related.length" ref="relatedRow" class="shelf related">
+        <div class="row shelf-heading">
+          <h2 class="cut">{{relatedHeading}}</h2>
+          <button v-if="filmography" class="see-all" data-testid="close-person" @click="filmography=undefined">{{t('close')}}</button>
+        </div>
+        <div v-if="filmography && !related.length" class="row" role="status" data-testid="person-status">
+          <small>{{t(filmography.status==='loading'?'loading':filmography.status==='failed'?'personFailed':'noPersonFilms')}}</small>
+          <button v-if="filmography.status==='failed'" class="see-all" data-testid="retry-person" @click="featurePerson(filmography.person)">{{t('retry')}}</button>
+        </div>
+        <div v-else :key="relatedHeading" class="covers rail poster" data-rail="related" :aria-label="relatedHeading" @scroll.passive="railScroll($event,'related',related.length)">
+          <div v-for="item in related.slice(0,visibleCount('related'))" :key="fileKey(sourceId(item),item.key)" class="tile">
+            <button class="cover-card" :data-testid="filmography?'person-film':'related-film'" :data-card="'related:'+fileKey(sourceId(item),item.key)" @focus="focusCard($event,item)" @click="openRelated(item)">
+              <span class="cover"><Artwork :item="item" :id="sourceId(item)" poster/></span>
+              <span class="caption">{{item.name}}</span>
+            </button>
+          </div>
+        </div>
+        <button v-if="related.length && overflow.related?.prev" class="slide prev" :aria-label="t('prevPage')" @click="slide($event,-1)"><ChevronLeft/></button>
+        <button v-if="related.length && overflow.related?.next" class="slide next" :aria-label="t('nextPage')" @click="slide($event,1)"><ChevronRight/></button>
+      </section>
+    </template>
   </section>
 </template>

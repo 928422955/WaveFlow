@@ -42,6 +42,10 @@ export interface Item {
     showIds?:{imdb:string|null,tmdb:number|null}
     filmSet?:string
     credits?:Credit[]
+    studios?:string[]
+    countries?:string[]
+    ageRating?:string
+    premiered?:string
     remote?:RemoteProgress
     seriesName?:string
     seasonKey?:string
@@ -65,6 +69,17 @@ export interface RemoteProgress {
 }
 export interface Version {
   id:string
+  size?:number|null
+  info?:{
+    filename:string|null
+    container:string|null
+    added:string|null
+    bitDepth:number|null
+    range:string|null
+    fps:number|null
+    audio:string[]
+    subtitles:string[]
+  }|null
   title:string
   active:boolean
   width?:number|null
@@ -91,6 +106,7 @@ export interface SearchHit {
   series:string|null
 }
 export interface Track {
+  external?:boolean
   codec?:string
   channels?:number|null
   id:number

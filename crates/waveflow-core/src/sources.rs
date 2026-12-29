@@ -142,6 +142,14 @@ pub struct Feature {
     pub film_set: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credits: Vec<Credit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub studios: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub countries: Vec<String>,
+    #[serde(default, rename = "ageRating", skip_serializing_if = "Option::is_none")]
+    pub age_rating: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premiered: Option<String>,
     #[serde(
         default,
         rename = "seriesName",
@@ -275,6 +283,10 @@ impl Feature {
                 .find(|name| !name.is_empty() && name.len() <= 512)
                 .map(str::to_owned),
             credits: Vec::new(),
+            studios: Vec::new(),
+            countries: Vec::new(),
+            age_rating: None,
+            premiered: None,
             series_name: item["SeriesName"]
                 .as_str()
                 .map(str::trim)
@@ -342,6 +354,109 @@ pub enum Target {
     Network(Box<RequestBuilder>, Vec<Sidecar>, Vec<Version>),
 }
 
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub filename: Option<String>,
+    pub container: Option<String>,
+    pub added: Option<String>,
+    pub bit_depth: Option<u64>,
+    pub range: Option<String>,
+    pub fps: Option<f64>,
+    pub audio: Vec<String>,
+    pub subtitles: Vec<String>,
+}
+
+/// 展示短文本，不把媒体地址、查询串和路径带到客户端。
+fn display_text(field: &Value) -> Option<String> {
+    let text = field.as_str()?.trim();
+    if text.is_empty() || text.len() > 256 || text.contains(['/', '\\', '?', '#']) {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// 兼容纯文本及带 Name 的厂牌、地区列表，保留服务端顺序。
+fn display_names(field: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in field.as_array().into_iter().flatten().take(32) {
+        if let Some(name) = display_text(&entry["Name"]).or_else(|| display_text(entry))
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// 只显示文件名，网络地址及带查询参数的资源不展示。
+fn media_filename(field: &Value) -> Option<String> {
+    let path = field.as_str()?;
+    if path.contains("://") || path.contains(['?', '#']) {
+        return None;
+    }
+    let name = path.rsplit(['/', '\\']).next()?.trim();
+    (!name.is_empty() && name.len() <= 512).then(|| name.to_owned())
+}
+
+/// 仅在详情页解析版本对应的媒体轨，不使用其他版本的数据推测当前版本。
+fn media_info(item: &Value, source: &Value) -> MediaInfo {
+    let single = item["MediaSources"]
+        .as_array()
+        .is_none_or(|sources| sources.len() < 2);
+    let streams = source["MediaStreams"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .or_else(|| item["MediaStreams"].as_array().filter(|_| single));
+    let mut info = MediaInfo {
+        filename: media_filename(&source["Path"])
+            .or_else(|| media_filename(&item["Path"]).filter(|_| single)),
+        container: display_text(&source["Container"]).map(|name| name.to_ascii_uppercase()),
+        added: display_text(&item["DateCreated"])
+            .and_then(|date| date.get(..10).map(str::to_owned)),
+        ..MediaInfo::default()
+    };
+    for stream in streams.into_iter().flatten().take(256) {
+        let audio = match stream["Type"].as_str() {
+            Some("Video") => {
+                info.bit_depth = stream["BitDepth"].as_u64().filter(|bits| *bits > 0);
+                info.range = display_text(&stream["VideoRangeType"])
+                    .or_else(|| display_text(&stream["VideoRange"]));
+                info.fps = stream["RealFrameRate"]
+                    .as_f64()
+                    .or_else(|| stream["AverageFrameRate"].as_f64())
+                    .filter(|fps| *fps > 0.0);
+                continue;
+            }
+            Some("Audio") => true,
+            Some("Subtitle") => false,
+            _ => continue,
+        };
+        let mut parts = Vec::new();
+        if let Some(title) = display_text(&stream["DisplayTitle"]) {
+            parts.push(title);
+        } else {
+            parts.extend(display_text(&stream["Language"]));
+            parts.extend(display_text(&stream["Codec"]).map(|name| name.to_ascii_uppercase()));
+            if audio {
+                parts.extend(display_text(&stream["ChannelLayout"]));
+            }
+        }
+        if audio && let Some(hz) = stream["SampleRate"].as_u64().filter(|hz| *hz > 0) {
+            parts.push(format!("{} kHz", hz as f64 / 1000.0));
+        }
+        if !parts.is_empty() {
+            let rows = if audio {
+                &mut info.audio
+            } else {
+                &mut info.subtitles
+            };
+            rows.push(parts.join(" · "));
+        }
+    }
+    info
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Version {
     #[cfg(feature = "desktop")]
@@ -349,7 +464,8 @@ pub struct Version {
     pub(crate) hls: Option<crate::fnos::playback::HlsOffer>,
     #[serde(skip)]
     pub session: Option<String>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info: Option<MediaInfo>,
     pub size: Option<u64>,
     pub id: String,
     pub title: String,
@@ -405,6 +521,7 @@ pub(crate) fn choose_version<'a>(
                 #[cfg(feature = "desktop")]
                 hls: crate::fnos::playback::HlsOffer::from_source(source),
                 size: source["Size"].as_u64().filter(|size| *size > 0),
+                info: None,
                 width,
                 height,
                 bitrate,
@@ -1113,15 +1230,35 @@ impl Source {
         if !self.kind.is_media_server() {
             return Err("invalid".into());
         }
-        let id = identifier(key.strip_prefix("video:").ok_or("invalid")?)?;
+        let series = key.strip_prefix("series:");
+        let id = identifier(
+            series
+                .or_else(|| key.strip_prefix("video:"))
+                .ok_or("invalid")?,
+        )?;
         let body = self.media_metadata(secret, id).await?;
-        if body["Id"] != id {
+        if body["Id"] != id || series.is_some() && body["Type"] != "Series" {
             return Err("protocol".into());
         }
-        let versions = choose_version(&body, None)
+        let mut versions = choose_version(&body, None)
             .map(|(_, list)| list)
             .unwrap_or_default();
+        for version in &mut versions {
+            if let Some(source) = body["MediaSources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|source| source["Id"] == version.id)
+            {
+                version.info = Some(media_info(&body, source));
+            }
+        }
         let mut feature = Feature::from_item(&body);
+        feature.studios = display_names(&body["Studios"]);
+        feature.countries = display_names(&body["ProductionLocations"]);
+        feature.age_rating = display_text(&body["OfficialRating"]);
+        feature.premiered =
+            display_text(&body["PremiereDate"]).and_then(|date| date.get(..10).map(str::to_owned));
         feature.credits = body["People"]
             .as_array()
             .into_iter()
@@ -1142,6 +1279,7 @@ impl Source {
                         .map(str::to_owned),
                     tag: person["PrimaryImageTag"]
                         .as_str()
+                        .or_else(|| person["ImageTags"]["Primary"].as_str())
                         .and_then(|tag| identifier(tag).ok())
                         .map(str::to_owned),
                 })
@@ -1588,6 +1726,32 @@ mod tests {
         assert!(RemoteProgress::parse(&body).is_none());
         let (_, versions) = choose_version(&body, None).unwrap();
         assert!(!serde_json::to_string(&versions).unwrap().contains("hidden"));
+    }
+
+    /// 不向界面暴露服务器原路径、会话、其他版本轨道或直链。
+    #[test]
+    fn safe_media_info() {
+        let body = json!({"MediaSources":[{"Id":"A"},{"Id":"B"}],"Path":"C:\\Media\\other.mkv",
+            "MediaStreams":[{"Type":"Audio","Codec":"aac"}]});
+        let source = json!({"Path":"/volume1/private/Harbour.mkv","MediaStreams":[
+            {"Type":"Video","BitDepth":10,"VideoRangeType":"HDR10","RealFrameRate":23.976},
+            {"Type":"Audio","Language":"eng","Codec":"truehd","ChannelLayout":"7.1","SampleRate":48000},
+            {"Type":"Subtitle","DisplayTitle":"中文"}]});
+        let info = media_info(&body, &source);
+        assert_eq!(info.filename.as_deref(), Some("Harbour.mkv"));
+        assert_eq!(info.bit_depth, Some(10));
+        assert_eq!(info.range.as_deref(), Some("HDR10"));
+        assert_eq!(info.audio, ["eng · TRUEHD · 7.1 · 48 kHz"]);
+        assert_eq!(info.subtitles, ["中文"]);
+        let other = media_info(
+            &body,
+            &json!({"Path":"https://example.org/video?key=private"}),
+        );
+        assert!(other.filename.is_none() && other.audio.is_empty());
+        assert_eq!(
+            display_names(&json!([{"Name":"Studio A"},"Studio A","Studio B"])),
+            ["Studio A", "Studio B"]
+        );
     }
 
     /// 只转交无凭据的画质参数，视频轨提供编码，优先读整个媒体源的码率。

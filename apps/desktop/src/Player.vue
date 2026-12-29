@@ -15,7 +15,7 @@ import { preferenceKey, preferenceScopes, readPreference, type Preference, type 
 import { bufferRate, byteSize, streamRate, type BufferSample } from './playbackStats'
 import { QualityMonitor, qualityRate, type Quality } from './autoQuality'
 import { playbackCommand, readShortcuts } from './shortcuts'
-import { ListboxContent, ListboxItem, ListboxRoot, TabsRoot, TabsList, TabsTrigger, TabsIndicator, TabsContent } from 'reka-ui'
+import { ContextMenuContent, ContextMenuItem, ContextMenuPortal, ContextMenuRoot, ContextMenuTrigger, ListboxContent, ListboxItem, ListboxRoot, TabsRoot, TabsList, TabsTrigger, TabsIndicator, TabsContent } from 'reka-ui'
 import ChoiceMenu from './ChoiceMenu.vue'
 import PlayerContextMenu from './PlayerContextMenu.vue'
 import PlaybackLoading from './PlaybackLoading.vue'
@@ -26,10 +26,10 @@ import { activeSegment, canSkipIntro, customIntro, mergeSegments, type Chapter, 
 import { autoSubtitleCandidate, searchLanguage, subtitleIdentity, subtitleProfile, type SubtitleHit } from './subtitleSearch'
 import OnlineSubtitles from './OnlineSubtitles.vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Bookmark, BookmarkPlus, LocateFixed, Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, ArrowRight, Settings, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Pause, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Volume2, VolumeX, X, Gauge, MonitorPlay } from 'lucide-vue-next'
+import { Bookmark, BookmarkPlus, LocateFixed, Camera, ChevronUp, ChevronDown, Minus, Repeat, Timer, CloudOff, CircleAlert, RefreshCw, PictureInPicture2, ArrowUpLeft, ArrowLeft, ArrowRight, Settings, Captions, CaptionsOff, Check, ChevronRight, SlidersHorizontal, ChartNoAxesColumn, FilePlus2, History, ListVideo, Maximize, Minimize, Pause, Play, Repeat2, RotateCcw, RotateCw, Search, SkipBack, SkipForward, Trash2, Volume2, VolumeX, X, Gauge, MonitorPlay } from 'lucide-vue-next'
 import { audioProfile, preferredSubtitle, allowsShortcut, checkpoint, clock, trackTitle, bitmapFormat, subtitleRows, trackLanguage, qualityLabel, followingEpisode, playbackKey, preferredSidecar, savedSidecar, requestGate, resolveTrack, secondaryTrack, subtitleExtensions, subtitlePreference, type CachedSubtitle, type SavedTitle, type Selection, type Snapshot, type SourceSubtitle } from './domain'
 
-const props=defineProps<{item:Selection,queue:Selection[],account:SavedTitle[],dragging:boolean,intent?:'resume'|'restart'}>()
+const props=defineProps<{item:Selection,queue:Selection[],account:SavedTitle[],dragging?:'video'|'subtitle',intent?:'resume'|'restart'}>()
 const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[]}>()
 const {t,te,locale}=useI18n()
 const viewport=ref<HTMLElement>()
@@ -192,7 +192,7 @@ const hovering=ref<number>()
 const canHide=computed(()=>{
   const snap=state.value
   return ready.value && !!snap?.loaded && !snap.paused && !snap.buffering && !snap.ended && !snap.seeking
-    && !props.dragging && !menuOpen.value && !contextOpen.value && (!panel.value || panel.value==='stats') && !failure.value && !resumeAt.value && !secondsLeft.value
+    && !menuOpen.value && !contextOpen.value && (!panel.value || panel.value==='stats') && !failure.value && !resumeAt.value && !secondsLeft.value
     && scrubbing.value===undefined && seekClock.value.target===undefined && hovering.value===undefined
 })
 const immersive=computed(()=>idle.value && (canHide.value || secondsLeft.value>0))
@@ -951,6 +951,13 @@ async function adjust(type:Adjustment|'audioDevice'|'secondarySubtitle'|'subPres
     return true
   } catch {
     if (revision===generation) {
+      if (type==='diagnostics') {
+        if (panel.value==='stats') {
+          panel.value=undefined
+          notice.value?.show(CircleAlert,t('adjustError'))
+        }
+        return false
+      }
       adjustmentFailed.value=true
     }
     return false
@@ -1231,6 +1238,39 @@ function rememberSubtitle(id:number) {
   localStorage.removeItem(progressKey('assrt'))
   const track=subtitles.value.find(entry=>entry.id===id)
   localStorage.setItem(progressKey('subtitle'),track?JSON.stringify(subtitlePreference(track)):String(id))
+}
+
+/** 仅卸载当前会话中的外挂轨，保留源文件和未受影响的主副轨偏好。 */
+async function removeSubtitle(id:number) {
+  const revision=generation
+  const track=subtitles.value.find(entry=>entry.id===id)
+  if (!track?.external || !playbackId.value || closing) {
+    return
+  }
+  const primary=selectedSub.value===id
+  const secondary=state.value?.secondarySubtitle===id
+  cancelMatch()
+  try {
+    await invoke('control',{action:{type:'removeSubtitle',value:id},generation:playbackId.value})
+    if (revision!==generation) {
+      return
+    }
+    externalSubs.delete(id)
+    if (primary) {
+      localStorage.removeItem(progressKey('assrt'))
+      localStorage.removeItem(progressKey('sidecar'))
+      localStorage.setItem(progressKey('subtitle'),'0')
+    }
+    if (secondary) {
+      clearSecondary()
+    }
+    adjustmentFailed.value=false
+    notice.value?.show(CaptionsOff,t('subtitleRemoved'))
+  } catch {
+    if (revision===generation) {
+      adjustmentFailed.value=true
+    }
+  }
 }
 
 /** 手选先取消自动匹配，只有内核切换成功后才更新偏好。 */
@@ -2147,7 +2187,7 @@ async function switchMini() {
     notice.value?.show(PictureInPicture2,t(mini.value?'miniWindow':'exitMini'))
     wake()
   } catch {
-    adjustmentFailed.value=true
+    notice.value?.show(CircleAlert,t('adjustError'))
   }
 }
 
@@ -2217,8 +2257,7 @@ async function attachPath(path:string) {
     }
   } catch (error) {
     if (revision===generation && error!=='cancelled') {
-      sourceError.value=true
-      panel.value='tracks'
+      notice.value?.show(CaptionsOff,t('subDownloadFailed'))
     }
   }
 }
@@ -2615,7 +2654,6 @@ onBeforeUnmount(()=>{
       <strong class="cut" data-tauri-drag-region>{{title}}</strong>
       </div>
       <div class="spacer drag-space" data-tauri-drag-region></div>
-      <small v-if="dragging">{{t('dropSubtitle')}}</small>
       <div v-if="!failure" class="row player-tools">
       <button data-testid="mini-window" :disabled="changing || !ready" :data-tip="miniLabel+' · P'" :aria-label="miniLabel" @click="switchMini"><ArrowUpLeft v-if="mini"/><PictureInPicture2 v-else/></button>
       <button v-if="!mini" ref="contentsButton" data-testid="contents" :aria-label="t('contents')" :data-key="shortcuts.contents" :aria-pressed="panel==='contents'||loopStart!==undefined||sleepMode!=='off'" @click="showPanel('contents')"><ListVideo/></button>
@@ -2632,7 +2670,7 @@ onBeforeUnmount(()=>{
         <div ref="viewport" class="viewport" data-testid="surface" @pointerdown="surfaceDown" @click="surfaceClick" @wheel.prevent="wheelVolume"></div>
       </PlayerContextMenu>
       <PlaybackLoading :pending="waitingForFrame"/>
-      <PlaybackNotice ref="notice" :below-header="headerVisible"/>
+      <PlaybackNotice ref="notice" :below-header="headerVisible" :dragging="dragging"/>
       <Transition name="controls">
         <section v-if="failure" class="playback-issue" data-testid="playback-issue" role="alert">
           <CloudOff v-if="networkFailure"/><CircleAlert v-else/>
@@ -2805,8 +2843,7 @@ onBeforeUnmount(()=>{
       </aside>
       </Transition>
       <Transition name="sheet">
-      <aside v-if="panel==='tracks'" class="track-panel" :class="{'online-panel':online}" data-testid="track-panel">
-        <Transition name="swap" mode="out-in" @after-enter="revealSelection">
+      <aside v-if="panel==='tracks'" class="track-panel track-dialog" :class="{'online-panel':online}" data-testid="track-panel" @contextmenu="!($event.target as Element).closest('input') && $event.preventDefault()">
           <OnlineSubtitles v-if="online && playbackId && state?.loaded" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :profile="subtitleVersion" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="chooseExternal"/>
           <div v-else-if="styling" class="track-root">
             <div class="panel-head">
@@ -2902,12 +2939,23 @@ onBeforeUnmount(()=>{
             <TabsContent value="subtitle" class="track-entries">
               <div class="track-scroll">
               <button v-if="subtitles.length" data-testid="subtitle-0" :aria-pressed="!displayedSub" @click="chooseSubtitle(0)"><span class="spacer">{{t('off')}}</span><Check v-if="!displayedSub"/></button>
-              <button v-for="{track,title,format} in subtitleEntries" :key="track.id" :data-testid="'subtitle-'+track.id" :aria-pressed="displayedSub===track.id" @click="chooseSubtitle(track.id)">
-                <span class="cut spacer">{{title||t('subtitle')+' '+track.id}}</span>
-                <small v-if="track.forced">{{t('forcedSub')}}</small>
-                <small v-else-if="format">{{format}}</small>
-                <Check v-if="displayedSub===track.id"/>
-              </button>
+              <ContextMenuRoot v-for="{track,title,format} in subtitleEntries" :key="track.id">
+                <ContextMenuTrigger as-child :disabled="!track.external">
+                  <button :data-testid="'subtitle-'+track.id" :aria-pressed="displayedSub===track.id" @contextmenu="track.external && $event.stopPropagation()" @click="chooseSubtitle(track.id)">
+                    <span class="cut spacer">{{title||t('subtitle')+' '+track.id}}</span>
+                    <small v-if="track.forced">{{t('forcedSub')}}</small>
+                    <small v-else-if="format">{{format}}</small>
+                    <Check v-if="displayedSub===track.id"/>
+                  </button>
+                </ContextMenuTrigger>
+                <ContextMenuPortal v-if="track.external">
+                  <ContextMenuContent class="play-menu branch" :collision-padding="12" @contextmenu.prevent>
+                    <ContextMenuItem class="play-command" data-testid="remove-subtitle" @select="removeSubtitle(track.id)">
+                      <Trash2/>{{t('removeSubtitle')}}
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenuPortal>
+              </ContextMenuRoot>
               <small v-if="matching">{{t('matchingSubs')}}</small>
               <small v-if="checkingSource">{{t('loading')}}</small>
               <small v-if="sourceError">{{t('subtitleUnavailable')}}</small>
@@ -2924,7 +2972,6 @@ onBeforeUnmount(()=>{
               </div>
             </TabsContent>
           </TabsRoot>
-        </Transition>
         <small v-if="adjustmentFailed" role="status">{{t('adjustError')}}</small>
       </aside>
       </Transition>
@@ -2990,7 +3037,6 @@ onBeforeUnmount(()=>{
         <button data-testid="fullscreen" :aria-label="t(full?'exitFull':'fullscreen')" :data-key="shortcuts.fullscreen" @click="fullscreen"><Minimize v-if="full"/><Maximize v-else/></button>
         </div>
       </div>
-      <small v-if="panel==='stats' && adjustmentFailed" role="status">{{t('adjustError')}}</small>
     </footer>
     </Transition>
   </main>

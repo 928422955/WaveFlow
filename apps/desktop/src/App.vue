@@ -99,7 +99,7 @@ const requiresLogin=ref(false)
 const reconnecting=ref<Source>()
 const playing=ref<Selection>()
 const player=ref<InstanceType<typeof Player>>()
-const dragging=ref(false)
+const dragging=ref<'video'|'subtitle'>()
 let dropListener:Promise<()=>void>|undefined
 let restoreAfterPlayback=false
 const saved=ref<SavedTitle[]>([])
@@ -1626,16 +1626,27 @@ async function pickFile() {
   }
 }
 
-/** 只接受明确的视频队列或当前播放中的单份字幕，已有对话框不被拖放打断。 */
-function handleDrop(paths:string[]) {
+/** 拖入预览和松手使用同一套格式判断，混合文件不提示可播放。 */
+function dropKind(paths:string[]) {
   if (document.querySelector('dialog[open]')) {
     return
   }
   if (paths.length===1 && subtitleExtensions.includes(paths[0].split('.').pop()?.toLowerCase()??'')) {
-    void player.value?.attachPath(paths[0])
-    return
+    return playing.value?'subtitle':undefined
   }
-  openFiles(paths)
+  return fileQueue(paths).length?'video':undefined
+}
+
+/** 只接受明确的视频队列或当前播放中的单份字幕，已有对话框不被拖放打断。 */
+function handleDrop(paths:string[]) {
+  switch (dropKind(paths)) {
+    case 'subtitle':
+      void player.value?.attachPath(paths[0])
+      break
+    case 'video':
+      openFiles(paths)
+      break
+  }
 }
 
 /** 按条目类型进入目录或以当前来源播放。 */
@@ -1875,7 +1886,7 @@ onMounted(()=>{
     if (payload.type==='over') {
       return
     }
-    dragging.value=payload.type==='enter' && !document.querySelector('dialog[open]')
+    dragging.value=payload.type==='enter'?dropKind(payload.paths):undefined
     if (payload.type==='drop') {
       handleDrop(payload.paths)
     }
@@ -1899,8 +1910,8 @@ onBeforeUnmount(()=>{
   <AppTooltip/>
   <Player v-if="playing" ref="player" :item="playing" :intent="intent" :queue="queue" :account="shelf" :dragging="dragging" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" @renew="renewPlayback" />
   <main v-show="!playing" :inert="settingsOpen" class="library" @keydown.esc="menu?.open && (menu.open=false,$event.stopPropagation())">
-    <div v-if="dragging" class="drop-hint" data-testid="drop-hint"><FolderOpen/>{{t('dropVideo')}}</div>
-    <LibraryNav :empty="!active" :multiple="sources.length>1" :section="sectionName" :catalog="isCatalog" :busy="loading || scanning" :search="search"
+    <div v-if="dragging && !playing" class="drop-hint" data-testid="drop-hint"><FolderOpen/>{{t('dropVideo')}}</div>
+    <LibraryNav v-slot="{compact}" :empty="!active" :multiple="sources.length>1" :section="sectionName" :catalog="isCatalog" :busy="loading || scanning" :search="search"
       @open="openSection" @filter="filterLibrary" @find="finder?.show(search)">
       <button v-if="active && needsLogin && !unavailable" class="offline-chip" data-testid="reconnect-alert" @click="showEditor(active)">
         <span></span>{{t('loginRequired')}}<ChevronRight/>
@@ -1911,9 +1922,9 @@ onBeforeUnmount(()=>{
       <button v-if="seasonReport" class="offline-chip" data-testid="season-status" :aria-label="t(seasonReport.busy?'cancel':'close')" :data-tip="seasonStatus" @click="stopChecking">
         <span></span><strong class="cut" role="status">{{seasonStatus}}</strong><X/>
       </button>
-      <div v-if="active" class="row source-dock">
-      <details ref="menu" class="source-menu" @focusout="leaveSourceMenu">
-        <summary data-testid="source-menu"><Layers v-if="unified"/><CloudOff v-else-if="disconnected" :aria-label="t('offline')"/><HardDrive v-else/><span class="cut">{{unified?t('unified'):active.name}}</span><ChevronDown/></summary>
+      <div class="row source-dock">
+      <details v-if="active" ref="menu" class="source-menu" @focusout="leaveSourceMenu">
+        <summary data-testid="source-menu" :aria-label="compact?(unified?t('unified'):active.name):undefined"><Layers v-if="unified"/><CloudOff v-else-if="disconnected" :aria-label="t('offline')"/><HardDrive v-else/><span v-if="!compact" class="cut">{{unified?t('unified'):active.name}}</span><ChevronDown v-if="!compact"/></summary>
         <div class="popover">
           <small>{{t('sources')}}</small>
           <div v-for="source in sources" :key="source.id" class="source-entry">
@@ -1929,9 +1940,9 @@ onBeforeUnmount(()=>{
           <button data-testid="refresh" :disabled="scanning || loading || retrying" @click="refreshSource(active)"><RefreshCw/>{{t('refresh')}}</button>
         </div>
       </details>
-      <button class="add" data-testid="add" :aria-label="t('add')" @click="showEditor()"><Plus/></button>
+      <button v-if="active" class="add" data-testid="add" :aria-label="t('add')" @click="showEditor()"><Plus/></button>
+      <button ref="settingsTrigger" class="sidebar-settings" data-testid="settings" :aria-label="t('settings.title')" data-key="Ctrl + ," @click="toggleSettings(true)"><Settings/><span v-if="!active && !compact">{{t('settings.title')}}</span></button>
       </div>
-      <button ref="settingsTrigger" class="sidebar-settings" data-testid="settings" data-tip="Ctrl + ," @click="toggleSettings(true)"><Settings/>{{t('settings.title')}}</button>
     </LibraryNav>
     <div class="browser" :aria-busy="starting || loading">
     <header class="row topbar" data-tauri-drag-region>
@@ -1941,6 +1952,11 @@ onBeforeUnmount(()=>{
       </nav>
       <strong class="cut spacer" data-tauri-drag-region>{{active?heading:t('home')}}</strong>
       <button v-if="active && seasonPage && !detail" data-testid="up" :aria-label="t('returnTo')" @click="navigate(active,trail.slice(0,-2))"><Layers/></button>
+      <div v-if="active && !detail && !personal && !unavailable && !seasonPage && (isCatalog || unified) && section!=='genres'" class="poster-sizing" role="group" :aria-label="t('posterSize')">
+        <button v-for="(size,index) in posterSizes" :key="size" :data-testid="'poster-'+size" :aria-label="t('posterSizes.'+size)" :aria-pressed="size===posterSize" @click="posterSize=size">
+          <span aria-hidden="true" :style="{gridTemplateColumns:'repeat('+(4-index)+', 1fr)'}"><i v-for="cell in (4-index)**2" :key="cell"/></span>
+        </button>
+      </div>
       <div v-if="active && !detail && !personal && !unavailable" class="row tools">
         <HomeLayout v-if="!settingsOpen && !search && (section==='unified' || !section && isCatalog && !seasonPage)" v-model="layout" :unified="unified"/>
         <button v-if="canIndex && !unified" data-testid="mode" :aria-label="t(smart?'switchFolders':'switchLibrary')" @click="switchMode(active)">
@@ -1964,15 +1980,6 @@ onBeforeUnmount(()=>{
         <details v-else-if="!filmSet && !seasonPage && section!=='genres' && section!=='topRated'" ref="sortMenu" class="sort-menu" @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node) && sortMenu && (sortMenu.open=false)">
           <summary :aria-label="t('sort')" data-testid="sort"><ArrowDownWideNarrow/></summary>
           <div class="popover">
-            <template v-if="isCatalog || unified">
-              <small>{{t('posterSize')}}</small>
-              <div class="poster-sizing" role="group" :aria-label="t('posterSize')">
-                <button v-for="(size,index) in posterSizes" :key="size" :data-testid="'poster-'+size" :aria-label="t('posterSizes.'+size)" :aria-pressed="size===posterSize" @click="posterSize=size">
-                  <span aria-hidden="true" :style="{gridTemplateColumns:'repeat('+(4-index)+', 1fr)'}"><i v-for="cell in (4-index)**2" :key="cell"/></span>
-                </button>
-              </div>
-              <hr/>
-            </template>
             <button v-for="mode in sortModes" :key="mode" :data-testid="'sort-'+mode" @click="changeSort(mode)">{{t(mode)}}<Check v-if="mode===sortMode"/></button>
           </div>
         </details>
