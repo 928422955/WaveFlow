@@ -10,6 +10,7 @@
     "test:batch": "node apps/desktop/scripts/desktop-regression.mjs --all",
     "test:retry": "node apps/desktop/scripts/desktop-regression.mjs --retry",
     "package:windows": "node apps/desktop/scripts/package.mjs release",
+    "preview:windows": "node apps/desktop/scripts/package.mjs preview",
     "setup:mpv": "powershell.exe -NoProfile -File scripts/setup-mpv.ps1",
     "fixture": "node apps/desktop/scripts/fixture.mjs",
     "test:player": "pnpm fixture && cargo test -p waveflow-core --test playback -- --ignored",

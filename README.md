@@ -21,8 +21,8 @@
 
 | 平台 | 安装包 | 主要功能 |
 | :--- | :--- | :--- |
-| Windows x64 | [安装程序](https://github.com/928422955/WaveFlow/releases/download/v0.2.0/WaveFlow_0.2.0_x64-setup.exe) | 统一片库、硬件解码、在线字幕、跨端续播 |
-| Android 10 及以上 | [APK](https://github.com/928422955/WaveFlow/releases/download/v0.2.0/WaveFlow_0.2.0_android.apk) | 局域网发现、离线下载、手势播放、存储管理 |
+| Windows x64 | [安装程序](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_x64-setup.exe) | 统一片库、硬件解码、双字幕、时间书签、跨端续播 |
+| Android 10 及以上 | [APK](https://github.com/928422955/WaveFlow/releases/download/v0.3.0/WaveFlow_0.3.0_android.apk) | 局域网发现、离线下载、双字幕、手势播放、画中画 |
 
 两端均支持简体中文、繁體中文和 English。以下媒体源与功能说明以 Windows 版为准。
 

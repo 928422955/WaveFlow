@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const desktop=fileURLToPath(new URL('..',import.meta.url))
@@ -54,7 +54,7 @@ export function testPair(folder,port,slug,debugPort) {
     app:{windows:config.app.windows.map(window=>({...window,additionalBrowserArgs}))},
     plugins:{updater:{pubkey,endpoints:[origin+'/latest.json'],dangerousInsecureTransportProtocol:true}}
   },secret)
-  return [build('0.1.0'),build(config.version)]
+  return [build('0.2.0'),build(config.version)]
 }
 
 /** 正式构建只信任仓库配置和精确版本标签，清单与校验值来自同一份安装包。 */
@@ -78,6 +78,73 @@ function release() {
   writeFileSync(join(output,'SHA256SUMS'),digest+'  '+filename+'\n')
 }
 
+/** 仅清理本工具留下的旧映像；多版同时运行时分别保留仍被占用的文件。 */
+function reserveBackup(target) {
+  const prefix=basename(target)+'.previous'
+  const folder=dirname(target)
+  for (const entry of readdirSync(folder,{withFileTypes:true})) {
+    if (!entry.isFile() || !entry.name.startsWith(prefix) || !/^(?:\.\d+)?$/.test(entry.name.slice(prefix.length))) {
+      continue
+    }
+    try {
+      unlinkSync(join(folder,entry.name))
+    } catch (error) {
+      if (!['EPERM','EACCES','EBUSY'].includes(error.code)) {
+        throw error
+      }
+    }
+  }
+  let previous=target+'.previous'
+  let number=0
+  while (existsSync(previous)) {
+    previous=target+'.previous.'+(++number)
+  }
+  return previous
+}
+
+/** 校验后再替换试用文件。正在播放时只改名保留旧映像，下次打包再清理。 */
+function replacePreview(source,target) {
+  const previous=reserveBackup(target)
+  const bytes=readFileSync(source)
+  const installed=existsSync(target)
+  if (installed && bytes.equals(readFileSync(target))) {
+    return
+  }
+  const staged=target+'.new'
+  copyFileSync(source,staged)
+  assert(bytes.equals(readFileSync(staged)),'Incomplete preview copy')
+  try {
+    renameSync(staged,target)
+    return
+  } catch (error) {
+    if (!installed || !['EPERM','EACCES','EBUSY'].includes(error.code)) {
+      throw error
+    }
+  }
+  renameSync(target,previous)
+  try {
+    renameSync(staged,target)
+  } catch (error) {
+    renameSync(previous,target)
+    throw error
+  }
+}
+
+/** 本地试用版复用同一入口，不依赖发行签名，不改已安装客户端。 */
+function preview() {
+  const folder=join(root,'.local','preview')
+  const library='libmpv-2.dll'
+  execFileSync(process.execPath,[cli,'build','--ci','--no-bundle','--','--locked'],options)
+  mkdirSync(folder,{recursive:true})
+  replacePreview(join(root,'.local',library),join(folder,library))
+  const exe=join(folder,'WaveFlow.exe')
+  replacePreview(join(process.env.CARGO_TARGET_DIR??join(root,'target'),'release','waveflow.exe'),exe)
+  console.log(exe)
+}
+
+if (process.argv[2]==='preview') {
+  preview()
+}
 if (production) {
   release()
 }
