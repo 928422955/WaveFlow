@@ -1,7 +1,7 @@
 use crate::{
     Result,
     catalog::Catalog,
-    library::{database, indexed_row},
+    library::{LIBRARY_CLASS, database, indexed_row},
     sources::Item,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,6 +10,8 @@ use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    ops::Range,
+    sync::LazyLock,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -24,6 +26,38 @@ pub struct Hit<Media = Item> {
 pub type LibraryHit = Hit<Box<RawValue>>;
 
 pub const MAX_CACHED_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+
+/// 条目已在分类时校验，只转义来源和父目录，保留原始元数据。
+static MOVIE_ROWS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"SELECT media,'{{"id":'||json_quote(source)||',"parent":'||json_quote(parent)||
+           ',"item":'||item||',"series":null}}'
+           FROM discovered WHERE source=?1 AND {LIBRARY_CLASS}=1 ORDER BY rowid DESC"#
+    )
+});
+
+const MOVIE_ALIASES: &str =
+    "SELECT source,parent,item FROM discovered WHERE rowid IN (
+        SELECT rowid FROM discovered
+        WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL
+          AND json_extract(item,'$.feature.movieIds.imdb') IN (SELECT value FROM json_each(?1))
+        UNION ALL
+        SELECT rowid FROM discovered
+        WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL
+          AND json_extract(item,'$.feature.movieIds.tmdb') IN (SELECT value FROM json_each(?2))
+     )
+     UNION ALL
+     SELECT videos.source,'',json_set(json_extract(metadata,'$.item'),'$.name',json_extract(metadata,'$.title'))
+     FROM videos LEFT JOIN corrections USING(source,path)
+     WHERE corrections.title IS NULL AND videos.rowid IN (
+        SELECT rowid FROM videos
+        WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL
+          AND json_extract(metadata,'$.item.feature.movieIds.imdb') IN (SELECT value FROM json_each(?1))
+        UNION ALL
+        SELECT rowid FROM videos
+        WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL
+          AND json_extract(metadata,'$.item.feature.movieIds.tmdb') IN (SELECT value FROM json_each(?2))
+     )";
 
 /// 在已索引的电影中补充其他语言的片名；只跟随一次双编号关联，限制每个来源的总结果。
 fn movie_aliases(
@@ -67,18 +101,7 @@ fn movie_aliases(
             break;
         }
         offset = hits.len();
-        let mut query = db.prepare_cached(
-            "SELECT source,parent,item FROM discovered
-             WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL AND
-                (json_extract(item,'$.feature.movieIds.imdb') IN (SELECT value FROM json_each(?1)) OR
-                 json_extract(item,'$.feature.movieIds.tmdb') IN (SELECT value FROM json_each(?2)))
-             UNION ALL
-             SELECT source,'',json_set(json_extract(metadata,'$.item'),'$.name',json_extract(metadata,'$.title'))
-             FROM effective_videos WHERE title IS NULL AND json_valid(metadata)
-                AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL AND
-                (json_extract(metadata,'$.item.feature.movieIds.imdb') IN (SELECT value FROM json_each(?1)) OR
-                 json_extract(metadata,'$.item.feature.movieIds.tmdb') IN (SELECT value FROM json_each(?2)))",
-        ).map_err(|_| "storage")?;
+        let mut query = db.prepare_cached(MOVIE_ALIASES).map_err(|_| "storage")?;
         let mut rows = query
             .query(params![
                 serde_json::to_string(&imdb).map_err(|_| "storage")?,
@@ -119,6 +142,77 @@ fn movie_aliases(
         }
     }
     Ok(())
+}
+
+/// 比较和写入使用相同的精简条目，单独更新简介或服务器进度不必重建检索索引。
+fn indexed_item<'a>(item: &Item, snapshot: &'a str) -> Result<Cow<'a, str>> {
+    if !item.feature.as_ref().is_some_and(|feature| {
+        !feature.overview.is_empty() || !feature.credits.is_empty() || feature.genres.len() > 12
+    }) {
+        return Ok(Cow::Borrowed(snapshot));
+    }
+    let mut compact = item.clone();
+    if let Some(feature) = compact.feature.as_mut() {
+        feature.overview.clear();
+        feature.remote = None;
+        feature.genres.truncate(12);
+    }
+    serde_json::to_string(&compact)
+        .map(Cow::Owned)
+        .map_err(|_| "storage".into())
+}
+
+/// 仅复用本来源最后连续写入的整批记录。其他目录后来写入过时，仍须恢复当前目录的优先级。
+fn same_directory(
+    db: &Connection,
+    id: &str,
+    parent: &str,
+    rows: &[(&Item, Range<usize>)],
+    data: &str,
+) -> Result<bool> {
+    let (count, first, last): (usize, i64, i64) = db
+        .query_row(
+            "SELECT count(*),coalesce(min(rowid),0),coalesce(max(rowid),0)
+             FROM discovered WHERE source=?1 AND parent=?2",
+            params![id, parent],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "storage")?;
+    if count == 0 {
+        return Ok(rows.is_empty());
+    }
+    if count != rows.len() || last.checked_sub(first) != Some(count as i64 - 1) {
+        return Ok(false);
+    }
+    let newer: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM discovered WHERE source=?1 AND rowid>?2)",
+            params![id, last],
+            |row| row.get(0),
+        )
+        .map_err(|_| "storage")?;
+    if newer {
+        return Ok(false);
+    }
+    let mut query = db
+        .prepare(
+            "SELECT media,name,item FROM discovered WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid",
+        )
+        .map_err(|_| "storage")?;
+    let mut stored = query.query([first, last]).map_err(|_| "storage")?;
+    for (item, range) in rows {
+        let Some(row) = stored.next().map_err(|_| "storage")? else {
+            return Ok(false);
+        };
+        let text = |column: usize| row.get_ref(column).ok()?.as_str().ok();
+        if text(0) != Some(&item.key)
+            || text(1) != Some(&item.name.to_lowercase())
+            || text(2) != Some(indexed_item(item, &data[range.clone()])?.as_ref())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Catalog {
@@ -243,6 +337,9 @@ impl Catalog {
             )
             .map_err(|_| "storage")?;
         }
+        if same_directory(&tx, id, parent, &rows, &data)? {
+            return tx.commit().map_err(|_| "storage".into());
+        }
         tx.execute(
             "DELETE FROM discovered WHERE source=?1 AND parent=?2",
             params![id, parent],
@@ -253,20 +350,7 @@ impl Catalog {
                 .prepare("INSERT OR REPLACE INTO discovered VALUES (?1,?2,?3,?4,?5)")
                 .map_err(|_| "storage")?;
             for (item, range) in rows {
-                let mut json = Cow::Borrowed(&data[range]);
-                if item.feature.as_ref().is_some_and(|feature| {
-                    !feature.overview.is_empty()
-                        || !feature.credits.is_empty()
-                        || feature.genres.len() > 12
-                }) {
-                    let mut compact = item.clone();
-                    if let Some(feature) = compact.feature.as_mut() {
-                        feature.overview.clear();
-                        feature.remote = None;
-                        feature.genres.truncate(12);
-                    }
-                    json = Cow::Owned(serde_json::to_string(&compact).map_err(|_| "storage")?);
-                }
+                let json = indexed_item(item, &data[range])?;
                 insert
                     .execute(params![
                         id,
@@ -291,14 +375,7 @@ impl Catalog {
     /// 将统一片库直接追加为 JSON 数组。SQLite 校验并编码已发现的条目，本机索引由 serde 编码。
     pub fn write_movie_library(&self, data: &mut Vec<u8>) -> Result<()> {
         let db = database(self.database_path())?;
-        let mut discovered = db
-            .prepare(
-                "SELECT media,json_object('id',source,'parent',parent,'item',json(item),'series',NULL)
-                 FROM discovered WHERE source=?1
-                 AND parent NOT LIKE 'season:%' AND (json_extract(item,'$.folder')=0 OR media LIKE 'series:%')
-                 AND json_extract(item,'$.key')=media ORDER BY rowid DESC",
-            )
-            .map_err(|_| "storage")?;
+        let mut discovered = db.prepare(&MOVIE_ROWS).map_err(|_| "storage")?;
         data.push(b'[');
         let start = data.len();
         for source in self.list()? {
@@ -356,10 +433,10 @@ impl Catalog {
             )
             .map_err(|_| "storage")?;
         let mut discovered = db
-            .prepare(
-                "SELECT parent,item FROM discovered WHERE source=?1 AND instr(name,?2)>0
-             ORDER BY name=?2 DESC, name LIMIT 40",
-            )
+            .prepare(&format!(
+                "SELECT parent,item FROM discovered WHERE source=?1 AND {LIBRARY_CLASS}>=0
+                 AND instr(name,?2)>0 ORDER BY name=?2 DESC, name, rowid LIMIT 40"
+            ))
             .map_err(|_| "storage")?;
         let mut hits = Vec::new();
         let mut files = HashMap::new();
@@ -420,7 +497,302 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::sources::{Credit, Feature, Kind, MovieIds, RemoteProgress, Source};
+    use rusqlite::StatementStatus;
     use std::fs;
+    use std::time::Instant;
+
+    /// 同片跨目录只保留最新有效行；顺序扫描不应再为整批元数据临时排序。
+    #[test]
+    fn movie_rows_follow_source_order() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        catalog
+            .add(
+                Source {
+                    id: "library".into(),
+                    name: "Library".into(),
+                    kind: Kind::Emby,
+                    endpoint: String::new(),
+                    account: String::new(),
+                    secured: false,
+                },
+                String::new(),
+            )
+            .unwrap();
+        let db = database(catalog.database_path()).unwrap();
+        for (parent, media, title) in [
+            ("folder:old", "video:1", "Old"),
+            ("folder:new", "video:2", "Other"),
+            ("folder:new", "video:1", "New"),
+            ("season:s:1", "video:1", "Episode"),
+            ("folder:bad", "video:3", "Mismatch"),
+            ("folder:\"海\\港\n", "series:1", "Show"),
+        ] {
+            let item = serde_json::json!({
+                "key": if title == "Mismatch" { "video:4" } else { media },
+                "folder": media.starts_with("series:"),
+                "name": title,
+                "detail": ""
+            });
+            db.execute(
+                "INSERT INTO discovered VALUES ('library',?1,?2,?3,?4)",
+                params![parent, media, title.to_lowercase(), item.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO discovered VALUES ('library','folder:bad','video:5','show','{')",
+            [],
+        )
+        .unwrap();
+        let hits = catalog.movie_library().unwrap();
+        assert_eq!(hits[0].parent, "folder:\"海\\港\n");
+        assert_eq!(catalog.search_titles("show").unwrap().len(), 1);
+        assert_eq!(catalog.search_titles("episode").unwrap().len(), 1);
+        let names: Vec<_> = hits
+            .iter()
+            .map(|hit| serde_json::to_value(hit).unwrap()["item"]["name"].clone())
+            .collect();
+        assert_eq!(names, ["Show", "New", "Other"]);
+        let mut rows = db.prepare(&MOVIE_ROWS).unwrap();
+        let keys = rows
+            .query_map(["library"], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(keys, ["series:1", "video:1", "video:2", "video:1"]);
+        assert_eq!(rows.get_status(StatementStatus::Sort), 0);
+        db.execute("UPDATE discovered SET item='{}' WHERE media='series:1'", [])
+            .unwrap();
+        assert_eq!(catalog.movie_library().unwrap().len(), 2);
+    }
+
+    /// 已有缓存首次建分类索引时不要求重新扫描，坏行不影响其余条目或旧版元数据。
+    #[test]
+    fn existing_library_is_indexed_without_rescanning() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("library.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE discovered (
+                    source TEXT NOT NULL, parent TEXT NOT NULL, media TEXT NOT NULL,
+                    name TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (source,parent,media)
+                );",
+            )
+            .unwrap();
+        let id = "库\"一";
+        let item = serde_json::json!({
+            "key": "video:1", "folder": false, "name": "港口", "detail": "2025",
+            "extra": { "aliases": ["Harbour", "港口"] }
+        });
+        legacy
+            .execute(
+                "INSERT INTO discovered VALUES (?1,'','video:1','港口',?2),
+                 (?1,'','video:2','损坏','{')",
+                params![id, item.to_string()],
+            )
+            .unwrap();
+        drop(legacy);
+        for _ in 0..2 {
+            let db = database(path.clone()).unwrap();
+            let mut query = db.prepare(&MOVIE_ROWS).unwrap();
+            let hits = query
+                .query_map([id], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            let hit: serde_json::Value = serde_json::from_str(&hits[0]).unwrap();
+            assert_eq!(hit["id"], id);
+            assert_eq!(hit["item"], item);
+        }
+    }
+
+    /// 重复刷新不重写相同索引，另一个目录刷新过同一影片后仍按最新目录展示。
+    #[test]
+    fn unchanged_directory_retains_rows_and_latest_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        catalog
+            .add(
+                Source {
+                    id: "nas".into(),
+                    name: "Library".into(),
+                    kind: Kind::Emby,
+                    endpoint: String::new(),
+                    account: String::new(),
+                    secured: false,
+                },
+                String::new(),
+            )
+            .unwrap();
+        let db = database(catalog.database_path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE rewrites(media TEXT);
+             CREATE TRIGGER count_rewrites AFTER INSERT ON discovered
+             BEGIN INSERT INTO rewrites VALUES (new.media); END;",
+        )
+        .unwrap();
+        let mut items = vec![Item {
+            key: "video:first".into(),
+            name: "港口".into(),
+            folder: false,
+            detail: "2026".into(),
+            feature: Some(Feature::default()),
+        }];
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        items[0].feature.as_mut().unwrap().overview = "新简介".into();
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        let count: usize = db
+            .query_row("SELECT count(*) FROM rewrites", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let saved = catalog.directory_snapshot("nas", "a").unwrap().unwrap();
+        assert_eq!(saved, items);
+        catalog.remember_directory("nas", "b", &items).unwrap();
+        assert_eq!(catalog.movie_library().unwrap()[0].parent, "b");
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        assert_eq!(catalog.movie_library().unwrap()[0].parent, "a");
+        items[0].name = "更新片名".into();
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        assert_eq!(catalog.search_titles("更新片名").unwrap().len(), 1);
+        let mut second = items[0].clone();
+        second.key = "video:second".into();
+        items.push(second);
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        items.reverse();
+        catalog.remember_directory("nas", "a", &items).unwrap();
+        let reordered = catalog.movie_library().unwrap();
+        assert_eq!(reordered.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&reordered[0]).unwrap()["item"]["key"],
+            "video:first"
+        );
+        catalog.remember_directory("nas", "a", &[]).unwrap();
+        assert_eq!(catalog.movie_library().unwrap()[0].parent, "b");
+    }
+
+    /// 在独立的四源临时库里测完整目录替换和旧库首次建索引，不包含网络或界面耗时。
+    #[test]
+    #[ignore = "本地四万条目录写入和升级基准"]
+    fn benchmark_library_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        let ids = ["one", "two", "three", "four"];
+        let mut items = (1..=10_000)
+            .map(|number| Item {
+                key: format!("video:{number}"),
+                name: format!("电影 {number}"),
+                folder: false,
+                detail: "2025".into(),
+                feature: Some(Feature {
+                    movie_ids: Some(MovieIds {
+                        imdb: None,
+                        tmdb: Some(number),
+                    }),
+                    ..Feature::default()
+                }),
+            })
+            .collect::<Vec<_>>();
+        for id in ids {
+            catalog
+                .add(
+                    Source {
+                        id: id.into(),
+                        name: id.into(),
+                        kind: Kind::Emby,
+                        endpoint: String::new(),
+                        account: String::new(),
+                        secured: false,
+                    },
+                    String::new(),
+                )
+                .unwrap();
+            catalog.remember_directory(id, "", &items).unwrap();
+        }
+        for round in 1..=3 {
+            let db = database(catalog.database_path()).unwrap();
+            db.execute_batch("DROP INDEX discovered_kind").unwrap();
+            drop(db);
+            let start = Instant::now();
+            let upgraded = database(catalog.database_path()).unwrap();
+            let upgrade = start.elapsed().as_millis();
+            drop(upgraded);
+            let start = Instant::now();
+            let reopened = database(catalog.database_path()).unwrap();
+            let reopen = start.elapsed().as_micros();
+            drop(reopened);
+            items[0].name = format!("更新 {round}");
+            let mut writes = Vec::new();
+            for id in ids {
+                items[1].name = if id == "one" { "海港" } else { "Harbour" }.into();
+                let start = Instant::now();
+                catalog.remember_directory(id, "", &items).unwrap();
+                writes.push(start.elapsed().as_millis());
+            }
+            assert_eq!(catalog.search_titles(&items[0].name).unwrap().len(), 4);
+            assert_eq!(catalog.movie_library().unwrap().len(), 40_000);
+            let mut repeated = Vec::new();
+            for id in ids {
+                items[1].name = if id == "one" { "海港" } else { "Harbour" }.into();
+                let start = Instant::now();
+                catalog.remember_directory(id, "", &items).unwrap();
+                repeated.push(start.elapsed().as_millis());
+            }
+            println!(
+                "upgrade_ms={upgrade} reopen_us={reopen} writes_ms={writes:?} repeat_ms={repeated:?}"
+            );
+        }
+        for (term, expected) in [("电影", 160), ("9999", 4), ("海港", 4), ("无结果", 0)] {
+            let mut samples = Vec::new();
+            for round in 0..21 {
+                let start = Instant::now();
+                let hits = catalog.search_titles(term).unwrap();
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(hits.len(), expected);
+                for id in ids {
+                    assert_eq!(hits.iter().filter(|hit| hit.id == id).count(), expected / 4);
+                }
+                if round > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            println!("term={term} p50_us={} p95_us={}", samples[9], samples[18]);
+        }
+    }
+
+    /// 编号补查只回表读取命中项，两个编号指向同一行时也只返回一次。
+    #[test]
+    fn alias_lookup_uses_movie_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let db = database(home.path().join("library.db")).unwrap();
+        for number in 1..=40 {
+            let item = serde_json::json!({
+                "feature": {"movieIds": {"imdb": format!("tt{number}"), "tmdb": number}}
+            });
+            db.execute(
+                "INSERT INTO discovered VALUES ('online','',?1,'',?2)",
+                params![number, item.to_string()],
+            )
+            .unwrap();
+            let metadata = serde_json::json!({"item": item, "title": "Film"});
+            db.execute(
+                "INSERT INTO videos VALUES ('disk',?1,'',?2)",
+                params![number, metadata.to_string()],
+            )
+            .unwrap();
+        }
+        let mut query = db.prepare(MOVIE_ALIASES).unwrap();
+        let hits = query
+            .query_map([r#"["tt12"]"#, "[12]"], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(hits, ["online", "disk"]);
+        assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+    }
 
     /// 独立清除两类缓存，不进入子目录，不动未识别文件。
     #[test]

@@ -51,7 +51,9 @@ internal fun GestureSheet(
     val hide: () -> Unit = { scope.launch { sheet.hide() } }
     LaunchedEffect(sheet, visible) {
         if (!visible) {
-            sheet.hide()
+            if (sheet.isVisible || sheet.isAnimationRunning) {
+                sheet.hide()
+            }
             return@LaunchedEffect
         }
         snapshotFlow { sheet.hasExpandedState }.first { it }

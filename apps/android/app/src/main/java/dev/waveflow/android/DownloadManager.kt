@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
@@ -57,13 +58,16 @@ internal fun videoSize(copies: List<Video>): String {
 
 /** 我的只显示入口和任务数量，不在设置列表中展开队列。 */
 @Composable
-internal fun SettingsScreen(source: MediaSource, connect: () -> Unit, downloads: () -> Unit, storage: () -> Unit) {
+internal fun SettingsScreen(source: MediaSource, scroll: ShelfScroll, connect: () -> Unit, downloads: () -> Unit, storage: () -> Unit) {
     var shelves by remember { mutableStateOf(false) }
     if (shelves) {
         ShelfSettings(source.collection) { shelves = false }
     }
+    val state = rememberLazyListState()
+    scroll.Track(state)
     LazyColumn(
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+        state = state,
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 10.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {

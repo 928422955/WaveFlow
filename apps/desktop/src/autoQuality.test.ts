@@ -1,10 +1,20 @@
 import { describe,expect,it } from 'vitest'
-import { QualityMonitor, type QualitySample } from './autoQuality'
+import { QualityMonitor, qualityRate, type QualitySample } from './autoQuality'
 
 const low={resolution:'360p',bitrate:600000}
 const medium={resolution:'720p',bitrate:2000000}
 const high={resolution:'1080p',bitrate:5000000}
 const profiles=[high,low,medium]
+
+it('码率精简显示，同清晰度的相近档位仍可区分',()=>{
+  const first={resolution:'4K',bitrate:15193345}
+  const second={resolution:'4K',bitrate:15193000}
+  expect(qualityRate(low)).toBe('600 kbps')
+  expect(qualityRate(high)).toBe('5 Mbps')
+  expect(qualityRate(first)).toBe('15.19 Mbps')
+  expect(qualityRate(first,[first,second])).not.toBe(qualityRate(second,[first,second]))
+})
+
 const slow:QualitySample={cache:0.7,buffering:false,bytesPerSecond:400000,currentRate:12000000,edge:2160,display:1080,speed:1,decoderDropped:0}
 
 /** 模拟逐秒观测；记录真正触发过的切换，避免只检查末次结果。 */

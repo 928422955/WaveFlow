@@ -610,7 +610,8 @@ footer>small { padding-top: 6px; color: #ddd }
 .swap-leave-to { transform: translateX(-7px); opacity: 0 }
 .swap-leave-active,.sheet-leave-active { transition-duration: .12s }
 .contents time { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums }
-.contents>input { border-radius: 10px; background: var(--surface); border: 1px solid var(--line); padding: 9px }
+.contents:has(>input) { padding-block: 8px; gap: 4px }
+.contents>input { border-radius: 10px; background: var(--surface); border: 1px solid var(--line); padding: 6px 9px }
 .online-panel { width: min(364px,calc(100% - 2 * var(--edge))) }
 .search-page { min-height: 0; display: flex; flex-direction: column; gap: 7px }
 .search-page>:not(.sub-results) { flex: none }

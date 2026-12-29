@@ -10,9 +10,13 @@ import android.os.ParcelFileDescriptor
 import android.view.FrameMetrics
 import android.view.Window
 import androidx.activity.compose.setContent
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
@@ -185,6 +189,23 @@ class PlayerLayoutTest {
         InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", report) })
     }
 
+    /** 关闭面板期间切到末轨或首轨，再打开时当前轨道应直接可见。 */
+    private fun verifyTrackPosition(activity: MainActivity, player: LocalPlayer) {
+        val button = screen.onNodeWithContentDescription(activity.getString(R.string.tracks))
+        val scrim = screen.onNodeWithTag("sheet-scrim")
+        val selected = screen.onNode(isSelected() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+        for (index in listOf(player.subtitles.lastIndex, 0)) {
+            screen.runOnIdle {
+                player.selectTrack(false, player.subtitles[index].id)
+                assertTrue(player.subtitles[index].selected)
+            }
+            button.performSemanticsAction(SemanticsActions.OnClick)
+            screen.waitUntil(5000) { selected.isDisplayed() }
+            scrim.performSemanticsAction(SemanticsActions.OnClick)
+            screen.waitUntil(5000) { button.isDisplayed() && !scrim.isDisplayed() }
+        }
+    }
+
     /** 只使用一分钟样片，核验全幅遮罩、底栏边距、旋转、暂停保持及退出。 */
     @Test
     fun rotateAndReturn() {
@@ -221,6 +242,7 @@ class PlayerLayoutTest {
             if (sample) {
                 assertEquals(32, player.subtitles.size)
                 measureCaptions(activity)
+                verifyTrackPosition(activity, player)
                 return
             }
             val landscape = activity.getString(R.string.player_landscape)

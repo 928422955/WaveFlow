@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Card, SearchHit } from './domain'
+import { directoryTitles } from './collections'
 import { arrangeHome, filmSets, homeLayout, relatedFilms, setMembers, orderedFilms, moveFilm } from './discovery'
 import { fileKey, groupMovies } from './movieGroups'
 import { libraryGroups, showProgress } from './movieLibrary'
@@ -8,6 +9,18 @@ import { libraryGroups, showProgress } from './movieLibrary'
 function film(key:string,detail:string,filmSet?:string,genres:string[]=[]):Card {
   return {name:key,key,detail,folder:false,feature:{filmSet,genres,overview:'',cover:false,backdrop:false,rating:null,minutes:null,tags:['','']}}
 }
+
+it('切回相同目录复用排序，搜索、改序和同长度刷新不串用旧列表',()=>{
+  const items=[film('电影 10','2025'),film('电影 2','2024')]
+  const titles=directoryTitles(items,'','title')
+  expect(titles.map(item=>item.key)).toEqual(['电影 2','电影 10'])
+  expect(directoryTitles(items,'10','title')).toEqual([items[0]])
+  expect(directoryTitles([film('电影 3','2026'),items[1]],'','title')[1].key).toBe('电影 3')
+  expect(directoryTitles(items,'','title')).toBe(titles)
+  expect(directoryTitles(items,'','year')[0].key).toBe('电影 10')
+  expect(directoryTitles(items,'','title')[0].key).toBe('电影 2')
+  expect(items[0].key).toBe('电影 10')
+})
 
 it('电影和整剧同编号也不互串，整剧合并后保留各自的季与文件键',()=>{
   const showIds={tmdb:12,imdb:null}

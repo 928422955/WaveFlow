@@ -6,7 +6,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { ArrowDownWideNarrow, Bell, Check, ChevronLeft, ChevronRight, HardDrive, Layers, LayoutGrid } from 'lucide-vue-next'
 import AppTooltip from './AppTooltip.vue'
-import { sortModes, sortTitles, type SortMode } from './collections'
+import { directoryTitles, sortModes, sortTitles, type SortMode } from './collections'
 import ChoiceMenu from './ChoiceMenu.vue'
 import WindowButtons from './WindowButtons.vue'
 import UpdateMenu from './UpdateMenu.vue'
@@ -22,7 +22,7 @@ import { forgetArt, loadArtChoices } from './customArt'
 import { mergeShelf, progressBatch, rememberProgress, remoteWins } from './progress'
 import type { Card, Details } from './domain'
 import { Diamond, Triangle, ArrowLeft, ChevronDown, Cloud, CloudOff, Eye, EyeOff, FolderOpen, Settings, Link2, Play, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-vue-next'
-import { nextSeason, sourceLocation, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, visibleItems, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
+import { nextSeason, sourceLocation, isMediaServer, isSpecialSeason, matchSpecial, episodeOrder, fileQueue, groupMedia, localSeasons, requestGate, restoredEpisodes, selectionFor, subtitleExtensions, videoExtensions, type Indexed, type SearchHit, type Source, type Item, type SavedTitle, type Selection, type SourceKind } from './domain'
 import { clearHistory, forgetSource, personalShelf, saveFavorites, saveTitle } from './history'
 import { favoriteFor, fileKey } from './movieGroups'
 import { moviePosters, useMovieLibrary } from './movieLibrary'
@@ -156,7 +156,7 @@ watch([active,unified],([source,all])=>{
 const movieLoading=ref(false)
 const movieGate=requestGate()
 const movieRevision=ref(0)
-const movieCards=computed(()=>unified.value?sortTitles(moviePosters(movies.works.value,search.value),sortMode.value):[])
+const movieCards=computed(()=>sortTitles(moviePosters(movies.works.value,search.value),sortMode.value))
 const needsLogin=computed(()=>!!active.value && expired.value.has(active.value.id))
 const disconnected=computed(()=>!!active.value && offline.value.has(active.value.id))
 const {report:seasonReport,check:checkSeasons,stop:stopChecking}=useSeasonCheck(updates,publishSeason,connectionIssue)
@@ -274,7 +274,7 @@ const filtered=computed(()=>{
   if ((smart.value && trail.value.length) || trail.value.at(-1)?.key.startsWith('season:')) {
     return episodeOrder(items.value.filter(item=>item.name.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())))
   }
-  return sortTitles(visibleItems(items.value,search.value),sortMode.value)
+  return directoryTitles(items.value,search.value,sortMode.value)
 })
 const filmSet=computed(()=>/^(?:filmSet|unifiedSet):(.+)$/.exec(section.value)?.[1])
 const orderKey=computed(()=>JSON.stringify(['filmOrder',unified.value?null:active.value?.id,filmSet.value]))
@@ -621,7 +621,9 @@ async function syncProgress(manual=false) {
     if (!isMediaServer(source.kind) || expired.value.has(id)) {
       continue
     }
-    const {keys,next}=progressBatch(shelf.value,id,progressCursors.get(id),manual)
+    const season=id===active.value?.id && !unified.value && !personal.value && trail.value.at(-1)?.key.startsWith('season:')
+      ?filtered.value:undefined
+    const {keys,next}=progressBatch(shelf.value,id,progressCursors.get(id),manual,season,cinema.value?.episode?.key)
     const entries=await invoke<Item[]>('shelf_progress',{id,keys}).catch(()=>undefined)
     if (!current() || playing.value || document.hidden) {
       return

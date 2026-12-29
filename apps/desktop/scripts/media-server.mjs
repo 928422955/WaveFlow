@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { createReadStream, readFileSync, statSync } from 'node:fs'
 import { once } from 'node:events'
 import { Transform } from 'node:stream'
@@ -10,6 +11,17 @@ import { designFixture } from './design-fixture.mjs'
 
 const movie = new URL('../../../.local/fixture/WaveFlow%2001.mkv',import.meta.url)
 const playbackTestSource=new URL('../../../.local/lumy-v070/server-fnos/src/test/kotlin/com/hesier/lumy/fnos/FnOsPlaybackTest.kt',import.meta.url)
+const nativeSignatureFixture=[
+  'var demo=(()=>{let e=new Uint8Array([103,104,121,117,116,115,100,44,106,100,120]),t=new Uint8Array(11);for(let n=0;n<11;n++)t[n]=e[n]^1;return new TextDecoder(`utf-8`).decode(t)})();',
+  'var versionHeader=`X-Trim-Client-Version`,headers={[versionHeader]:`42`};',
+  'var sign=(r,s,c,o,t)=>{let l=[`fixture-app`,r,s,c,o,t].join(`_`);return `nonce=signature`;};',
+  'client({apiKey:demo,header:`authx`});'
+].join('\n')
+
+/** 与原生请求边界一致地计算测试签名，用于验证回环服务收到的 authx。 */
+function md5(value) {
+  return createHash('md5').update(value,'utf8').digest('hex')
+}
 
 /** 只读取固定版本上游自带的合成测试数据，缺失时明确终止专项测试。 */
 function readPlaybackFixture() {
@@ -164,6 +176,12 @@ async function handleQuality(request,response,url,fixture) {
   for await (const chunk of request) {
     raw+=chunk
   }
+  const authx=/^nonce=([1-9]\d{5})&timestamp=(\d+)&sign=([0-9a-f]{32})$/.exec(request.headers.authx??'')
+  const expected=authx && md5(['fixture-app',url.pathname,authx[1],authx[2],md5(raw),'fixture-key'].join('_'))
+  if (request.headers['x-trim-client']!=='web' || !authx || authx[3]!==expected) {
+    response.writeHead(403).end()
+    return
+  }
   const body=JSON.parse(raw)
   response.setHeader('Content-Type','application/json')
   const profiles=fixture.profiles
@@ -213,12 +231,12 @@ async function handleQuality(request,response,url,fixture) {
     fixture.resetRates??=[]
     fixture.resetRates.push(body.quality.bitrate)
     if (body.quality.bitrate===900000) {
-      response.end(JSON.stringify({code:0,data:{updateM3u8:false}}))
+      response.end(JSON.stringify({code:0,data:{result:'fail',updateM3u8:false}}))
       return
     }
     fixture.selectedBitrate=body.quality.bitrate
     fixture.tasks.set(body.playLink,body.quality.bitrate)
-    response.end(JSON.stringify({code:0,data:{updateM3u8:true}}))
+    response.end(JSON.stringify({code:0,data:{result:'succ',updateM3u8:false}}))
     return
   }
   if (url.pathname==='/v/api/v1/media/p' && body.req==='media.quit') {
@@ -371,6 +389,14 @@ async function handleFn(request,response,url,played,fixture) {
     case '/Users/demo/Items/first':
       response.end(JSON.stringify({...fixture.design.entries.find(entry=>entry.Id==='first'),People:fixture.people.first}))
       return
+    case '/Users/demo/Items/ep1':
+      if (fixture.resumeShelf?.firstEpisode) {
+        fixture.resumeShelf.firstReads++
+        response.end(JSON.stringify(fixture.resumeShelf.firstEpisode))
+        return
+      }
+      response.writeHead(404).end()
+      return
     case '/Users/demo/Items/ep2':
       if (fixture.resumeShelf?.episode) {
         response.end(JSON.stringify(fixture.resumeShelf.episode))
@@ -384,13 +410,16 @@ async function handleFn(request,response,url,played,fixture) {
     case '/Users/demo/Items/show':
       response.end(JSON.stringify({Id:'show',Type:'Series',OriginalTitle:fixture.originalTitle,ProviderIds:fixture.providerIds}))
       return
+    case '/Users/demo/Items/film0':
+      response.end(JSON.stringify({Id:'film0',Name:'Film 9999',Type:'Movie',RunTimeTicks:300000000,MediaSources:[{Id:'stream-A',DisplayTitle:'Original'}]}))
+      return
     case '/Users/demo/Items/film':
       fixture.detailRequests++
       if (fixture.failMovieDetail) {
         response.writeHead(503).end()
         return
       }
-      response.end(JSON.stringify({Id:'film',Type:'Movie',Chapters:server==='emby'?[{MarkerType:'IntroStart',StartPositionTicks:0},{MarkerType:'IntroEnd',StartPositionTicks:110000000}]:[],Overview:'潮汐退去后，一段被遗忘的航程重新浮现。',Genres:['剧情'],CommunityRating:8.7,RunTimeTicks:300000000,
+      response.end(JSON.stringify({Id:'film',Type:'Movie',Chapters:server==='emby'?[{MarkerType:'IntroStart',StartPositionTicks:0},{MarkerType:'IntroEnd',StartPositionTicks:110000000}]:[],Overview:'潮汐退去后，一段被遗忘的航程重新浮现。',Genres:['剧情'],CommunityRating:8.7,RunTimeTicks:(fixture.filmDuration??30)*10000000,
         UserData:fixture.movieProgress.get(server)??{PlaybackPositionTicks:fixture.remote,MediaSourceId:'stream-A',Played:false,LastPlayedDate:fixture.remoteDate??new Date().toISOString()},
         MediaSources:[{Id:'stream-A',DisplayTitle:'Original'},{Id:'stream-B',DisplayTitle:'Director cut'}]}))
       return
@@ -564,6 +593,7 @@ async function handleFn(request,response,url,played,fixture) {
     case '/Items/ep2/PlaybackInfo':
     case '/Items/ep3/PlaybackInfo':
     case '/Items/ep4/PlaybackInfo':
+    case '/Items/film0/PlaybackInfo':
     case '/Items/film/PlaybackInfo':
       fixture.playbackInfo.push(url.pathname)
       if (fixture.nextLatency && url.pathname==='/Items/ep2/PlaybackInfo') {
@@ -603,6 +633,7 @@ async function handleFn(request,response,url,played,fixture) {
     case '/Videos/ep2/stream':
     case '/Videos/ep3/stream':
     case '/Videos/ep4/stream':
+    case '/Videos/film0/stream':
     case '/Videos/film/stream':
       fixture.streams.push(url.pathname)
       if (fixture.openingRanges && url.pathname===(fixture.openingPath??'/Videos/ep2/stream')) {
@@ -713,9 +744,9 @@ export async function startMediaServer(networkFile,qualityDir) {
   const poster=execFileSync('ffmpeg',['-v','error','-i',fileURLToPath(movie),'-frames:v','1','-f','image2pipe','-vcodec','mjpeg','pipe:1'])
   const server=createServer((request,response)=>{
     const url=new URL(request.url,'http://localhost')
-    if (fixture.playbackFixture && request.method==='GET' && ['/v','/v/','/v/index.html','/v/sign.js'].includes(url.pathname)) {
+    if (process.env.WAVEFLOW_QUALITY==='1' && request.method==='GET' && ['/v','/v/','/v/index.html','/v/sign.js'].includes(url.pathname)) {
       fixture.bootstrapReads=(fixture.bootstrapReads??0)+1
-      response.end(url.pathname.endsWith('.js')?fixture.playbackFixture:'<script src="/v/sign.js"></script>')
+      response.end(url.pathname.endsWith('.js')?fixture.playbackFixture??nativeSignatureFixture:'<script src="/v/sign.js"></script>')
       return
     }
     if (process.env.WAVEFLOW_QUALITY==='1' && (url.pathname.startsWith('/v/api/v1/') || url.pathname.startsWith('/quality-'))) {

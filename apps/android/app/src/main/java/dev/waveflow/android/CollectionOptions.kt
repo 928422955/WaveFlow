@@ -126,6 +126,14 @@ internal class CollectionOptions(context: Context) {
     ))
         private set
 
+    /** 离线时暂时忽略特定服务器的筛选，联网后恢复原条件。 */
+    fun activeFilters(offline: Boolean): Refinement {
+        if (offline && filters.source.isNotEmpty() && filters.source != "local") {
+            return Refinement()
+        }
+        return filters
+    }
+
     /** 重排只改变栏目顺序，不丢弃隐藏项。 */
     fun move(shelf: Shelf, delta: Int) {
         val target = order.indexOf(shelf) + delta
@@ -146,7 +154,7 @@ internal class CollectionOptions(context: Context) {
     }
 
     /** 使用账号条目标识和进度版本，重新观看后自动回到续播栏。 */
-    fun visible(key: String, stamp: String): Boolean = downloadId("resume", key, stamp) !in removed
+    fun visible(key: String, stamp: String): Boolean = removed.isEmpty() || downloadId("resume", key, stamp) !in removed
 
     /** 只隐藏该次观看，不清除断点和服务器记录。 */
     fun dismiss(key: String, stamp: String) {
@@ -239,7 +247,7 @@ private fun FilterStrip(label: Int, options: List<Pair<String, String>>, selecte
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<HomeTitle>, dismiss: () -> Unit) {
-    var draft by remember { mutableStateOf(source.collection.filters) }
+    var draft by remember(source.offline) { mutableStateOf(source.collection.activeFilters(source.offline)) }
     val facets by produceState<Pair<List<Pair<String, String>>, List<Pair<String, String>>>?>(null, local, remote) {
         value = withContext(Dispatchers.Default) {
             val years = sortedSetOf<String>(reverseOrder())
@@ -259,13 +267,15 @@ internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<H
     val years = facets?.first.orEmpty()
     val genres = facets?.second.orEmpty()
     val localName = stringResource(R.string.local_only)
-    val feeds = source.catalog.feeds.map { feed ->
+    val servers = if (source.offline) { emptyList() } else { source.catalog.feeds }
+    val feeds = servers.map { feed ->
         feed.id to (feed.server?.let { it.label + " · " + it.username } ?: stringResource(R.string.sources))
     }
     val sources = if (local.isEmpty()) { feeds } else { listOf("local" to localName) + feeds }
-    val count by key(draft, local, remote) {
+    val count by key(draft) {
         val selection = draft
-        produceState<Int?>(null) {
+        produceState<Int?>(null, local, remote) {
+            value = null
             value = withContext(Dispatchers.Default) {
                 val unique = hashSetOf<String>()
                 for (title in remote) {

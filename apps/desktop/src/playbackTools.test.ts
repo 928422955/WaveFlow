@@ -1,7 +1,49 @@
 import { expect, it } from 'vitest'
-import { editQueue, orderedQueue, queueKey, queueMatches, queuePage, restoreQueue, sleepElapsed } from './playbackTools'
+import { chapterMatches, editQueue, orderedQueue, queueKey, queueMatches, queuePage, restoreQueue, sleepElapsed, subtitleTiming } from './playbackTools'
 
 const items=['one','two','three','four'].map(key=>({key,name:key,id:null}))
+
+it('字幕偏移写入前后抵达的旧快照都不能覆盖按键值，下一次轮询再同步内核',async()=>{
+  let release!:()=>void
+  const held=new Promise<void>(resolve=>{release=resolve})
+  const writes:number[]=[]
+  const timing=subtitleTiming(async seconds=>{
+    writes.push(seconds)
+    await held
+  })
+  const before=timing.serial
+  const first=timing.set(-0.1)
+  const during=timing.serial
+  expect(timing.read(before,0,-0.1)).toBe(-0.1)
+  expect(timing.read(during,0,-0.1)).toBe(-0.1)
+  void timing.set(-0.2)
+  void timing.set(0)
+  expect(writes).toEqual([-0.1])
+  release()
+  await first
+  expect(writes).toEqual([-0.1,0])
+  expect(timing.read(during,-0.1,0)).toBe(0)
+  expect(timing.read(timing.serial,0.2,0)).toBe(0.2)
+})
+
+it('单次操作完成后仍拒绝写入期间发出的旧快照',async()=>{
+  const timing=subtitleTiming(async()=>{})
+  const write=timing.set(-0.1)
+  const during=timing.serial
+  await write
+  expect(timing.read(during,0,-0.1)).toBe(-0.1)
+  expect(timing.read(timing.serial,0,-0.1)).toBe(0)
+})
+
+it('章节按片名或时间搜索，返回原章号而非过滤后的位置',()=>{
+  const chapters=[{time:0,title:'序幕'},{time:3670,title:'The Harbour'},{time:3800,title:''}]
+  const fallback=(number:number)=>'第 '+number+' 章'
+  expect(chapterMatches(chapters,'  HARBOUR ',fallback)[0].index).toBe(1)
+  expect(chapterMatches(chapters,'０１：０１：１０',fallback)[0].index).toBe(1)
+  expect(chapterMatches(chapters,'第 3 章',fallback)[0].index).toBe(2)
+  expect(chapterMatches(chapters,'幕',fallback)[0].index).toBe(0)
+  expect(chapterMatches([], 'intro',fallback)).toEqual([])
+})
 
 it('长队列的末页、过滤后的原始下标和空结果都能正确定位',()=>{
   const queue=Array.from({length:245},(_,index)=>({key:String(index),name:index%2?'Film':'Other',id:null}))

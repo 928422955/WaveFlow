@@ -1,11 +1,14 @@
 package dev.waveflow.android
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -46,6 +49,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -372,6 +377,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
     var requestedDiscovery by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val focus = LocalFocusManager.current
+    val addressFocus = remember { FocusRequester() }
     val choose: (String) -> Unit = { selected ->
         address = selected
         password = ""
@@ -408,9 +414,26 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             proceed()
         }
     }
+    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (Build.VERSION.SDK_INT >= 37 &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        ) {
+            denied = false
+            if (requestedDiscovery && !source.offline) {
+                discovering = true
+            }
+        }
+    }
     if (discovering && !source.offline) {
         val known = url ?: recent?.let { mediaAddress(it, type) }
-        ServerDiscoverySheet(type, known, dismiss = { discovering = false }) { selected ->
+        ServerDiscoverySheet(
+            type, known,
+            dismiss = { discovering = false },
+            enterAddress = {
+                discovering = false
+                addressFocus.requestFocus()
+            },
+        ) { selected ->
             source.rememberServer(type, selected)
             recent = source.recentAddress(type)
             choose(selected)
@@ -428,10 +451,19 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             },
             discover = { start(true) }, choose = choose,
         )
+        if (denied) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.local_permission), Modifier.weight(1f), color = Muted, fontSize = 14.sp)
+                TextButton(onClick = {
+                    settings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+                }) { Text(stringResource(R.string.permission_settings)) }
+            }
+        }
         val direct = type == Provider.HTTP
         val addressLabel = if (direct) { R.string.http_address } else { R.string.server_address }
         OutlinedTextField(
-            address, { address = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
+            address, { address = it }, Modifier.fillMaxWidth().focusRequester(addressFocus),
+            enabled = !source.loading, singleLine = true,
             label = { Text(stringResource(addressLabel)) },
             placeholder = { Text(if (type.mediaServer) { "192.168.1.20" } else { "https://nas.example.com" }) },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -459,9 +491,6 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
         }
         if (type.mediaServer) {
             ChoiceRow(stringResource(R.string.remember_login), keep, !source.loading) { keep = !keep }
-        }
-        if (denied) {
-            Text(stringResource(R.string.local_permission), color = MaterialTheme.colorScheme.error)
         }
         Button(
             onClick = { start(false) },

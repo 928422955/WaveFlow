@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -31,11 +32,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.paneTitle
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -86,13 +86,19 @@ internal fun ServerShortcuts(
 /** 打开面板才开始发现，关闭时取消接收；从结果选地址不会自动登录。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ServerDiscoverySheet(type: Provider, known: HttpUrl?, dismiss: () -> Unit, choose: (String) -> Unit) {
+internal fun ServerDiscoverySheet(
+    type: Provider,
+    known: HttpUrl?,
+    dismiss: () -> Unit,
+    enterAddress: () -> Unit,
+    choose: (String) -> Unit,
+) {
     val context = LocalContext.current
     var round by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(true) }
     var failure by remember { mutableIntStateOf(0) }
     var results by remember { mutableStateOf(emptyList<LocalServer>()) }
-    LaunchedEffect(type, round) {
+    LaunchedEffect(type, known, round) {
         results = emptyList()
         searching = true
         failure = 0
@@ -100,8 +106,10 @@ internal fun ServerDiscoverySheet(type: Provider, known: HttpUrl?, dismiss: () -
             discoverServers(context, type, known).collect { results = (results + it).distinctBy(LocalServer::address) }
         } catch (_: SecurityException) {
             failure = R.string.local_permission
+        } catch (error: DiscoveryUnavailable) {
+            failure = error.label
         } catch (_: IOException) {
-            failure = R.string.discovery_wifi
+            failure = R.string.discovery_failed
         }
         searching = false
     }
@@ -110,23 +118,40 @@ internal fun ServerDiscoverySheet(type: Provider, known: HttpUrl?, dismiss: () -
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = 132.dp)
                 .padding(start = 22.dp, end = 22.dp, bottom = 26.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
         ) {
             if (searching) {
-                val label = stringResource(R.string.finding_servers)
-                LinearProgressIndicator(Modifier.fillMaxWidth().semantics { paneTitle = label }, color = type.tint, trackColor = Panel)
+                if (results.isEmpty()) {
+                    Text(stringResource(R.string.finding_servers), color = Color.White)
+                }
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = type.tint, trackColor = Panel)
             }
             for (server in results) {
                 SourceRow(server.name, server.address, type.icon, true) { choose(server.address) }
             }
             if (!searching) {
                 if (results.isEmpty()) {
-                    Text(stringResource(failure.takeIf { it != 0 } ?: R.string.no_servers), color = Muted)
+                    val message = when {
+                        failure != 0 -> failure
+                        type == Provider.FN && known != null && localAddress(known.host) -> R.string.server_unreachable
+                        else -> R.string.no_servers
+                    }
+                    Text(stringResource(message), color = Color.White, textAlign = TextAlign.Center)
                 }
-                TextButton(onClick = { round++ }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                    Text(stringResource(R.string.search_again))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (results.isEmpty()) {
+                    TextButton(onClick = enterAddress) {
+                        Text(stringResource(R.string.enter_address), color = Muted)
+                    }
+                }
+                if (!searching) {
+                    TextButton(onClick = { round++ }) {
+                        Text(stringResource(R.string.search_again), color = type.tint)
+                    }
                 }
             }
         }

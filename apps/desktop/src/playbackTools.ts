@@ -1,8 +1,54 @@
-import type { Selection } from './domain'
+import { clock, type Selection } from './domain'
+import type { Chapter } from './segments'
 
 export type QueueEdit={ order:string[], removed:Set<string> }
 export type Removal={key:string,index:number}
 export const queuePageSize=20
+
+/** 串行写入字幕偏移，连按只保留最新目标；写入前或期间发出的轮询不能回滚操作。 */
+export function subtitleTiming(write:(seconds:number)=>Promise<void>) {
+  let serial=0
+  let pending:number|undefined
+  return {
+    /** 在发出快照请求前记录序号。 */
+    get serial() {
+      return serial
+    },
+    /** 写入完成后的新快照可纠正本机显示，包括命令失败的情况。 */
+    read(start:number,actual:number,shown:number) {
+      return pending??(start===serial?actual:shown)
+    },
+    /** 一次只发送一个绝对值，连续按键回到原目标时无需重复写入。 */
+    async set(seconds:number) {
+      const busy=pending!==undefined
+      pending=seconds
+      serial++
+      if (busy) {
+        return
+      }
+      try {
+        while (pending!==undefined) {
+          const target:number=pending
+          await write(target)
+          if (target===pending) {
+            break
+          }
+        }
+      } finally {
+        pending=undefined
+        serial++
+      }
+    }
+  }
+}
+
+/** 支持输入全角时间、章节名或缺省标题，保留原章号用于定位。 */
+export function chapterMatches(chapters:Chapter[],filter:string,fallback:(number:number)=>string) {
+  const query=filter.normalize('NFKC').trim().toLocaleLowerCase()
+  return chapters.map((chapter,index)=>({
+    index,title:chapter.title||fallback(index+1),time:clock(chapter.time)
+  })).filter(entry=>!query || entry.time.includes(query) || entry.title.normalize('NFKC').toLocaleLowerCase().includes(query))
+}
 
 /** 只在队列或搜索词变化时重算命中下标，翻页和键盘移动复用结果。 */
 export function queueMatches(queue:Selection[],filter:string) {

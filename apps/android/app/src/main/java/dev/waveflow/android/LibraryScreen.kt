@@ -64,7 +64,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
@@ -142,6 +141,7 @@ internal fun LibraryScreen(
     failed: Boolean,
     opening: Boolean,
     source: MediaSource,
+    visible: Boolean,
     playVideo: (Video, Boolean) -> Unit,
     onStream: (OnlineMovie, Boolean) -> Unit,
     onFavorite: (Video) -> Unit,
@@ -149,6 +149,7 @@ internal fun LibraryScreen(
     onAdd: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
+    var currentScroll by remember { mutableStateOf<ShelfScroll?>(null) }
     var group by rememberSaveable { mutableStateOf(LibraryGroup.ALL) }
     var query by remember { mutableStateOf("") }
     val order = source.collection.sort
@@ -170,7 +171,9 @@ internal fun LibraryScreen(
     val openQueue = stringResource(R.string.open_queue)
     val scope = rememberCoroutineScope()
     val snack = remember { SnackbarHostState() }
-    val detail = videos.find { it.uri.toString() == detailKey }
+    val detail = remember(videos, detailKey) {
+        detailKey?.let { selected -> videos.find { it.uri.toString() == selected } }
+    }
     val pages = rememberSaveableStateHolder()
     val show: (Video) -> Unit = { detailKey = it.uri.toString() }
     val browse: (LibraryGroup) -> Unit = {
@@ -189,6 +192,17 @@ internal fun LibraryScreen(
         LibraryRoute(page, BrowserFrame(source.folder, source.editions, source.openingTitle))
     } else {
         LibraryRoute(page)
+    }
+    LaunchedEffect(source.offline) {
+        if (source.offline) {
+            remoteMenu = null
+            choosing = false
+            filtering = false
+            if (videos.isEmpty()) {
+                searching = false
+                query = ""
+            }
+        }
     }
     val exitBrowser = {
         reconnecting = false
@@ -323,89 +337,107 @@ internal fun LibraryScreen(
                                 onRemove(it)
                             }) { detailKey = null }
                         }
-                        Page.LIBRARY -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val title = if (tab == Tab.HOME) { R.string.brand_name } else { tab.label }
-                                if (tab == Tab.HOME) {
-                                    Icon(painterResource(R.drawable.wave_mark), null, Modifier.padding(end = 7.dp).size(29.dp), Orange)
-                                }
-                                Text(stringResource(title), Modifier.weight(1f), Color.White, fontSize = 28.sp,
-                                    letterSpacing = (-0.8).sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                if (tab == Tab.LIBRARY) {
-                                    RoundIcon(R.drawable.ic_tune, R.string.refine) { filtering = true }
-                                    OrderMenu(source.collection)
-                                }
-                                RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
-                                if (tab != Tab.PROFILE) {
-                                    RoundIcon(R.drawable.ic_search, R.string.search) { searching = true }
-                                }
-                            }
-
+                        Page.LIBRARY -> Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                            val disconnected = source.offline
+                            val feeds = source.catalog.feeds
+                            val noLocal = videos.isEmpty() && !source.restoring
+                            val noNetwork = disconnected && noLocal
+                            val unavailable = noLocal && !disconnected && !source.listingServers &&
+                                feeds.isNotEmpty() && feeds.all { it.unavailable && it.sections.isEmpty() }
                             if (failed || source.removeFailed) {
                                 val message = if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }
-                                Text(stringResource(message), Modifier.padding(20.dp), MaterialTheme.colorScheme.error)
+                                Text(stringResource(message), Modifier.statusBarsPadding().padding(20.dp), MaterialTheme.colorScheme.error)
                             }
                             Box(Modifier.weight(1f)) {
                                 TabPane(tab) { section ->
                                     pages.SaveableStateProvider(section.name) {
-                                        Column(Modifier.fillMaxSize()) {
+                                        val empty = section != Tab.PROFILE && (noNetwork || unavailable)
+                                        val title = if (section == Tab.HOME) { R.string.brand_name } else { section.label }
+                                        val chips: (@Composable () -> Unit)? = if (section == Tab.LIBRARY && !empty) {
+                                            { Filters(group) { group = it } }
+                                        } else {
+                                            null
+                                        }
+                                        ShelfFrame(title, actions = {
+                                            if (section == Tab.LIBRARY && !empty) {
+                                                RoundIcon(R.drawable.ic_tune, R.string.refine) { filtering = true }
+                                                OrderMenu(source.collection)
+                                            }
+                                            if (!noNetwork) {
+                                                RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
+                                            }
+                                            if (section != Tab.PROFILE && !empty) {
+                                                RoundIcon(R.drawable.ic_search, R.string.search) { searching = true }
+                                            }
+                                        }, filters = chips) { scroll ->
+                                            if (section == tab && page == Page.LIBRARY) {
+                                                SideEffect { currentScroll = scroll }
+                                            }
+                                            val inset = Modifier.padding(top = scroll.inset)
+                                            if (empty) {
+                                                if (section == tab && visible && page == Page.LIBRARY) {
+                                                    Box(inset) {
+                                                        OfflineLibrary(noNetwork, opening, onAdd) { source.refreshHome(reload = true) }
+                                                    }
+                                                }
+                                                return@ShelfFrame
+                                            }
                                             when (section) {
                                                 Tab.HOME -> {
-                                                    val feeds = source.catalog.feeds
-                                                    when {
-                                                        videos.isNotEmpty() || source.restoring || source.listingServers || feeds.any { it.loading || it.sections.isNotEmpty() } ->
-                                                            Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle)
-                                                        feeds.isEmpty() -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
-                                                        feeds.any { it.expired } -> EmptyCollection(R.drawable.wave_mark, R.string.server_expired, R.string.connect, addMedia)
-                                                        feeds.any { it.unavailable } -> EmptyCollection(R.drawable.wave_mark, R.string.home_unavailable, R.string.retry) {
-                                                            source.refreshHome(reload = true)
+                                                    if (videos.isNotEmpty() || source.restoring || source.listingServers ||
+                                                        feeds.any { it.loading || it.sections.isNotEmpty() }) {
+                                                        Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle, scroll)
+                                                    } else {
+                                                        Box(inset) {
+                                                            when {
+                                                                feeds.isEmpty() -> EmptyCollection(R.drawable.wave_mark, R.string.start_here, R.string.source_add, addMedia)
+                                                                feeds.any { it.expired } -> EmptyCollection(R.drawable.wave_mark, R.string.server_expired, R.string.connect, addMedia)
+                                                                else -> EmptyCollection(R.drawable.wave_mark, R.string.library_blank, R.string.source_add, addMedia)
+                                                            }
                                                         }
-                                                        else -> EmptyCollection(R.drawable.wave_mark, R.string.library_blank, R.string.source_add, addMedia)
                                                     }
                                                 }
                                                 Tab.LIBRARY -> {
-                                                    Filters(group) { group = it }
-                                                    val filters = source.collection.filters
-                                                    val local by remember(group, videos) {
-                                                        derivedStateOf { videos.filter { group.includes(it, source.collection) } }
-                                                    }
-                                                    val filtered = remember(local, filters, order) {
-                                                        val matches = local.filter(filters::accepts)
-                                                        matches.localOrder(order)
-                                                    }
+                                                    val filters = source.collection.activeFilters(disconnected)
+                                                    val localResult = localRows(source, videos, group, filters, order)
+                                                    val local = localResult?.first.orEmpty()
+                                                    val filtered = localResult?.second.orEmpty()
                                                     val rows = catalogRows(source, group, filters, order)
                                                     val online = rows?.first.orEmpty()
                                                     val titles = rows?.second.orEmpty()
                                                     if (filtering && tab == Tab.LIBRARY && page == Page.LIBRARY) {
                                                         FilterSheet(source, local, online) { filtering = false }
                                                     }
+                                                    val pending = localResult == null || rows == null ||
+                                                        (group != LibraryGroup.DOWNLOADED && !disconnected && source.awaitingLibrary) || source.restoring
                                                     when {
-                                                        filtered.isEmpty() && titles.isEmpty() && (rows == null || source.awaitingLibrary) ->
-                                                            LibraryLoading()
-                                                        videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
-                                                        filtered.isEmpty() && titles.isEmpty() -> EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
-                                                            group = LibraryGroup.ALL
-                                                            source.collection.apply(Refinement())
+                                                        filtered.isNotEmpty() || titles.isNotEmpty() -> key(group, filters, order) {
+                                                            PosterGrid(filtered, show, quick, titles, openTitle, source.collection, group, scroll)
                                                         }
-                                                        else -> key(group, filters, order) {
-                                                            PosterGrid(filtered, show, quick, titles, openTitle, source.collection, group)
+                                                        pending -> LibraryLoading()
+                                                        videos.isEmpty() && feeds.isEmpty() -> Box(inset) {
+                                                            EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)
+                                                        }
+                                                        else -> Box(inset) {
+                                                            EmptyCollection(group.icon, R.string.library_blank, R.string.all) {
+                                                                group = LibraryGroup.ALL
+                                                                source.collection.apply(Refinement())
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                Tab.PROFILE -> SettingsScreen(source, { choosing = true }, openDownloads) { storage = true }
+                                                Tab.PROFILE -> SettingsScreen(source, scroll, { choosing = true }, openDownloads) { storage = true }
                                             }
                                         }
                                     }
                                 }
                                 if (opening) {
-                                    CircularProgressIndicator(Modifier.align(Alignment.TopCenter).size(20.dp), strokeWidth = 2.dp)
+                                    CircularProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().size(20.dp), strokeWidth = 2.dp)
                                 }
                             }
                             NavigationBar(
-                                modifier = Modifier.pointerInput(Unit) {
+                                modifier = Modifier.pointerInput(noNetwork, unavailable) {
+                                    if (noNetwork || unavailable) { return@pointerInput }
                                     var distance = 0f
                                     detectVerticalDragGestures(
                                         onDragStart = { distance = 0f },
@@ -420,7 +452,15 @@ internal fun LibraryScreen(
                                 for (target in Tab.entries) {
                                     NavigationBarItem(
                                         selected = tab == target,
-                                        onClick = { tab = target },
+                                        onClick = {
+                                            if (tab == target) {
+                                                val active = currentScroll
+                                                scope.launch { active?.toTop() }
+                                            } else {
+                                                currentScroll = null
+                                                tab = target
+                                            }
+                                        },
                                         icon = {
                                             Box {
                                                 Icon(painterResource(target.icon), null, Modifier.size(22.dp))

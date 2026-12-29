@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                 Box(libraryLayer) {
                     LibraryScreen(
                         videos, failed, opening && !startingPlayer, source,
+                        visible = active == null,
                         playVideo = ::open,
                         onStream = ::stream,
                         onFavorite = app::favorite,

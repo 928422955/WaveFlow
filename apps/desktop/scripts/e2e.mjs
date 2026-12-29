@@ -156,6 +156,19 @@ function by(id) {
   return page.getByTestId(id)
 }
 
+/** 核对实际提示文本、左上角边界和点击穿透，不依赖截图或固定窗口尺寸。 */
+async function expectNotice(pattern) {
+  const notice=by('playback-notice')
+  await until(async()=>await notice.count()===1 && pattern.test(await notice.innerText()),2500)
+  await until(async()=>notice.evaluate(element=>{
+    const bounds=element.getBoundingClientRect()
+    const header=document.querySelector('.player header .now-playing')?.getBoundingClientRect()
+    return bounds.left>=0 && bounds.left<=40 && bounds.top>=0 && bounds.top<100 &&
+      bounds.right<=innerWidth && (!header?.height || bounds.top>=header.bottom) &&
+      getComputedStyle(element).pointerEvents==='none'
+  }),1000)
+}
+
 /** 从片库实际入口进入设置，等待目标分区切换完成。 */
 async function settings(section) {
   assert.equal(await by('sidebar').getByTestId('settings').count(),1)
@@ -198,7 +211,10 @@ async function verifyPanelScroll(panel,selector) {
       element.style.maxHeight=previous
     }
   },selector)
-  assert.deepEqual(layout,{scrolls:true,fixed:true,below:true,right:true,fits:true})
+  const name=await panel.getAttribute('data-testid')
+  for (const [property,passed] of Object.entries(layout)) {
+    assert(passed,name+': '+property)
+  }
 }
 
 /** 只计算可见行和行内按钮的底色，防止选中行与悬停行或父子控件同时绘制高亮。 */
@@ -565,6 +581,104 @@ function bitmapSubtitle(offset=0) {
   return Buffer.concat(packets)
 }
 
+/** 使用低码率长片校验跨小时图片字幕、损坏旁轨和跨端回退后的实际起播点。 */
+async function longPlayback() {
+  stage='long-fixture'
+  const movie=resolve(sandbox,'Long.mkv')
+  execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','color=s=320x180:r=8:d=7500',
+    '-c:v','libx264','-threads','2','-preset','ultrafast','-g','8','-bf','0',movie],{windowsHide:true})
+  const data=Buffer.concat([0,3600,7200,7476].map(offset=>bitmapSubtitle(offset)))
+  const original=resolve(sandbox,'Long.zh.sup')
+  writeFileSync(original,data)
+  writeFileSync(resolve(sandbox,'Long.en.sup'),bitmapSubtitle(3606))
+  writeFileSync(resolve(sandbox,'Long.fr.sup'),'PG')
+  const indexes=()=>readdirSync(sandbox).filter(name=>name.endsWith('.mks'))
+  const initial=indexes().length
+  await dropEvent('drop',[movie])
+  await until(async()=> (await snapshot()).position>0.4)
+  await by('toggle').click()
+  await until(async()=> (await snapshot()).paused)
+  const state=await snapshot()
+  assert.equal(state.duration,7500)
+  const primary=state.tracks.find(track=>track.kind==='sub' && track.title==='Long.zh.sup')
+  assert(primary)
+  assert.equal(indexes().length,initial+2)
+  await by('tracks').click()
+  await by('subtitle-'+primary.id).click()
+  await page.keyboard.press('Escape')
+  const timings=[]
+  for (const offset of [3600,7476,0,7200,3600,0]) {
+    for (const second of [17,9,3,23]) {
+      const target=offset+second
+      stage='long-pgs-'+target
+      const started=performance.now()
+      await stableLoopPoint(target)
+      await until(async()=> (await snapshot()).subtitleVisible===(second===17 || second===3),2500)
+      timings.push(Math.round(performance.now()-started))
+    }
+  }
+  timings.sort((first,second)=>first-second)
+  stage='long-pgs-rapid-seek'
+  await by('seek').evaluate(async input=>{
+    for (const target of [7217,9,7493,3617]) {
+      input.value=String(target)
+      input.dispatchEvent(new Event('input',{bubbles:true}))
+      input.dispatchEvent(new Event('change',{bubbles:true}))
+      await new Promise(requestAnimationFrame)
+    }
+  })
+  await until(async()=>{
+    const current=await snapshot()
+    return current.paused && !current.seeking && Math.abs(current.position-3617)<0.08 && current.subtitleVisible
+  })
+  await sleep(500)
+  assert(Math.abs(Number(await by('seek').inputValue())-3617)<0.08)
+  checks.push(stage)
+  await by('back').click()
+  await by('add').waitFor()
+  await until(()=>indexes().length===initial)
+  assert.deepEqual(readFileSync(original),data)
+  checks.push({stage:'long-pgs',jumps:timings.length,p50:timings[11],p95:timings[22]})
+
+  stage='long-account'
+  mediaServer=await startMediaServer()
+  const server=mediaServer.fixture
+  server.filmDuration=7500
+  server.editionFiles={'stream-A':movie}
+  server.remote=1080*10000000
+  server.remoteDate=new Date(Date.now()+5000).toISOString()
+  await add('fn','Long',mediaServer.url+'/')
+  await by('folder').waitFor()
+  await page.evaluate(async()=>{
+    const invoke=window.__TAURI_INTERNALS__.invoke
+    const [source]=await invoke('sources')
+    const title={id:source.id,key:'video:film',name:'潮线',position:1080,duration:7500,version:'stream-A',pinned:false}
+    await invoke('save_title',{title,remove:false})
+  })
+  await page.reload()
+  const card=by('continue').filter({hasText:'潮线'})
+  await card.waitFor()
+  assert.match(await card.innerText(),/01:47:00/)
+  await card.locator('..').locator('.tile-info').click()
+  await until(async()=> (await by('detail-play').innerText()).includes('18:00'))
+  stage='long-account-backwards'
+  server.remote=540*10000000
+  server.remoteDate=new Date(Date.now()+10000).toISOString()
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await until(async()=> (await by('detail-play').innerText()).includes('09:00'),4500)
+  await by('nav-back').click()
+  assert.match(await card.innerText(),/01:56:00/)
+  assert.equal(server.reports.length,0)
+  await card.click()
+  const resumed=await until(async()=>{
+    const current=await snapshot()
+    return current.loaded && !current.paused && !current.seeking && current.position>0 && current
+  })
+  assert(Math.abs(resumed.position-540)<=1,String(resumed.position))
+  await by('back').click()
+  checks.push({stage,position:resumed.position})
+}
+
 /** 检查图片字幕挂载、定位、清屏和重开，不依赖界面截图或文本内容。 */
 async function bitmapPlayback() {
   const movie=resolve(sandbox,'Bitmap.mkv')
@@ -587,21 +701,38 @@ async function bitmapPlayback() {
   checks.push('pgs-seek')
   await page.keyboard.press('v')
   await until(async()=> !(await snapshot()).subEnabled)
+  await expectNotice(/已隐藏字幕/)
   assert.equal((await snapshot()).subtitleVisible,false)
   await page.keyboard.press('v')
   await until(async()=> (await snapshot()).subtitleVisible)
+  await expectNotice(/已显示字幕/)
+  stage='shortcut-notice'
+  await page.keyboard.press('z')
+  await expectNotice(/-0\.1 s/)
+  const first=await by('playback-notice').elementHandle()
+  await page.keyboard.press('x')
+  await expectNotice(/0\.0 s/)
+  assert(await first.evaluate(element=>element.isConnected))
+  await page.keyboard.press('m')
+  await expectNotice(/^静音$/)
+  await page.keyboard.press('m')
+  await expectNotice(/取消静音/)
+  await by('playback-notice').waitFor({state:'detached',timeout:3000})
+  checks.push(stage)
   await by('tracks').click()
   await by('sub-style').click()
   await by('sub-scale').waitFor()
   assert.equal(await by('sub-preset').count(),0)
   await by('style-back').click()
   await by('subtitle-1').click()
+  await expectNotice(/^字幕/)
   await by('sub-style').click()
   await by('sub-preset').waitFor()
   await by('tracks').click()
   stage='pgs-sidecar'
   await dropEvent('drop',[file])
   await until(async()=> (await snapshot()).tracks.some(entry=>entry.title==='Graphics.sup' && entry.selected))
+  await expectNotice(/Graphics\.sup/)
   for (const [position,visible] of [[17,true],[23,false],[3,true],[9,false],[17,true]]) {
     await stableLoopPoint(position)
     await until(async()=> (await snapshot()).subtitleVisible===visible,3000)
@@ -776,11 +907,13 @@ async function dualSubtitles() {
   await by('secondary-sub').click()
   await by('secondary-sub-2').click()
   await until(async()=> (await snapshot()).secondarySubtitle===2)
+  await expectNotice(/第二字幕/)
   await by('tracks').click()
   await by('back').click()
   stage='dual-ass-reopen'
   await play()
   assert.equal((await snapshot()).secondarySubtitle,2)
+  assert.equal(await by('playback-notice').count(),0)
   await by('back').click()
   checks.push(stage)
   stage='dual-ass-remux'
@@ -793,6 +926,7 @@ async function dualSubtitles() {
   await by('secondary-sub').click()
   await by('secondary-sub-0').click()
   await until(async()=> (await snapshot()).secondarySubtitle===0)
+  await expectNotice(/关闭/)
   await by('tracks').click()
   await by('back').click()
   stage='dual-ass-disable'
@@ -1132,8 +1266,59 @@ async function designReview() {
   await session.detach()
 }
 
-/** 使用一万条分页模拟记录验证首屏挂载预算和尾部精确搜索。 */
+/** 模拟外端回退断点，按 WebView 帧时钟计到首页可见，不允许重新拉目录或重建统一片库。 */
+async function benchShelfRefresh() {
+  stage='library-progress'
+  const server=mediaServer.fixture
+  const requests=server.directoryRequests
+  const samples=[]
+  const stamp=Date.now()
+  for (const [round,position] of [18,9,18,9,18].entries()) {
+    server.resumeShelf={reads:0,items:[{
+      Id:'film5',Type:'Movie',Name:'Film 9994',RunTimeTicks:300000000,
+      UserData:{MediaSourceId:'stream-A',PlaybackPositionTicks:position*10000000,Played:false,
+        LastPlayedDate:new Date(stamp+round*1000).toISOString()}
+    }]}
+    const elapsed=await page.evaluate(async remaining=>{
+      const prior=performance.getEntriesByName('waveflow:library').at(-1)?.startTime
+      const start=performance.now()
+      window.dispatchEvent(new Event('focus'))
+      while (performance.now()-start<5000) {
+        await new Promise(requestAnimationFrame)
+        const card=[...document.querySelectorAll('[data-testid="continue"]')].find(entry=>entry.innerText.includes('Film 9994'))
+        if (card?.innerText.includes(remaining)) {
+          await new Promise(requestAnimationFrame)
+          if (performance.getEntriesByName('waveflow:library').at(-1)?.startTime!==prior) {
+            throw new Error('Unexpected library reload')
+          }
+          return Math.round(performance.now()-start)
+        }
+      }
+      throw new Error('Progress card did not refresh')
+
+    },position===18?'00:12':'00:21')
+    assert(server.resumeShelf.reads>0)
+    samples.push(elapsed)
+  }
+  assert.equal(server.directoryRequests,requests)
+  checks.push(stage)
+  return samples
+}
+
+/** 四源时增加一台独立回环服务，异常时也回收端口。 */
 async function libraryBench() {
+  const count=Number(process.env.WAVEFLOW_BENCH_SOURCES??2)
+  assert([1,2,4].includes(count))
+  const extra=count===4?await startMediaServer():undefined
+  try {
+    await measureLibrary(count,extra)
+  } finally {
+    extra?.close()
+  }
+}
+
+/** 使用一万条分页模拟记录验证首屏挂载预算和尾部精确搜索。 */
+async function measureLibrary(count,extra) {
   mediaServer=await startMediaServer()
   const posters=mediaServer.fixture.posters
   await page.evaluate(withPosters=>{
@@ -1177,8 +1362,8 @@ async function libraryBench() {
   const cardsMs=await page.evaluate(()=>Math.round(performance.measure('submit-to-cards','source-submit','first-cards').duration))
   const mounted=await by('video').count()
   assert(mounted>0 && mounted<=24)
-  const count=await page.locator('.shelf:has([data-rail=unwatched]) h2 small').innerText()
-  assert.equal(count.trim(),'10000')
+  const unwatched=await page.locator('.shelf:has([data-rail=unwatched]) h2 small').innerText()
+  assert.equal(unwatched.trim(),'10000')
   if (mediaServer.fixture.pages) {
     assert(mediaServer.fixture.pages.length<=16,'Expected fewer than 17 requests for 10,000 movies')
   }
@@ -1258,6 +1443,17 @@ async function libraryBench() {
   assert(cachedMs<=500,'cached home: '+cachedMs+'ms')
   assert.equal(await by('nav-forward').count(),0)
   checks.push('two-axis-history')
+  if (count===1) {
+    const progressMs=await benchShelfRefresh()
+    const result={sources:count,total:10000,mounted,readyMs,cardsMs,posterStats,cachedMs,progressMs}
+    checks.push(result)
+    writeFileSync(new URL('.local/library-bench.json',root),JSON.stringify(result))
+    await by('source-menu').click()
+    await requestSourceRemoval(by('source'))
+    await by('confirm-remove').click()
+    await by('source').waitFor({state:'detached'})
+    return
+  }
   const searchMs=await page.evaluate(async()=>{
     const input=document.querySelector('[data-testid=search]')
     const before=performance.now()
@@ -1268,10 +1464,20 @@ async function libraryBench() {
   })
   assert.equal(await by('video').count(),1)
   assert.match(await by('video').innerText(),/Film 9999/)
+  stage='filtered-playback-return'
   await by('video').click()
   await by('movie-detail').waitFor()
+  const beforePlay=mediaServer.fixture.directoryRequests
+  await by('detail-play').press('Enter')
+  await until(async()=> (await snapshot()).position>0.25)
+  await by('back').click()
+  await by('movie-detail').waitFor()
+  await until(async()=>by('detail-play').evaluate(button=>button===document.activeElement),2500)
   await page.keyboard.press('Escape')
   assert.equal(await by('search').inputValue(),'Film 9999')
+  await until(async()=>by('video').evaluate(button=>button===document.activeElement),2500)
+  assert.equal(mediaServer.fixture.directoryRequests,beforePlay)
+  checks.push(stage)
   const globalStart=performance.now()
   stage='global-query'
   await by('find-all').click()
@@ -1279,6 +1485,10 @@ async function libraryBench() {
   await by('find-hit').waitFor()
   const globalMs=Math.round(performance.now()-globalStart)
   assert.match(await by('find-hit').innerText(),/Film 9999/)
+  assert.equal(await by('find-term').evaluate(input=>input.value.slice(input.selectionStart,input.selectionEnd)),'Film 9999')
+  await by('find-term').fill('Film 9998')
+  await by('find-term').fill('Film 9997')
+  await until(async()=>await by('find-hit').count()===1 && (await by('find-hit').innerText()).includes('Film 9997'))
   stage='global-dismiss'
   await page.keyboard.press('Escape')
   await page.locator('dialog.finder').waitFor({state:'hidden'})
@@ -1296,7 +1506,14 @@ async function libraryBench() {
     assert.equal(await page.locator('.shelf:has([data-rail=unwatched]) h2 small').innerText(),'10000')
     checks.push(stage)
   }
+  if (extra) {
+    for (const kind of ['emby','jellyfin']) {
+      await add(kind,'Archive '+kind,extra.url+'/'+kind)
+      await by('video').first().waitFor({timeout:30000})
+    }
+  }
   const beforeMerge=mediaServer.fixture.directoryRequests
+  const extraRequests=extra?.fixture.directoryRequests
   const flushStart=performance.now()
   await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('search_titles',{term:''}))
   const indexFlushMs=Math.round(performance.now()-flushStart)
@@ -1312,12 +1529,76 @@ async function libraryBench() {
     await new Promise(requestAnimationFrame)
     const end=performance.now()
     const mark=performance.getEntriesByName('waveflow:library').at(-1)
-    const {waitMs,indexMs,ipcMs,groupMs}=mark.detail
-    return {unifiedMs:Math.round(end-start),phases:{waitMs,indexMs,ipcMs,groupMs,viewMs:Math.round(end-mark.detail.end)}}
+    const {waitMs,indexMs,ipcMs,decodeMs,groupMs,bytes}=mark.detail
+    return {unifiedMs:Math.round(end-start),phases:{waitMs,indexMs,ipcMs,decodeMs,groupMs,bytes,viewMs:Math.round(end-mark.detail.end)}}
   })
   assert.equal(await page.locator('.shelf:has([data-rail=movies]) h2 small').innerText(),'10000')
   assert.equal(await by('video').count(),24)
-  assert.match(await by('poster-facts').first().innerText(),/2 个片源/)
+  assert((await by('poster-facts').first().innerText()).includes(count+' 个片源'))
+  if (process.env.WAVEFLOW_BENCH_SOURCES) {
+    phases.progressMs=await benchShelfRefresh()
+    stage='cached-library-tabs'
+    phases.tabMs=await page.evaluate(async()=>{
+      const prior=performance.getEntriesByName('waveflow:library').at(-1).startTime
+      const samples=[]
+      for (let round=0;round<3;round++) {
+        for (const [tab,rail] of [['home','unwatched'],['unified','movies']]) {
+          const start=performance.now()
+          document.querySelector('[data-testid="tab-'+tab+'"]').click()
+          while (!document.querySelector('[data-rail="'+rail+'"] [data-testid=video]')) {
+            if (performance.now()-start>5000) {
+              throw new Error('Cached library tab missing: '+tab)
+            }
+            await new Promise(requestAnimationFrame)
+          }
+          await new Promise(requestAnimationFrame)
+          samples.push(Math.round(performance.now()-start))
+        }
+      }
+      if (performance.getEntriesByName('waveflow:library').at(-1).startTime!==prior) {
+        throw new Error('Cached navigation reloaded the library')
+      }
+      return samples
+    })
+    checks.push(stage)
+  }
+  if (process.env.WAVEFLOW_BENCH_REREAD==='1') {
+    stage='same-index-replay'
+    phases.reread=await page.evaluate(async sources=>{
+      const timings=[]
+      let previous
+      for (let round=0;round<5;round++) {
+        const started=performance.now()
+        const bytes=await window.__TAURI_INTERNALS__.invoke('movie_library')
+        const received=performance.now()
+        const text=new TextDecoder().decode(bytes)
+        const [items,waitMs,indexMs]=JSON.parse(text)
+        const decoded=performance.now()
+        const content=text.slice(0,text.lastIndexOf('],')+1)
+        if (!content || items.length!==sources*10000 || (previous && previous!==content)) {
+          throw new Error('Library changed between reads')
+        }
+        previous=content
+        timings.push({indexMs,ipcMs:Math.round(received-started)-waitMs-indexMs,decodeMs:Math.round(decoded-received)})
+      }
+      return timings
+    },count)
+    stage='same-index-search'
+    phases.titleSearchMs=await page.evaluate(async sources=>{
+      const timings=[]
+      for (let round=0;round<5;round++) {
+        const started=performance.now()
+        const hits=await window.__TAURI_INTERNALS__.invoke('search_titles',{term:'Film 9999'})
+        timings.push(Math.round(performance.now()-started))
+        if (hits.length!==sources || new Set(hits.map(hit=>hit.id)).size!==sources || hits.some(hit=>hit.item.name!=='Film 9999')) {
+          throw new Error('Expected matching titles from all sources')
+        }
+      }
+      return timings
+    },count)
+    checks.push('same-index-replay',stage)
+  }
+  stage='unified-return'
   await by('expand-movies').click()
   await by('video').nth(24).focus()
   const unifiedTop=await viewport.evaluate(element=>element.scrollTop)
@@ -1337,12 +1618,67 @@ async function libraryBench() {
     return Math.round(performance.now()-start)
   },unifiedTop)
   assert(unifiedBackMs<=500,'unified return: '+unifiedBackMs+'ms')
+  if (process.env.WAVEFLOW_BENCH_SOURCES) {
+    const settled=process.env.WAVEFLOW_BENCH_MENU==='settled'
+    stage=settled?'settled-source-switch':'cached-source-switch'
+    const names=extra?['Large','Archive emby','Mirror','Archive jellyfin']:['Large','Mirror']
+    const beforeSwitch=await page.evaluate(()=>performance.getEntriesByName('waveflow:library').at(-1).startTime)
+    phases.sourceMs=[]
+    phases.menu=settled?'settled':'immediate'
+    phases.sourcePhases=[]
+    for (let round=0;round<3;round++) {
+      for (const name of names) {
+        await by('source-menu').click()
+        const choice=by('source').filter({hasText:name})
+        const sample=await choice.evaluate(async (button,settled)=>{
+          if (settled) {
+            const animations=button.closest('.popover').getAnimations()
+            await Promise.all(animations.map(animation=>animation.finished))
+          }
+          const started=performance.now()
+          button.click()
+          const clicked=performance.now()
+          await Promise.resolve()
+          const flushed=performance.now()
+          await new Promise(resolve=>requestAnimationFrame(resolve))
+          while (!document.querySelector('[data-rail=unwatched] [data-testid=video]') ||
+                 document.querySelector('[data-testid=source-menu] .cut')?.textContent!==button.title) {
+            if (performance.now()-started>5000) {
+              throw new Error('Selected source did not display its home rail')
+            }
+            await new Promise(resolve=>requestAnimationFrame(resolve))
+          }
+          const ready=performance.now()
+          await new Promise(resolve=>requestAnimationFrame(resolve))
+          const end=performance.now()
+          const card=document.querySelector('[data-rail=unwatched] [data-testid=video]')
+          if (!card || JSON.parse(card.dataset.card)[1]!==localStorage.getItem('lastSource')) {
+            throw new Error('First poster belongs to a different source')
+          }
+          return {
+            total:Math.round(end-started),click:Math.round(clicked-started),flush:Math.round(flushed-clicked),
+            ready:Math.round(ready-flushed),frame:Math.round(end-ready)
+          }
+        },settled)
+        assert.equal(await choice.getAttribute('aria-current'),'true')
+        phases.sourceMs.push(sample.total)
+        phases.sourcePhases.push(sample)
+      }
+    }
+    assert.equal(await page.evaluate(()=>performance.getEntriesByName('waveflow:library').at(-1).startTime),beforeSwitch)
+    checks.push(stage)
+  }
   assert.equal(mediaServer.fixture.directoryRequests,beforeMerge)
-  await by('source-menu').click()
-  await requestSourceRemoval(by('source').filter({hasText:'Large'}))
-  await by('confirm-remove').click()
-  await until(async()=>await by('source').count()===1)
-  const result={total:10000,mounted,readyMs,cardsMs,posterStats,cachedMs,directoryMs:Math.round(directoryEnd-directoryStart),directoryRequests,searchMs,globalMs,indexFlushMs,unifiedMs,phases,unifiedBackMs}
+  assert.equal(extra?.fixture.directoryRequests,extraRequests)
+  stage='remove-mirrors'
+  const inactive=extra?['Archive emby','Mirror','Large']:['Large']
+  for (const [index,name] of inactive.entries()) {
+    await by('source-menu').click()
+    await requestSourceRemoval(by('source').filter({hasText:name}))
+    await by('confirm-remove').click()
+    await until(async()=>await by('source').count()===count-index-1)
+  }
+  const result={sources:count,total:10000,mounted,readyMs,cardsMs,posterStats,cachedMs,directoryMs:Math.round(directoryEnd-directoryStart),directoryRequests,searchMs,globalMs,indexFlushMs,unifiedMs,phases,unifiedBackMs}
   checks.push(result)
   writeFileSync(new URL('.local/library-bench.json',root),JSON.stringify(result))
   stage='global-remove'
@@ -1407,11 +1743,29 @@ async function syncLibraryProgress() {
   await by('season').click()
   await by('season-season:show:season1').click()
   assert.match(await by('video').filter({hasText:'Alpha'}).innerText(),/00:17/)
+  stage='shelf-unseen-episode'
+  shelf.unsupported=true
+  shelf.firstReads=0
+  shelf.firstEpisode={...entry,Id:'ep1',Name:'Zulu',IndexNumber:1,UserData:progress(18,12)}
+  const beforeFocus=server.directoryRequests
+  const firstEpisode=by('video').filter({hasText:'Zulu'})
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await until(async()=> (await firstEpisode.innerText()).includes('00:12'),4500)
+  assert.equal(shelf.firstReads,1)
+  assert.equal(server.directoryRequests,beforeFocus)
+  shelf.firstEpisode.UserData=progress(9,13)
+  await by('refresh-view').click()
+  await until(async()=> (await firstEpisode.innerText()).includes('00:21'),4500)
+  assert.equal(server.reports.length,0)
+  checks.push(stage)
+  stage='shelf-season-navigation'
+  shelf.unsupported=false
   await by('nav-back').click()
   if (await by('season').count()) {
     await by('nav-back').click()
   }
   assert.match(await film.innerText(),/00:19/)
+  assert.match(await by('continue').filter({hasText:'Zulu'}).innerText(),/00:21/)
   checks.push(stage)
   stage='shelf-overlapping-focus'
   const horizon=by('continue').filter({hasText:'Horizon'})
@@ -1653,6 +2007,13 @@ async function reopenNetworkStream() {
       stage='renew-attach-file'
       await dropEvent('drop',[fileURLToPath(new URL('.local/fixture/en.srt',root))])
       await until(async()=> (await snapshot()).tracks.some(track=>track.kind==='sub' && track.selected && track.title==='en.srt'))
+      stage='renew-dual-subtitles'
+      await by('tracks').click()
+      await by('sub-style').click()
+      await by('secondary-sub').click()
+      await by('secondary-sub-1').click()
+      await until(async()=> (await snapshot()).secondarySubtitle===1)
+      await by('tracks').click()
     }
     stage=cancel?'cancel-reopen-wait':'restore-reopen-wait'
     await until(()=>fixture.releasePlayback,20000)
@@ -1683,6 +2044,15 @@ async function reopenNetworkStream() {
       const shelf=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('personal_shelf'))
       assert(!shelf.some(entry=>entry.key==='video:film' && entry.position>=14))
       checks.push(stage)
+      stage='reconnect-pause'
+      assert(await by('toggle').isEnabled())
+      await by('back').blur()
+      await page.keyboard.press('Space')
+      await until(async()=>await by('player').getAttribute('data-paused')==='true',2000)
+      await by('toggle').click()
+      await until(async()=>await by('player').getAttribute('data-paused')==='false',2000)
+      await by('toggle').click()
+      await until(async()=>await by('player').getAttribute('data-paused')==='true',2000)
     }
     fixture.delayPlayback=false
     fixture.truncated=false
@@ -1755,6 +2125,17 @@ async function reopenNetworkStream() {
         await by('playback-issue').waitFor({state:'detached'})
         assert.equal(fixture.directoryRequests,requests+1)
       }
+      if (mode==='seek') {
+        await until(async()=>{
+          const status=await snapshot()
+          return status.loaded && !status.seeking && status.paused && Math.abs(status.position-15)<0.15
+        })
+        await sleep(550)
+        const held=await snapshot()
+        assert(held.paused && Math.abs(held.position-15)<0.15)
+        await by('toggle').click()
+        checks.push('reconnect-pause')
+      }
       const recovered=await until(async()=>{
         const state=await snapshot()
         return state.loaded && !state.seeking && !state.buffering && !state.paused && !state.ended && state.position>0.25 && state
@@ -1770,6 +2151,7 @@ async function reopenNetworkStream() {
       if (mode==='renew') {
         assert(recovered.tracks.some(track=>track.kind==='audio' && track.id===2 && track.selected))
         assert(recovered.tracks.some(track=>track.kind==='sub' && track.selected && track.title==='en.srt'))
+        assert.equal(recovered.secondarySubtitle,1)
         assert.equal(recovered.speed,1.25)
       }
       stage='reopened-session-start'
@@ -2398,6 +2780,9 @@ async function longQueue() {
   const entries=by('queue-entry')
   await by('queue-page-next').click()
   assert.match(await entries.first().innerText(),/021/)
+  await by('queue-current').click()
+  assert.match(await page.locator('.queue-item button:focus').innerText(),/001/)
+  await by('queue-page-next').click()
   await page.keyboard.press('ArrowUp')
   assert.match(await page.locator('.queue-item button:focus').innerText(),/020/)
   await page.keyboard.press('PageDown')
@@ -2406,9 +2791,11 @@ async function longQueue() {
   assert.equal(await entries.first().getAttribute('aria-pressed'),'true')
   await page.keyboard.press('Delete')
   assert.equal(await by('queue-undo').count(),0)
+  await by('playback-notice').waitFor({state:'detached',timeout:3000})
   await by('queue-filter').fill('episode')
   await by('queue-filter').press('b')
   assert.equal(await page.locator('.bookmark-mark').count(),0)
+  assert.equal(await by('playback-notice').count(),0)
   await by('queue-filter').press('Backspace')
   await by('queue-filter').press('ArrowDown')
   await page.keyboard.press('End')
@@ -2434,6 +2821,32 @@ async function longQueue() {
   await by('contents').click()
   assert.equal(await entries.first().getAttribute('aria-pressed'),'true')
   assert.match(await entries.first().innerText(),/121/)
+  checks.push(stage)
+  stage='contents-lookup'
+  await page.keyboard.press('Control+f')
+  assert(await by('queue-filter').evaluate(element=>element===document.activeElement))
+  await by('queue-filter').fill('missing')
+  await by('queue-empty').waitFor()
+  await by('queue-current').click()
+  assert.equal(await by('queue-filter').inputValue(),'')
+  assert.match(await page.locator('.queue-item button:focus').innerText(),/121/)
+  await by('queue-filter').fill('HARBOUR')
+  assert.equal(await entries.count(),0)
+  assert.equal(await by('chapter').count(),1)
+  assert.equal(await by('queue-empty').count(),0)
+  await by('queue-filter').press('ArrowDown')
+  assert.equal(await by('chapter').evaluate(element=>element===document.activeElement),true)
+  await page.keyboard.press('Enter')
+  await until(async()=>Math.abs((await snapshot()).position-10)<1)
+  await until(async()=>by('contents').evaluate(element=>element===document.activeElement))
+  await by('contents').click()
+  await by('queue-filter').fill('00:20')
+  assert.match(await by('chapter').innerText(),/Nightfall/)
+  await by('queue-filter').evaluate(input=>input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',isComposing:true,bubbles:true})))
+  assert(await by('contents-panel').isVisible())
+  await page.keyboard.press('Escape')
+  await by('contents-panel').waitFor({state:'detached'})
+  assert(await by('contents').evaluate(element=>element===document.activeElement))
   await by('back').click()
   checks.push(stage)
 }
@@ -2450,8 +2863,28 @@ async function timeBookmarks() {
   await by('toggle').click()
   await until(async()=> (await snapshot()).paused)
   await stableLoopPoint(17)
+  stage='shortcut-playback'
+  await page.keyboard.press('ArrowDown')
+  await expectNotice(/音量/)
+  await page.keyboard.press('ArrowUp')
+  await expectNotice(/%/)
+  await page.keyboard.press('BracketRight')
+  await expectNotice(/1\.25×/)
+  await page.keyboard.press('BracketLeft')
+  await expectNotice(/1×/)
+  await page.keyboard.press('ArrowLeft')
+  await expectNotice(/后退/)
+  await until(async()=>!(await snapshot()).seeking && (await snapshot()).position<16)
+  await page.keyboard.press('ArrowRight')
+  await expectNotice(/快进/)
+  await until(async()=>!(await snapshot()).seeking)
+  await stableLoopPoint(17)
+  checks.push(stage)
+  stage='bookmark-write'
   await page.keyboard.press('b')
+  await expectNotice(/00:17/)
   await page.keyboard.press('c')
+  await expectNotice(/目录/)
   await by('bookmark-add').waitFor()
   assert(await by('bookmark-add').isDisabled())
   await stableLoopPoint(3)
@@ -2550,10 +2983,14 @@ async function playbackTools() {
   stage='native-loop-keyboard'
   await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('control',{action:{type:'pause',value:true}}))
   await stableLoopPoint(2)
+  await until(()=>by('loop-range').isEnabled())
   await page.keyboard.press('l')
+  await expectNotice(/循环起点/)
   await until(async()=>await by('loop-range').getAttribute('aria-pressed')==='true')
   await stableLoopPoint(4)
+  await until(()=>by('loop-range').isEnabled())
   await page.keyboard.press('l')
+  await expectNotice(/00:02.*00:04/)
   await by('save-intro').waitFor()
   await until(async()=>await by('loop-range').isEnabled())
   await until(async()=>!(await snapshot()).seeking && Math.abs((await snapshot()).position-2)<0.08)
@@ -4010,6 +4447,10 @@ async function audioEditions() {
 /** 真实点击、移动进度、切换音轨与字幕，按引擎状态等待。 */
 async function exercise() {
   await verify('launch',launch)
+  if (process.env.WAVEFLOW_LONG_PLAYBACK==='1') {
+    await verify('long-playback',longPlayback)
+    return
+  }
   if (process.env.WAVEFLOW_SUB_BITMAP==='1') {
     await verify('bitmap-subtitles',bitmapPlayback)
     return
@@ -4154,6 +4595,12 @@ async function exercise() {
     mediaServer=await startMediaServer(undefined,sandbox)
     const qualityServer=mediaServer.fixture
     const adaptive=process.env.WAVEFLOW_ADAPTIVE==='1'
+    if (qualityServer.hd) {
+      for (let index=0;index<17;index++) {
+        const resolution=index<5?'360p':index<10?'480p':index<14?'720p':'1080p'
+        qualityServer.profiles.push({resolution,bitrate:200000+index*250000})
+      }
+    }
     if (adaptive) {
       qualityServer.limitedLink={files:new Map(),active:new Map(),overlaps:0,delay:750}
     }
@@ -4291,19 +4738,56 @@ async function exercise() {
     if (qualityServer.hd) {
       const original=await snapshot()
       assert.deepEqual([original.width,original.height],[2560,1440])
-      for (const [choice,width,height] of [['720p:3000000',1280,720],['1080p:6000000',1920,1080],['direct',2560,1440]]) {
-        stage='quality-hd-'+choice
-        await by('picture').click()
-        await by('quality').click()
-        await by('quality-'+choice).click()
-        await by('picture-panel').waitFor({state:'detached'})
-        await until(async()=>{
-          const state=await snapshot()
-          return state.loaded && state.paused && !state.seeking && state.width===width && state.height===height && Math.abs(state.position-12)<0.25
-        })
-        assert.equal((await signal()).transcoding,choice!=='direct')
-        checks.push(stage)
+      /** 手动切档后核对实际解码尺寸和播放时钟，避免回到片头后等到原位置才通过。 */
+      async function switchHd(paused) {
+        for (const [choice,width,height] of [['720p:3000000',1280,720],['1080p:6000000',1920,1080],['direct',2560,1440]]) {
+          stage=(paused?'quality-hd-':'quality-hd-playing-')+choice
+          await by('picture').click()
+          await by('quality').click()
+          const before=await snapshot()
+          assert.equal(before.paused,paused)
+          assert.equal(await by('quality-720p:3000000').locator('.choice-detail').innerText(),'3 Mbps')
+          assert.equal(await by('quality-1080p:6000000').locator('.choice-detail').innerText(),'6 Mbps')
+          if (paused && choice==='720p:3000000') {
+            const menu=by('quality-menu')
+            assert.equal(await menu.locator('.choice-entry').count(),21)
+            await page.keyboard.press('End')
+            await until(async()=>menu.evaluate(element=>{
+              const viewport=element.querySelector('.choice-viewport')
+              const last=viewport.querySelector('.choice-entry:last-child')
+              const bounds=element.getBoundingClientRect()
+              const entry=last.getBoundingClientRect()
+              return viewport.scrollTop>0 && viewport.scrollWidth<=viewport.clientWidth &&
+                bounds.top>=0 && bounds.bottom<=innerHeight && entry.bottom<=bounds.bottom+1
+            }),2500)
+            await page.keyboard.press('Home')
+            await until(async()=>menu.locator('.choice-viewport').evaluate(element=>element.scrollTop===0),2500)
+            assert.equal(await menu.locator('.choice-entry[data-state=checked]').count(),1)
+            checks.push('quality-19-profiles')
+          }
+          const started=performance.now()
+          await by('quality-'+choice).click()
+          await by('picture-panel').waitFor({state:'detached'})
+          const decoded=await until(async()=>{
+            const state=await snapshot()
+            return state.loaded && !state.seeking && state.width===width && state.height===height && state.paused===paused && state
+          })
+          assert.equal((await signal()).transcoding,choice!=='direct')
+          await expectNotice(choice==='direct'?/原画/:new RegExp(height+'p'))
+          if (paused) {
+            assert(Math.abs(decoded.position-12)<0.25)
+          } else {
+            const elapsed=(performance.now()-started)/1000
+            assert(decoded.position>=before.position-0.25 && decoded.position<=before.position+elapsed+0.25)
+            await until(async()=>{
+              const state=await snapshot()
+              return !state.paused && !state.seeking && state.width===width && state.height===height && state.position>decoded.position+0.5
+            },4000)
+          }
+          checks.push(stage)
+        }
       }
+      await switchHd(true)
       assert.equal(qualityServer.created,1)
       assert.deepEqual(qualityServer.resetRates,[6000000])
       await until(()=>qualityServer.tasks.size===0)
@@ -4320,10 +4804,13 @@ async function exercise() {
       })
       assert(!(await signal()).transcoding)
       checks.push(stage)
+      qualityServer.wrongEncoding=false
       await by('toggle').click()
       await until(async()=> (await snapshot()).position>13)
-      await by('back').click()
       checks.push('quality-hd-resumed')
+      await switchHd(false)
+      await until(()=>qualityServer.tasks.size===0)
+      await by('back').click()
       return
     }
     await by('tracks').click()
@@ -4785,6 +5272,7 @@ async function exercise() {
     assert.equal(await by('picture').innerText(),'720p')
     await page.keyboard.press('q')
     await by('quality-current').waitFor()
+    await expectNotice(/画面设置/)
     assert.match(await by('quality-current').innerText(),/1280 × 720/)
     await by('picture-colors').click()
     assert.equal(await by('reset-picture').count(),0)
@@ -4875,6 +5363,10 @@ async function exercise() {
     await by('toggle').waitFor({state:'hidden',timeout:6000})
     await until(async()=> (await snapshot()).subInset===0)
     assert(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('surface_visible')))
+    await page.keyboard.press('ArrowDown')
+    await expectNotice(/音量/)
+    assert.equal(await by('player').getAttribute('data-immersive'),'true')
+    assert.equal((await snapshot()).subInset,0)
     await page.keyboard.press('Shift')
     await by('toggle').waitFor()
     assert.equal(await by('player').getAttribute('data-immersive'),'false')
@@ -4920,6 +5412,14 @@ async function exercise() {
     await page.keyboard.press('z')
     await until(async()=> (await snapshot()).subDelay===-0.1)
     stage='subtitle-later'
+    await page.keyboard.press('x')
+    await until(async()=> (await snapshot()).subDelay===0)
+    stage='subtitle-rapid-delay'
+    for (const key of ['z','z','z','x']) {
+      await page.keyboard.press(key)
+    }
+    await until(async()=> (await snapshot()).subDelay===-0.2)
+    await page.keyboard.press('x')
     await page.keyboard.press('x')
     await until(async()=> (await snapshot()).subDelay===0)
     stage='subtitle-hidden-choice'

@@ -1,7 +1,23 @@
-import type { Item } from './domain'
+import { visibleItems, type Item } from './domain'
 
 export const sortModes=['title','year','rating'] as const
 export type SortMode=typeof sortModes[number]
+
+const orderedDirectories=new WeakMap<Item[],{mode:SortMode,titles:Item[]}>()
+
+/** 只缓存不可变目录最近一次完整排序，刷新换数组后自动失效，不保留搜索词。 */
+export function directoryTitles(items:Item[],search:string,mode:SortMode) {
+  const cached=orderedDirectories.get(items)
+  const term=search.trim().toLocaleLowerCase()
+  if (cached?.mode===mode) {
+    return term?cached.titles.filter(item=>item.name.toLocaleLowerCase().includes(term)):cached.titles
+  }
+  const titles=sortTitles(visibleItems(items,term),mode)
+  if (!term) {
+    orderedDirectories.set(items,{mode,titles})
+  }
+  return titles
+}
 
 /** 将真实剧集与目录区分开，文件夹不在影片分类里重复出现。 */
 export function isSeries(item:Item) {

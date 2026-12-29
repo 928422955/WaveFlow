@@ -140,6 +140,9 @@
     <string name="active_tasks">下载队列</string>
     <string name="added_queue">已加入下载</string>
     <string name="open_queue">查看</string>
+    <string name="offline_title">未连接网络</string>
+    <string name="open_local">打开本地视频</string>
+    <string name="network_settings">网络设置</string>
     <string name="start_here">添加影片</string>
     <string name="library_blank">暂无影片</string>
     <string name="http_address">视频地址</string>
@@ -168,9 +171,14 @@
     <string name="seek_frame">进度预览</string>
     <string name="find_server">查找局域网设备</string>
     <string name="finding_servers">正在查找设备…</string>
-    <string name="no_servers">没找到设备，检查 Wi-Fi 或手动填写地址。</string>
     <string name="search_again">重新查找</string>
-    <string name="discovery_wifi">请和设备连接同一 Wi-Fi。</string>
+    <string name="no_servers">没找到服务器，请确认在同一局域网</string>
+    <string name="discovery_wifi">请先连接 Wi-Fi</string>
+    <string name="discovery_vpn">当前 VPN 下无法查找设备</string>
+    <string name="discovery_failed">暂时无法查找设备</string>
+    <string name="server_unreachable">服务器未响应，请检查地址</string>
+    <string name="enter_address">手动填写</string>
+    <string name="permission_settings">去设置</string>
     <string name="local_http">HTTP 未加密，仅在可信网络使用</string>
     <string name="recent_server">最近使用</string>
     <string name="forget_server">移除地址</string>

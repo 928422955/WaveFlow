@@ -56,8 +56,12 @@ internal fun MediaSource.libraryTitles(group: LibraryGroup): List<HomeTitle> {
 @Composable
 internal fun catalogRows(source: MediaSource, group: LibraryGroup, filters: Refinement? = null,
     order: CatalogSort = CatalogSort.ADDED): Pair<List<HomeTitle>, List<HomeTitle>>? {
-    if (group == LibraryGroup.DOWNLOADED || source.catalog.feeds.isEmpty()) {
+    if (source.offline || group == LibraryGroup.DOWNLOADED || source.catalog.feeds.isEmpty() ||
+        (group == LibraryGroup.FAVORITES && !source.hasSavedShows)) {
         return emptyList<HomeTitle>() to emptyList()
+    }
+    if (group == LibraryGroup.ALL && filters == Refinement() && order == CatalogSort.ADDED && !source.hasHomeCopies) {
+        return source.catalog.allTitles to source.catalog.defaultPosters
     }
     val result by key(source, group, filters, order) {
         produceState<Pair<List<HomeTitle>, List<HomeTitle>>?>(null) {
@@ -69,6 +73,26 @@ internal fun catalogRows(source: MediaSource, group: LibraryGroup, filters: Refi
                     val matches = rows.filter(filters::accepts).distinctBy(HomeTitle::workKey)
                     rows to if (order == CatalogSort.ADDED) { matches } else { matches.remoteOrder(order) }
                 }
+            }.flowOn(Dispatchers.Default).collect { value = it }
+        }
+    }
+    return result
+}
+
+/** 默认顺序沿用入库索引；组合筛选和手动已看标记在后台计算，不阻塞切栏。 */
+@Composable
+internal fun localRows(
+    source: MediaSource, videos: List<Video>, group: LibraryGroup, filters: Refinement, order: CatalogSort,
+): Pair<List<Video>, List<Video>>? {
+    if (videos.isEmpty() || (group == LibraryGroup.ALL && filters == Refinement() && order == CatalogSort.ADDED)) {
+        return videos to videos
+    }
+    val result by key(group, filters, order) {
+        produceState<Pair<List<Video>, List<Video>>?>(null, videos, source) {
+            snapshotFlow {
+                val rows = if (group == LibraryGroup.ALL) { videos } else { videos.filter { group.includes(it, source.collection) } }
+                val matches = if (filters == Refinement()) { rows } else { rows.filter(filters::accepts) }
+                rows to if (order == CatalogSort.ADDED) { matches } else { matches.localOrder(order) }
             }.flowOn(Dispatchers.Default).collect { value = it }
         }
     }
@@ -146,6 +170,6 @@ internal fun CollectionSearch(
     val (local, online, people) = current
     key(words) {
         SearchResults(local, show, quick, online, open, people, change,
-            source.awaitingLibrary || source.catalog.feeds.any { it.indexing })
+            !source.offline && (source.awaitingLibrary || source.catalog.feeds.any { it.indexing }))
     }
 }

@@ -5,6 +5,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.waveflow_mobile.HomeItem
 import uniffi.waveflow_mobile.LibraryEntry
@@ -32,6 +33,16 @@ class HomeCacheTest {
                 mapOf("Resume" to listOf(episode, next)) to listOf(duplicate, remake),
             ))
             assertEquals(3, index.titles.size)
+            assertEquals(listOf(firstTitle, remake), index.posters)
+            assertEquals(listOf(duplicate, remake), index.titles.filter(Refinement(source = second.id)::accepts))
+            val refreshed = buildIndex(listOf(emptyMap<String, List<HomeTitle>>() to listOf(duplicate, remake)))
+            assertEquals(listOf(duplicate, remake), refreshed.posters)
+            assertTrue(refreshed.posters === refreshed.titles)
+            val undated = remake.copy(item = remake.item.copy(entry = remake.entry.copy(detail = "")))
+            val older = duplicate.copy(item = duplicate.item.copy(entry = duplicate.entry.copy(detail = "2020")))
+            val shuffled = listOf(undated, older, firstTitle, duplicate)
+            assertEquals(listOf(firstTitle, duplicate, older, undated), shuffled.remoteOrder(CatalogSort.RELEASE))
+            assertEquals(shuffled, shuffled.remoteOrder(CatalogSort.TITLE))
             assertEquals(2, index.alternatives["Movie:tmdb:1"]?.size)
             assertEquals(2, index.collections["系列"]?.size)
             assertEquals(4, index.searchable.distinctBy(HomeTitle::workKey).size)

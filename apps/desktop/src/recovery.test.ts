@@ -3,6 +3,16 @@ import { RecoveryTimeline, StreamRecovery } from './recovery'
 
 const playing={network:true,loaded:true,failed:false,ended:false,seeking:false,buffering:false,paused:false,duration:120,position:48}
 
+it('重连暂停只影响恢复后的播放状态，不改动定位目标或远端进度的优先级',()=>{
+  const timeline=new RecoveryTimeline(120,48,1000,true)
+  timeline.seek(15,2000)
+  expect(timeline.paused).toBe(true)
+  timeline.paused=false
+  expect(timeline.resolve(9,1900)).toBe(15)
+  expect(timeline.resolve(9,2100)).toBe(9)
+  expect(timeline.paused).toBe(false)
+})
+
 it('重连时用户最后一次定位优先于旧进度，只有更晚的远端变化可替换目标',()=>{
   const timeline=new RecoveryTimeline(120,48,1000)
   expect(timeline.resolve(36,1100)).toBe(36)

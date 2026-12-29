@@ -69,11 +69,17 @@ jobs:
             (( code < 1000000 ))
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
-      - name: Lint and assemble APKs
+      - name: Lint Android sources
         run: |
           JAVA_HOME="$JAVA_HOME_17_X64" bash gradlew -PpreviewCode=${{ steps.version.outputs.code }} \
-            :app:lintDebug :app:lintPreview :app:assembleDebug :app:assembleDebugAndroidTest :app:assemblePreview --stacktrace
+            :app:lintDebug :app:lintPreview --stacktrace
+      - name: Assemble APKs for version tags
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
+        run: |
+          JAVA_HOME="$JAVA_HOME_17_X64" bash gradlew -PpreviewCode=${{ steps.version.outputs.code }} \
+            :app:assembleDebug :app:assembleDebugAndroidTest :app:assemblePreview --stacktrace
       - name: Check APK alignment and native playback libraries
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
         run: |
           cd app/build/outputs/apk
           for apk in debug/app-debug.apk preview/app-preview-unsigned.apk; do
@@ -85,6 +91,7 @@ jobs:
             done
           done
       - name: Archive Android retrace mapping
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: android-mapping-${{ steps.version.outputs.code }}
@@ -92,6 +99,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
       - name: Upload debug build
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: android-debug-${{ steps.version.outputs.code }}
@@ -100,7 +108,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
       - name: Pass unsigned Preview to signing job
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: unsigned-preview-${{ steps.version.outputs.code }}
@@ -110,7 +118,7 @@ jobs:
           if-no-files-found: error
 
   sign:
-    if: github.repository == '928422955/WaveFlow' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == '928422955/WaveFlow' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15

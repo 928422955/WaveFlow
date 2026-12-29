@@ -27,6 +27,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,6 +59,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -80,11 +84,15 @@ internal fun MoviePage(
     content: @Composable () -> Unit,
 ) {
     val scroll = rememberScrollState()
+    val glassHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 56.dp
+    val fadeDistance = with(LocalDensity.current) { 48.dp.toPx() }
     var heroHeight by remember { mutableIntStateOf(Int.MAX_VALUE) }
     var barHeight by remember { mutableIntStateOf(0) }
     val collapsed by remember(scroll) { derivedStateOf { scroll.value >= heroHeight - barHeight } }
     Box(modifier.fillMaxSize().background(Brush.verticalGradient(listOf(tone, Ink))).navigationBarsPadding()) {
-        Column(Modifier.fillMaxSize().testTag("movie-detail").verticalScroll(scroll).padding(bottom = 32.dp)) {
+        Column(Modifier.fillMaxSize().testTag("movie-detail").frostedTop(glassHeight) {
+            1f - (heroHeight - barHeight - scroll.value) / fadeDistance
+        }.verticalScroll(scroll).padding(bottom = 32.dp)) {
             val size = if (hasArt) { Modifier.heightIn(max = 420.dp).aspectRatio(1.18f) } else { Modifier.height(218.dp) }
             Box(Modifier.fillMaxWidth().then(size).onSizeChanged { heroHeight = it.height }.clipToBounds().background(Panel)) {
                 artwork(Modifier.matchParentSize().posterBounds().graphicsLayer { translationY = scroll.value * 0.24f })
@@ -155,7 +163,7 @@ internal fun MoviePage(
         }
         Box(Modifier.fillMaxWidth().onSizeChanged { barHeight = it.height }) {
             AnimatedVisibility(collapsed, enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
-                Box(Modifier.fillMaxWidth().background(Ink).statusBarsPadding().height(56.dp),
+                Box(Modifier.fillMaxWidth().statusBarsPadding().height(56.dp),
                     contentAlignment = Alignment.Center) {
                     Text(title, Modifier.padding(horizontal = 64.dp).testTag("movie-bar"), color = Color.White,
                         fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)

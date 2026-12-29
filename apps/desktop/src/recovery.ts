@@ -8,7 +8,7 @@ export interface PlaybackPoint {
 /** 断流期间的时间轴只保存用户意图，独立于已确认的播放断点。 */
 export class RecoveryTimeline {
   /** 时长沿用最后一次成功打开的版本，重连后再按实际时长裁剪。 */
-  constructor(readonly duration:number,public position:number,private changedAt:number) {}
+  constructor(readonly duration:number,public position:number,private changedAt:number,public paused=false) {}
 
   /** 松手后才更新时间戳，取消预览不参与多设备冲突判断。 */
   seek(position:number,now:number) {

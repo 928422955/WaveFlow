@@ -3,20 +3,22 @@ import { Check, ChevronDown } from 'lucide-vue-next'
 import { SelectContent, SelectItem, SelectItemIndicator, SelectItemText, SelectPortal, SelectRoot, SelectTrigger, SelectValue, SelectViewport } from 'reka-ui'
 
 defineOptions({inheritAttrs:false})
-defineProps<{modelValue?:string,options:{value:string,label:string}[],label:string,testId:string,compact?:boolean}>()
+defineProps<{modelValue?:string,options:{value:string,label:string,detail?:string}[],label:string,testId:string,compact?:boolean,disabled?:boolean}>()
 const emit=defineEmits<{'update:modelValue':[value:string],opened:[open:boolean]}>()
 </script>
 
 <template>
-  <SelectRoot :model-value="modelValue" @update:model-value="emit('update:modelValue',String($event))" @update:open="emit('opened',$event)">
+  <SelectRoot :model-value="modelValue" :disabled="disabled" @update:model-value="emit('update:modelValue',String($event))" @update:open="emit('opened',$event)">
     <SelectTrigger v-bind="$attrs" class="choice-trigger" :aria-label="label" :data-testid="testId" :data-value="modelValue">
       <slot/><SelectValue class="cut" :placeholder="label"/><ChevronDown v-if="!compact"/>
     </SelectTrigger>
     <SelectPortal>
       <SelectContent position="popper" :side-offset="6" :collision-padding="12" class="choice-list" :data-testid="testId+'-menu'">
         <SelectViewport class="choice-viewport">
-          <SelectItem v-for="option in options" :key="option.value" :value="option.value" class="choice-entry" :title="option.label" :data-testid="testId+'-'+option.value">
-            <SelectItemText class="cut">{{option.label}}</SelectItemText><SelectItemIndicator><Check/></SelectItemIndicator>
+          <SelectItem v-for="option in options" :key="option.value" :value="option.value" class="choice-entry" :title="option.label" :aria-label="option.detail?option.label+' · '+option.detail:undefined" :data-testid="testId+'-'+option.value">
+            <SelectItemText class="cut">{{option.label}}</SelectItemText>
+            <small v-if="option.detail" class="choice-detail">{{option.detail}}</small>
+            <SelectItemIndicator><Check/></SelectItemIndicator>
           </SelectItem>
         </SelectViewport>
       </SelectContent>
@@ -48,6 +50,9 @@ const emit=defineEmits<{'update:modelValue':[value:string],opened:[open:boolean]
 .choice-entry { cursor: pointer; padding: 8px 11px; min-height: 20px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; gap: 15px; border-radius: 11px; transition: background-color .12s; outline: none }
 .choice-list .choice-entry[data-highlighted] { background: #ffffff17 }
 .choice-entry[data-state=checked] { color: var(--accent) }
+.choice-entry:has(.choice-detail) { display: grid; grid-template-columns: 1fr auto 15px; gap: 10px; min-height: 24px; font-variant-numeric: tabular-nums }
+.choice-detail { color: #fffb; font-size: 12px; white-space: nowrap }
+.choice-entry[data-state=checked] .choice-detail { color: inherit }
 .choice-entry svg { display: block; width: 15px; height: 15px; stroke-width: 2.3 }
 @keyframes choice-in { from { opacity: 0; transform: scale(.95) } }
 </style>

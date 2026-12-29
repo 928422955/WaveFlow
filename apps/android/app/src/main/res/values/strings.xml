@@ -140,6 +140,9 @@
     <string name="active_tasks">In queue</string>
     <string name="added_queue">Added to downloads</string>
     <string name="open_queue">View</string>
+    <string name="offline_title">You’re offline</string>
+    <string name="open_local">Open local video</string>
+    <string name="network_settings">Network settings</string>
     <string name="start_here">Add your first video</string>
     <string name="library_blank">No videos</string>
     <string name="http_address">Video URL</string>
@@ -168,9 +171,14 @@
     <string name="seek_frame">Seek preview</string>
     <string name="find_server">Find nearby servers</string>
     <string name="finding_servers">Looking for servers…</string>
-    <string name="no_servers">No servers found. Check Wi-Fi or enter the address.</string>
     <string name="search_again">Search again</string>
-    <string name="discovery_wifi">Connect to the same Wi-Fi as your server.</string>
+    <string name="no_servers">No servers found. Check that you’re on the same network.</string>
+    <string name="discovery_wifi">Connect to Wi-Fi first.</string>
+    <string name="discovery_vpn">Discovery is unavailable on this VPN.</string>
+    <string name="discovery_failed">Couldn’t search for servers.</string>
+    <string name="server_unreachable">Server didn’t respond. Check the address.</string>
+    <string name="enter_address">Enter address</string>
+    <string name="permission_settings">Open settings</string>
     <string name="local_http">HTTP is not encrypted. Use trusted Wi-Fi only.</string>
     <string name="recent_server">Recent server</string>
     <string name="forget_server">Forget address</string>

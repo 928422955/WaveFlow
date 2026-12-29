@@ -1,7 +1,12 @@
-import { expect, it } from 'vitest'
-import type { SearchHit } from './domain'
+import { expect, it, vi } from 'vitest'
+import { shallowRef } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import type { SavedTitle, SearchHit, Source } from './domain'
 import { favoriteFor, fileKey, groupMovies, movieProgress, recommendCopy } from './movieGroups'
-import { displayShelf, moviePosters } from './movieLibrary'
+import * as movieGroups from './movieGroups'
+import { displayShelf, moviePosters, useMovieLibrary } from './movieLibrary'
+
+vi.mock('@tauri-apps/api/core',()=>({invoke:vi.fn()}))
 
 /** 构造不同来源中同名同年份的影片，确保名称和库内文件编号不会触发合并。 */
 function movie(id:string,imdb:string|null=null,tmdb:number|null=null):SearchHit {
@@ -51,6 +56,144 @@ it('推荐先排除不可用来源，再比较有效断点、最近更新时间�
   expect(progress.get(fileKey(first.id,first.item.key))?.version).toBe('original')
   expect(recommendCopy(group,new Map(),new Set(),local,'second')).toBe(disk)
   expect(recommendCopy(group,new Map(),new Set(),new Set(),'second')).toBe(second)
+})
+
+it('只重算有变更的作品，撤销进度和收藏后恢复默认来源，不改写旧快照',async()=>{
+  const hits=['first','second'].flatMap(id=>Array.from({length:200},(_,index)=>{
+    const hit=movie(id,null,index+1)
+    hit.item.key='video:'+index
+    return hit
+  }))
+  const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
+  const active=shallowRef(sources.value[0])
+  const saved=shallowRef<SavedTitle[]>([])
+  const expired=shallowRef(new Set<string>())
+  const library=useMovieLibrary(sources,active,saved,shallowRef(new Set<string>()),expired)
+  vi.mocked(invoke).mockResolvedValueOnce(new TextEncoder().encode(JSON.stringify([hits,0,0])).buffer)
+  await library.load()
+  const initial=library.byFile.value
+  const key=fileKey('first','video:0')
+  const unrelated=fileKey('first','video:199')
+  const priorOther=initial.get(unrelated)
+  expect(priorOther).toBeDefined()
+  const rank=vi.spyOn(movieGroups,'recommendCopy')
+  try {
+    const pin=favoriteFor(hits[200])
+    saved.value=[pin,{...pin,pinned:false,duration:60,position:18,updatedAt:10}]
+    const resumed=library.byFile.value
+    expect(resumed.get(key)?.recommended.id).toBe('second')
+    expect(resumed.get(key)?.pinned).toBe(true)
+    expect(resumed.get(unrelated)).toBe(priorOther)
+    expect(rank).toHaveBeenCalledTimes(1)
+    saved.value=[]
+    expect(library.byFile.value.get(key)?.recommended.id).toBe('first')
+    expect(library.byFile.value.get(key)?.pinned).toBe(false)
+    expect(resumed.get(key)?.pinned).toBe(true)
+    expect(initial.get(key)?.recommended.id).toBe('first')
+    rank.mockClear()
+    active.value=sources.value[1]
+    expect(library.byFile.value.get(unrelated)?.recommended.id).toBe('second')
+    expect(rank).toHaveBeenCalledTimes(1)
+    expect(library.byFile.value.get(fileKey('second','video:199'))).toBe(library.byFile.value.get(unrelated))
+    expect(rank).toHaveBeenCalledTimes(1)
+    expect(library.works.value).toHaveLength(200)
+    expect(library.works.value[199]).toBe(library.byFile.value.get(unrelated))
+    expect(rank).toHaveBeenCalledTimes(200)
+    expired.value=new Set(['second'])
+    expect(library.byFile.value.get(unrelated)?.recommended.id).toBe('first')
+    expired.value=new Set()
+    expect(library.byFile.value.get(unrelated)?.recommended.id).toBe('second')
+    library.invalidate(true)
+    expect(library.byFile.value.get(key)).toBeUndefined()
+  } finally {
+    rank.mockRestore()
+  }
+})
+
+it('同长度换库后迟到的旧响应不能覆盖新目录，旧索引仍指向原来的文件',async()=>{
+  const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
+  const library=useMovieLibrary(sources,shallowRef(sources.value[0]),shallowRef([]),
+    shallowRef(new Set<string>()),shallowRef(new Set<string>()))
+  const original=movie('first',null,123)
+  const replacement=movie('second',null,456)
+  const before=new TextEncoder().encode(JSON.stringify([[original],0,0])).buffer
+  const after=new TextEncoder().encode(JSON.stringify([[replacement],0,0])).buffer
+  let finish!:(bytes:ArrayBuffer)=>void
+  const delayed=new Promise<ArrayBuffer>(resolve=>{finish=resolve})
+  vi.mocked(invoke).mockResolvedValueOnce(before).mockReturnValueOnce(delayed).mockResolvedValueOnce(after)
+  await library.load()
+  const prior=library.byFile.value
+  library.invalidate()
+  const pending=library.load()
+  library.invalidate()
+  await library.load()
+  const latest=library.byFile.value
+  finish(before)
+  await pending
+  expect(library.byFile.value).toBe(latest)
+  expect(latest.get(fileKey(original.id,original.item.key))).toBeUndefined()
+  expect(latest.get(fileKey(replacement.id,replacement.item.key))?.recommended).toEqual(replacement)
+  expect(prior.get(fileKey(original.id,original.item.key))?.recommended).toEqual(original)
+})
+
+it('剧集断点更新整剧推荐，完播或移除断点后回到默认来源',async()=>{
+  const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
+  const hits=sources.value.map(source=>{
+    const hit=movie(source.id)
+    hit.item.key='series:show'
+    hit.item.folder=true
+    hit.item.feature!.showIds={tmdb:321,imdb:null}
+    return hit
+  })
+  const saved=shallowRef<SavedTitle[]>([])
+  const library=useMovieLibrary(sources,shallowRef(sources.value[0]),saved,shallowRef(new Set<string>()),shallowRef(new Set<string>()))
+  vi.mocked(invoke).mockResolvedValueOnce(new TextEncoder().encode(JSON.stringify([hits,0,0])).buffer)
+  await library.load()
+  const key=fileKey('first','series:show')
+  const episode={...favoriteFor(hits[1]),key:'video:ep1',season:'season:show:1',pinned:false,duration:100,position:28}
+  expect(library.byFile.value.get(key)?.recommended.id).toBe('first')
+  saved.value=[episode]
+  expect(library.byFile.value.get(key)?.recommended.id).toBe('second')
+  saved.value=[{...episode,finished:true}]
+  expect(library.byFile.value.get(key)?.recommended.id).toBe('first')
+  saved.value=[episode]
+  expect(library.byFile.value.get(key)?.recommended.id).toBe('second')
+  saved.value=[]
+  expect(library.byFile.value.get(key)?.recommended.id).toBe('first')
+})
+
+it('单片进度更新复用统一片库索引，换推荐片源只替换对应作品',async()=>{
+  const first=movie('first',null,123)
+  const second=movie('second',null,123)
+  const other=movie('first',null,456)
+  other.item.key='video:99'
+  const data=new TextEncoder().encode(JSON.stringify([[first,second,other],0,0]))
+  vi.mocked(invoke).mockResolvedValueOnce(data.buffer)
+  const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
+  const saved=shallowRef<SavedTitle[]>([])
+  const offline=shallowRef(new Set<string>())
+  const library=useMovieLibrary(sources,shallowRef(sources.value[0]),saved,offline,shallowRef(new Set<string>()))
+  await library.load()
+  const works=library.works.value
+  const index=library.byFile.value
+  const unchanged=index.get(fileKey('first','video:99'))
+  expect(unchanged).toBeDefined()
+  const entry={...favoriteFor(first),pinned:false,position:18,duration:60,updatedAt:100}
+  saved.value=[entry]
+  expect(library.byFile.value).toBe(index)
+  saved.value=[{...entry,position:9}]
+  expect(library.progress.value.get(fileKey(first.id,first.item.key))?.position).toBe(9)
+  expect(library.works.value).toBe(works)
+  expect(library.byFile.value).toBe(index)
+  saved.value=[{...entry,id:second.id,updatedAt:120}]
+  const key=fileKey(first.id,first.item.key)
+  expect(library.byFile.value.get(key)?.recommended.id).toBe(second.id)
+  expect(library.byFile.value.get(fileKey('first','video:99'))).toBe(unchanged)
+  offline.value=new Set([second.id])
+  expect(library.byFile.value.get(key)?.recommended.id).toBe(first.id)
+  saved.value=[favoriteFor(second)]
+  expect(library.byFile.value.get(key)?.pinned).toBe(true)
+  expect(library.byFile.value.get(fileKey('first','video:99'))).toBe(unchanged)
 })
 
 it('旧收藏和新收藏合并展示，保留另一同名作品和每个原始版本的进度',()=>{

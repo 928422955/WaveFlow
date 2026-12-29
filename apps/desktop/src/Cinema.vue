@@ -7,7 +7,7 @@ import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, Clapperboard, Folder, H
 import { collection, genreRepresentatives, isSeries } from './collections'
 import { remoteWins } from './progress'
 import type { Card, Credit, SearchHit } from './domain'
-import type { MovieWork } from './movieLibrary'
+import type { MovieLookup, MovieWork } from './movieLibrary'
 import type { useEpisodeUpdates } from './episodeUpdates'
 import { arrangeHome, filmSets, relatedFilms, type HomeLayout } from './discovery'
 import { fileKey, isSeparated, separateMovie } from './movieGroups'
@@ -18,7 +18,7 @@ import { artChoice } from './customArt'
 import { isMediaServer, isSpecialSeason, checkpoint, clock, episodeGaps, qualityLabel, savedCover, selectionFor, type Item, type SavedTitle, type Source } from './domain'
 
 const props=defineProps<{source:Source,sources:Source[],saved:SavedTitle[],items:Card[],trail:Item[],seasons:Item[],smart:boolean,search:string,playing:boolean,singleLibrary:boolean,expanded:string,posterSize:string,selection?:Card,detailLoading:boolean,
-  filmCards:Card[],updates:ReturnType<typeof useEpisodeUpdates>,layout:HomeLayout,works:Map<string,MovieWork>,progressMap:Map<string,SavedTitle>,unavailable:Set<string>}>()
+  filmCards:Card[],updates:ReturnType<typeof useEpisodeUpdates>,layout:HomeLayout,works:MovieLookup,progressMap:Map<string,SavedTitle>,unavailable:Set<string>}>()
 const emit=defineEmits<{choose:[item:Item],navigate:[path:Item[]],startSeries:[item:Item],openSaved:[title:SavedTitle],updateShelf:[title:SavedTitle,remove:boolean],correct:[item:Item],expand:[label:string],details:[item:Card],copy:[item:Card],show:[hit:SearchHit,season?:number,special?:Item],back:[],playDetail:[item:Card,mode?:'resume'|'restart'],version:[value:string]}>()
 const {t,locale}=useI18n()
 const watchedDate=computed(()=>new Intl.DateTimeFormat(locale.value,{dateStyle:'medium'}))
@@ -503,7 +503,7 @@ async function restoreView(view:ReturnType<typeof capture>) {
   cards.find(card=>card.dataset.card===view.focus)?.focus({preventScroll:true})
 }
 
-defineExpose({capture,restoreView,toTop,selectSpecial})
+defineExpose({capture,restoreView,toTop,selectSpecial,episode})
 
 watch(()=>props.playing,async playing=>{
   if (playing) {

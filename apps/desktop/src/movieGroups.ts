@@ -144,6 +144,12 @@ export function movieProgress(saved:SavedTitle[]) {
 
 /** 不探测服务器。已知不可用的来源排后，其余优先最近断点、本地文件和当前来源。 */
 export function recommendCopy(group:MovieGroup,progress:Map<string,SavedTitle>,unavailable:Set<string>,local:Set<string>,active?:string) {
+  if (group.copies.length===1) {
+    return group.copies[0]
+  }
+  if (!progress.size && !unavailable.size && !local.size) {
+    return group.copies.find(copy=>copy.id===active)??group.copies[0]
+  }
   const rank=(hit:SearchHit)=>{
     const record=progress.size?progress.get(fileKey(hit.id,hit.item.key)):undefined
     return [Number(!unavailable.has(hit.id)),record && !record.finished?1+(record.updatedAt??0):0,

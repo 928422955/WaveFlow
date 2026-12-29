@@ -5,10 +5,12 @@ import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.NetworkCapabilities
 import android.net.Network
+import android.net.nsd.DiscoveryRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -16,23 +18,29 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Request
-import kotlinx.coroutines.flow.flowOn
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import org.json.JSONException
 import org.json.JSONObject
 
 internal data class LocalServer(val name: String, val address: String)
+
+internal enum class DiscoverySignal { BROADCAST_SENT, REPLY_RECEIVED, LISTENING, SERVICE_RECEIVED, CHECKING_MEDIA }
+
+internal class DiscoveryUnavailable(val label: Int) : IOException()
 
 /** 只接受规范的内网 IP 字面量，不依赖域名解析结果放宽明文限制。 */
 internal fun localAddress(host: String): Boolean {
@@ -93,20 +101,18 @@ internal fun announcedServer(text: String, sender: String, type: Provider): Loca
 }
 
 /** 仅在当前 Wi-Fi 广播，并单独询问用户已填或已选的私网设备；不遍历网段。 */
-private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) = flow {
+private fun broadcastServers(
+    manager: ConnectivityManager,
+    network: Network,
+    type: Provider,
+    known: HttpUrl?,
+    signal: (DiscoverySignal) -> Unit,
+) = flow {
     val questions = when (type) {
         Provider.EMBY -> listOf("who is EmbyServer?")
         Provider.JELLYFIN -> listOf("Who is JellyfinServer?")
         Provider.FN -> listOf("who is EmbyServer?", "Who is JellyfinServer?")
         else -> return@flow
-    }
-    val manager = context.getSystemService(ConnectivityManager::class.java)
-    val network = manager.activeNetwork ?: throw IOException()
-    val caps = manager.getNetworkCapabilities(network) ?: throw IOException()
-    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-    ) {
-        throw IOException()
     }
     val targets = mutableSetOf<Inet4Address>()
     if (known != null && localAddress(known.host)) {
@@ -119,7 +125,7 @@ private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) 
     if (name != null) {
         NetworkInterface.getByName(name)?.interfaceAddresses?.firstNotNullOfOrNull { it.broadcast as? Inet4Address }?.let(targets::add)
     }
-    if (targets.isEmpty()) {
+    if (targets.isEmpty() || manager.activeNetwork != network) {
         throw IOException()
     }
     DatagramSocket().use { socket ->
@@ -133,6 +139,7 @@ private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) 
                 socket.send(DatagramPacket(bytes, bytes.size, target, 7359))
             }
         }
+        signal(DiscoverySignal.BROADCAST_SENT)
         val packet = DatagramPacket(ByteArray(4096), 4096)
         val seen = mutableSetOf<String>()
         val end = SystemClock.elapsedRealtime() + 3200
@@ -144,6 +151,7 @@ private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) 
             } catch (_: SocketTimeoutException) {
                 continue
             }
+            signal(DiscoverySignal.REPLY_RECEIVED)
             val sender = packet.address.hostAddress ?: continue
             val server = announcedServer(String(packet.data, 0, packet.length, Charsets.UTF_8), sender, type) ?: continue
             if (seen.add(server.address)) {
@@ -153,15 +161,80 @@ private fun broadcastServers(context: Context, type: Provider, known: HttpUrl?) 
     }
 }.flowOn(Dispatchers.IO)
 
-/** 只解析由局域网主动发布的 NAS 服务，不枚举网段或端口。关闭面板后立即撤销监听。 */
+/** Android 17 直接订阅当前 Wi-Fi 上的服务地址，保留后续到达的解析结果。 */
+@RequiresApi(37)
+private fun trackedNas(
+    manager: NsdManager,
+    type: String,
+    network: Network,
+    signal: (DiscoverySignal) -> Unit,
+) = callbackFlow {
+    val request = DiscoveryRequest.Builder(type).setNetwork(network).build()
+    val listener = object : NsdManager.ServiceInfoCallback {
+        /** 系统开始监听后才将本通道标记为可用。 */
+        override fun onServiceInfoCallbackRegistered() { signal(DiscoverySignal.LISTENING) }
+
+        /** 不使用其他网络或回环地址，也不跟随设备提供的链接。 */
+        override fun onServiceUpdated(info: NsdServiceInfo) {
+            if (info.network != null && info.network != network) {
+                return
+            }
+            signal(DiscoverySignal.SERVICE_RECEIVED)
+            for (host in info.hostAddresses.filterIsInstance<Inet4Address>()) {
+                val ip = host.hostAddress ?: continue
+                if (localAddress(ip) && !host.isLoopbackAddress) {
+                    trySend(ip)
+                }
+            }
+        }
+
+        /** 系统拒绝授权时明确提示，单个类型不可用不影响其他通道。 */
+        override fun onServiceInfoCallbackRegistrationFailed(code: Int) {
+            if (code == NsdManager.FAILURE_PERMISSION_DENIED) {
+                close(SecurityException())
+                return
+            }
+            close()
+        }
+
+        /** 已验证的结果仅保留到本次查找结束。 */
+        override fun onServiceLost() = Unit
+
+        /** 系统停止监听时关闭订阅。 */
+        override fun onServiceInfoCallbackUnregistered() { close() }
+    }
+    manager.registerServiceInfoCallback(request, Dispatchers.IO.asExecutor(), listener)
+    awaitClose { manager.unregisterServiceInfoCallback(listener) }
+}
+
+/** 按系统版本选择服务订阅或旧版逐项解析。 */
+private fun announcedNas(
+    manager: NsdManager,
+    type: String,
+    network: Network,
+    signal: (DiscoverySignal) -> Unit,
+): Flow<String> {
+    if (Build.VERSION.SDK_INT >= 37) {
+        return trackedNas(manager, type, network, signal)
+    }
+    return legacyNas(manager, type, network, signal)
+}
+
+/** 兼容没有服务更新订阅的系统，仅读取当前局域网公布的私网地址。 */
 @Suppress("DEPRECATION")
-private fun announcedNas(manager: NsdManager, type: String, network: Network) = callbackFlow {
+private fun legacyNas(
+    manager: NsdManager,
+    type: String,
+    network: Network,
+    signal: (DiscoverySignal) -> Unit,
+) = callbackFlow {
     val listener = object : NsdManager.DiscoveryListener {
         /** 仅处理当前网络的服务。 */
         override fun onServiceFound(info: NsdServiceInfo) {
             if (Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) {
                 return
             }
+            signal(DiscoverySignal.SERVICE_RECEIVED)
             manager.resolveService(info, object : NsdManager.ResolveListener {
                 /** 只接收服务公布的私网 IPv4 地址，不使用设备提供的跳转链接。 */
                 override fun onServiceResolved(resolved: NsdServiceInfo) {
@@ -180,7 +253,7 @@ private fun announcedNas(manager: NsdManager, type: String, network: Network) = 
         }
 
         /** 服务注册成功后等待回调。 */
-        override fun onDiscoveryStarted(type: String) = Unit
+        override fun onDiscoveryStarted(type: String) { signal(DiscoverySignal.LISTENING) }
 
         /** 已验证的结果由本轮面板持有。 */
         override fun onServiceLost(info: NsdServiceInfo) = Unit
@@ -221,18 +294,24 @@ private suspend fun publicMedia(app: WaveFlowApp, network: Network, address: Htt
 }
 
 /** 飞牛兼容接口不一定响应媒体广播，同时监听系统发布的 NAS 服务和用户上次选择的地址。 */
-internal fun discoverServers(context: Context, type: Provider, known: HttpUrl?) = channelFlow {
+internal fun discoverServers(
+    context: Context,
+    type: Provider,
+    known: HttpUrl?,
+    signal: (DiscoverySignal) -> Unit = {},
+) = channelFlow {
     val manager = context.getSystemService(ConnectivityManager::class.java)
-    val network = manager.activeNetwork ?: throw IOException()
-    val caps = manager.getNetworkCapabilities(network) ?: throw IOException()
-    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-    ) {
-        throw IOException()
+    val network = manager.activeNetwork ?: throw DiscoveryUnavailable(R.string.discovery_wifi)
+    val caps = manager.getNetworkCapabilities(network) ?: throw DiscoveryUnavailable(R.string.discovery_wifi)
+    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+        throw DiscoveryUnavailable(R.string.discovery_vpn)
+    }
+    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+        throw DiscoveryUnavailable(R.string.discovery_wifi)
     }
     launch {
         try {
-            broadcastServers(context, type, known).collect { send(it) }
+            broadcastServers(manager, network, type, known, signal).collect { send(it) }
         } catch (_: IOException) {
             if (type != Provider.FN) {
                 throw IOException()
@@ -252,13 +331,17 @@ internal fun discoverServers(context: Context, type: Provider, known: HttpUrl?) 
             }
         }
         val announced = flow {
-            merge(announcedNas(nsd, "_smb._tcp", network), announcedNas(nsd, "_http._tcp", network)).collect { ip ->
+            merge(
+                announcedNas(nsd, "_smb._tcp", network, signal),
+                announcedNas(nsd, "_http._tcp", network, signal),
+            ).collect { ip ->
                 mediaAddress(ip, type)?.let { emit(it) }
             }
         }
         merge(recent, announced).collect { url ->
             if (candidates.size < 12 && candidates.add(url) && manager.activeNetwork == network) {
                 launch {
+                    signal(DiscoverySignal.CHECKING_MEDIA)
                     publicMedia(app, network, url)?.let { send(it) }
                 }
             }

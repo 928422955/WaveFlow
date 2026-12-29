@@ -119,6 +119,7 @@ dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.material)
     implementation(libs.compose.animation)
+    implementation(libs.lottie.compose)
     implementation(libs.activity.compose)
     implementation(libs.libmpv)
     implementation(libs.okhttp)

@@ -10,7 +10,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,16 @@ impl Access {
             .get_mut("X-Emby-Token")
             .ok_or("qualityAuthorization")?;
         token.set_sensitive(true);
+        Ok(Self { base, headers })
+    }
+
+    /// 原生转码清单与分片沿用当前会话的 Authorization，不把令牌写入地址。
+    fn native(source: &Source, secret: &str) -> Result<Self> {
+        let base = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
+        let mut token = HeaderValue::from_str(secret).map_err(|_| "invalid")?;
+        token.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", token);
         Ok(Self { base, headers })
     }
 }
@@ -370,17 +380,19 @@ async fn segment(
 
 /// 只转发固定播放清单，切片或退出时释放本机监听和对应转码任务。
 pub(super) async fn serve(
-    base: Url,
+    source: &Source,
+    secret: &str,
     session: Arc<Session>,
     quality: Quality,
     seconds: u64,
 ) -> Result<Transcode> {
-    let url = media_url(&base, &session.link)?;
-    let data = document(client()?.get(url.clone())).await?;
+    let access = Access::native(source, secret)?;
+    let url = media_url(&access.base, &session.link)?;
+    let data = document(request(&url, Some(&access))?).await?;
     let text = std::str::from_utf8(&data).map_err(|_| "protocol")?;
     let media = match variant(&url, text, &quality)? {
         Some(child) => {
-            let bytes = document(client()?.get(child.clone())).await?;
+            let bytes = document(request(&child, Some(&access))?).await?;
             playlist(
                 &child,
                 std::str::from_utf8(&bytes).map_err(|_| "protocol")?,
@@ -390,7 +402,15 @@ pub(super) async fn serve(
         None => playlist(&url, text, seconds)?,
     };
     let original = session.original.duration;
-    serve_playlist(media, Some(session), None, quality, seconds, original).await
+    serve_playlist(
+        media,
+        Some(session),
+        Some(access),
+        quality,
+        seconds,
+        original,
+    )
+    .await
 }
 
 /// 两类清单共用相同的时长、定位和分片预检，只对原生任务维护停止句柄。

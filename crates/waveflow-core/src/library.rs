@@ -384,11 +384,16 @@ fn selected_picture(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// 写入时分类：损坏的 JSON 为 -1，仅供搜索的单集等为 0，电影和整剧为 1。
+pub(crate) const LIBRARY_CLASS: &str = "CASE WHEN NOT json_valid(item) THEN -1
+    WHEN parent NOT LIKE 'season:%' AND (json_extract(item,'$.folder')=0 OR media LIKE 'series:%')
+    AND json_extract(item,'$.key')=media THEN 1 ELSE 0 END";
+
 /// 打开独立索引连接，失败时保留直接浏览和播放能力。
 pub(crate) fn database(path: PathBuf) -> Result<Connection> {
     let connection = Connection::open(path).map_err(|_| "storage")?;
     connection
-        .execute_batch(
+        .execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS videos (
             source TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL,
@@ -427,6 +432,7 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
             source TEXT NOT NULL, parent TEXT NOT NULL, media TEXT NOT NULL,
             name TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (source,parent,media)
         );
+        CREATE INDEX IF NOT EXISTS discovered_kind ON discovered(source,{LIBRARY_CLASS});
         CREATE INDEX IF NOT EXISTS discovered_imdb ON discovered(json_extract(item,'$.feature.movieIds.imdb'))
             WHERE json_valid(item) AND json_extract(item,'$.feature.movieIds') IS NOT NULL;
         CREATE INDEX IF NOT EXISTS discovered_tmdb ON discovered(json_extract(item,'$.feature.movieIds.tmdb'))
@@ -435,7 +441,7 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
             WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL;
         CREATE INDEX IF NOT EXISTS video_tmdb ON videos(json_extract(metadata,'$.item.feature.movieIds.tmdb'))
             WHERE json_valid(metadata) AND json_extract(metadata,'$.item.feature.movieIds') IS NOT NULL;",
-        )
+        ))
         .map_err(|_| "storage")?;
     Ok(connection)
 }

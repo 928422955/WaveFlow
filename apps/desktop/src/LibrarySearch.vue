@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, ChevronRight, Search, X } from 'lucide-vue-next'
@@ -12,7 +12,11 @@ const emit=defineEmits<{pick:[hit:SearchHit,version?:string]}>()
 const {t}=useI18n()
 const dialog=ref<HTMLDialogElement>()
 const input=ref<HTMLInputElement>()
-const query=ref('')
+const searchText=ref('')
+const query=computed({
+  get:()=>searchText.value,
+  set:(term:string)=>search(term,140)
+})
 const results=ref<SearchHit[]>([])
 const groups=computed(()=>groupMovies(results.value))
 const expanded=shallowRef<MovieGroup>()
@@ -50,11 +54,12 @@ const rows=computed(()=>{
 })
 const current=computed(()=>rows.value[selected.value])
 
-/** 打开系统模态层，焦点留在输入框，关闭后由浏览器还原。 */
-function show(initial='') {
+/** 直接查询片库页带来的关键词，等输入框更新后再全选。 */
+async function show(initial='') {
   dialog.value?.showModal()
   input.value?.focus()
-  query.value=initial
+  search(initial,0)
+  await nextTick()
   input.value?.select()
 }
 
@@ -74,8 +79,10 @@ function clear() {
   selected.value=0
 }
 
-watch(query,term=>{
+/** 只对连续输入防抖；清空或关闭时丢弃尚未返回的旧结果。 */
+function search(term:string,delay:number) {
   clear()
+  searchText.value=term
   if (!term.trim()) {
     return
   }
@@ -96,8 +103,8 @@ watch(query,term=>{
         pending.value=false
       }
     }
-  },140)
-})
+  },delay)
+}
 
 /** 方向键移动预选项，不抢走文本输入焦点。 */
 async function move(offset:number) {
@@ -157,7 +164,7 @@ onBeforeUnmount(clear)
 </script>
 
 <template>
-  <dialog class="finder" ref="dialog" :aria-label="t('findAll')" @keydown.esc.prevent="back" @close="query='';clear()">
+  <dialog class="finder" ref="dialog" :aria-label="t('findAll')" @keydown.esc.prevent="back" @close="query=''">
     <div class="row">
       <button v-if="expanded" data-testid="find-back" :aria-label="t('goBack')" @click="back"><ArrowLeft/></button>
       <Search v-else/>

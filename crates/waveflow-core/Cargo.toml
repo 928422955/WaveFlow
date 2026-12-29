@@ -29,6 +29,7 @@ percent-encoding = "2"
 base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 uuid = { version = "1", features = ["v4"] }
+md-5 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"], optional = true }

@@ -302,6 +302,7 @@ internal class ServerFeed(
 
 internal class LibraryIndex(
     val titles: List<HomeTitle> = emptyList(),
+    val posters: List<HomeTitle> = emptyList(),
     val searchable: List<HomeTitle> = emptyList(),
     val alternatives: Map<String, List<HomeTitle>> = emptyMap(),
     val collections: Map<String, List<HomeTitle>> = emptyMap(),
@@ -329,7 +330,8 @@ internal fun buildIndex(parts: List<Pair<Map<String, List<HomeTitle>>, List<Home
     val works = titles.filter { it.item.work != null }.groupBy(HomeTitle::workKey)
     val sets = titles.filter { !it.item.collection.isNullOrBlank() }.groupBy { it.item.collection.orEmpty() }
         .mapValues { (_, rows) -> rows.distinctBy(HomeTitle::workKey) }.filterValues { it.size > 1 }
-    return LibraryIndex(titles, unique.values.toList(), works, sets)
+    val posters = if (works.values.any { it.size > 1 }) { titles.distinctBy(HomeTitle::workKey) } else { titles }
+    return LibraryIndex(titles, posters, unique.values.toList(), works, sets)
 }
 
 /** 多来源片架按日期交叉排列，电影和剧集只按外部作品编号合并，续播按账号和具体文件区分。 */
@@ -338,6 +340,7 @@ internal class HomeCatalog(
     private val accounts: SavedServers,
     private val posters: PosterCache,
     private val cache: HomeCache,
+    private val offline: () -> Boolean,
 ) : Closeable {
     var feeds by mutableStateOf(emptyList<ServerFeed>())
         private set
@@ -376,9 +379,10 @@ internal class HomeCatalog(
             !it.sections["Movie"].isNullOrEmpty() || !it.sections["Series"].isNullOrEmpty()
     }
     val allTitles get() = index.titles
-    val searchable get() = index.searchable
+    val defaultPosters get() = index.posters
+    val searchable get() = if (offline()) { emptyList() } else { index.searchable }
     val alternatives get() = index.alternatives
-    val collections get() = index.collections
+    val collections get() = if (offline()) { emptyMap() } else { index.collections }
 
     init {
         scope.launch {
@@ -392,7 +396,7 @@ internal class HomeCatalog(
     }
 
     /** 只在片架变动时重新排序和按作品去重，输入关键词时复用同一份索引。 */
-    fun section(type: String): List<HomeTitle> = sections[type]?.value.orEmpty()
+    fun section(type: String): List<HomeTitle> = if (offline()) { emptyList() } else { sections[type]?.value.orEmpty() }
 
     /** 失去网络或最后一个页面退出后释放各来源的会话。 */
     override fun close() {

@@ -83,6 +83,7 @@ internal class MediaSource(
     private val addresses = app.getSharedPreferences("media_servers", Context.MODE_PRIVATE)
     private val accounts = SavedServers(app)
     private var savedShows by mutableStateOf(addresses.getStringSet("favorite-shows", emptySet()).orEmpty())
+    val hasSavedShows get() = savedShows.isNotEmpty()
     val playbackRevision get() = app.playbackRevision
     val videos get() = app.videos
 
@@ -130,7 +131,7 @@ internal class MediaSource(
     var listingServers by mutableStateOf(true)
         private set
     val posters = PosterCache(downloader.transport, app.cacheDir)
-    val catalog = HomeCatalog(scope, accounts, posters, homeCache)
+    val catalog = HomeCatalog(scope, accounts, posters, homeCache) { offline }
     val awaitingLibrary get() = restoring || listingServers || catalog.awaitingTitles
     val artworkOwner get() = owner
     var addedServer by mutableLongStateOf(0L)
@@ -702,6 +703,8 @@ internal class MediaSource(
             }
         }
     }
+
+    val hasHomeCopies get() = homeCopies.values.any { it.isNotEmpty() }
 
     /** 每个账号仅核对一次本机副本，多个版本仍优先最近入库的文件。 */
     fun homeCopy(title: HomeTitle): Video? = homeCopies[title.feed]?.get(title.entry.key)

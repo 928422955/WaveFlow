@@ -3,6 +3,16 @@ export interface Quality {
   bitrate:number
 }
 
+/** 菜单优先显示短码率，同分辨率舍入后重名时改用精确的 kbps 区分。 */
+export function qualityRate(entry:Quality,options:Quality[]=[]) {
+  const hundredths=Math.round(entry.bitrate/10_000)
+  if (entry.bitrate<1_000_000 || options.some(other=>other.resolution===entry.resolution &&
+      other.bitrate!==entry.bitrate && Math.round(other.bitrate/10_000)===hundredths)) {
+    return entry.bitrate/1000+' kbps'
+  }
+  return hundredths/100+' Mbps'
+}
+
 export interface QualitySample {
   cache:number
   buffering:boolean

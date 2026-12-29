@@ -49,6 +49,30 @@ it('近期记录常驻，三轮覆盖其余断点，重名版本仅查一次，�
   expect(progressBatch(records,'other',cursor).keys).toEqual(['video:other'])
 })
 
+it('当前季优先补查未在本机播放的选集，保留近期记录和轮转预算',()=>{
+  const season=Array.from({length:250},(_,index)=>({...movie,key:'video:episode'+index}))
+  const history=Array.from({length:36},(_,index)=>({...local,key:'video:film'+index}))
+  const visited=new Set<string>()
+  let cursor=0
+  for (let round=0;round<4;round++) {
+    const batch=progressBatch(history,'nas',cursor,false,season,season[230].key)
+    expect(batch.keys).toHaveLength(24)
+    expect(batch.keys[0]).toBe(season[230].key)
+    expect(batch.keys).toContain(history[11].key)
+    for (const key of batch.keys) {
+      visited.add(key)
+    }
+    cursor=batch.next
+  }
+  expect(history.every(entry=>visited.has(entry.key))).toBe(true)
+  const manual=progressBatch(history,'nas',0,true,season,season[230].key)
+  expect(manual.keys).toHaveLength(200)
+  expect(manual.keys[0]).toBe(season[230].key)
+  expect(manual.keys).toContain(history[35].key)
+  const mixed=[{...movie,folder:true},{...movie,key:'local'},movie,movie]
+  expect(progressBatch([], 'nas',0,false,mixed).keys).toEqual([movie.key])
+})
+
 it('不跨原片版本，不让旧记录或无时间的记录复活本机完播状态',()=>{
   expect(remoteWins(remote,local,'other')).toBe(false)
   expect(remoteWins({...remote,version:null},undefined,'other',true)).toBe(false)

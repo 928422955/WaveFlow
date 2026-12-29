@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -155,6 +156,7 @@ internal fun Home(
     source: MediaSource,
     openTitle: (HomeTitle) -> Unit,
     playTitle: (HomeTitle) -> Unit,
+    scroll: ShelfScroll,
 ) {
     val options = source.collection
     val hidden = options.hidden
@@ -168,6 +170,7 @@ internal fun Home(
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
     val remoteFavorites = catalogRows(source, LibraryGroup.FAVORITES)?.first.orEmpty()
     val catalog = source.catalog
+    val localOnly = source.offline || catalog.feeds.isEmpty()
     val history = remember(videos) { videos.filter { it.played > 0L && (it.position > 0 || it.finished) }.sortedByDescending { it.played }.take(12) }
     val activeShows = remember(videos) {
         videos.filter { it.position > 0 && it.episode != null }.sortedByDescending { it.played }.distinctBy { it.episode?.season }
@@ -181,7 +184,7 @@ internal fun Home(
     val hasRows = options.order.any { shelf ->
         shelf.name !in hidden && when (shelf) {
             Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || fallback.isNotEmpty() ||
-                (catalog.feeds.isEmpty() && videos.any { it.position == 0 })
+                (localOnly && videos.any { it.position == 0 })
             Shelf.HISTORY -> history.isNotEmpty()
             Shelf.UNFINISHED -> activeShows.isNotEmpty()
             Shelf.SETS -> catalog.collections.isNotEmpty()
@@ -193,7 +196,7 @@ internal fun Home(
     }
     if (!hasRows) {
         if (source.restoring || source.listingServers || catalog.feeds.any { it.loading }) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).aspectRatio(1.12f)
+            Box(Modifier.fillMaxWidth().padding(top = scroll.inset).padding(horizontal = 18.dp).aspectRatio(1.12f)
                 .clip(RoundedCornerShape(24.dp)).background(Panel))
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -202,8 +205,11 @@ internal fun Home(
         }
         return
     }
+    val state = rememberLazyListState()
+    scroll.Track(state)
     LazyColumn(
-        contentPadding = PaddingValues(bottom = 22.dp),
+        state = state,
+        contentPadding = PaddingValues(top = scroll.inset + 6.dp, bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         for (shelf in options.order) {
@@ -213,7 +219,7 @@ internal fun Home(
             when (shelf) {
                 Shelf.RESUME -> {
                     val local = featured.ifEmpty {
-                        if (!source.listingServers && catalog.feeds.isEmpty()) { videos.filter { it.position == 0 }.take(8) } else { emptyList() }
+                        if (!source.listingServers && localOnly) { videos.filter { it.position == 0 }.take(8) } else { emptyList() }
                     }
                     if (local.isNotEmpty()) {
                         item("local-feature") { LocalFeature(local, onPlay, show, quick) }
@@ -499,10 +505,10 @@ internal fun Filters(selected: LibraryGroup, change: (LibraryGroup) -> Unit) {
 @Composable
 internal fun PosterGrid(
     videos: List<Video>, show: (Video) -> Unit, quick: (Video) -> Unit,
-    remote: List<HomeTitle>, open: (HomeTitle) -> Unit, options: CollectionOptions, group: LibraryGroup,
+    remote: List<HomeTitle>, open: (HomeTitle) -> Unit, options: CollectionOptions, group: LibraryGroup, scroll: ShelfScroll,
 ) {
     val start = remember(group) {
-        val anchor = options.scrollAnchor(group)
+        val anchor = options.scrollAnchor(group) ?: return@remember 0
         val index = videos.indexOfFirst { it.uri.toString() == anchor }
         if (index >= 0) {
             index
@@ -512,6 +518,7 @@ internal fun PosterGrid(
         }
     }
     val state = rememberLazyGridState(initialFirstVisibleItemIndex = start)
+    scroll.Track(state)
     LaunchedEffect(state, group) {
         snapshotFlow { state.isScrollInProgress }.collect { moving ->
             if (!moving && state.layoutInfo.totalItemsCount > 0) {
@@ -523,7 +530,7 @@ internal fun PosterGrid(
         state = state,
         modifier = Modifier.testTag("library-posters").posterDensity(options),
         columns = GridCells.Fixed(options.columns),
-        contentPadding = PaddingValues(20.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 12.dp, bottom = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {

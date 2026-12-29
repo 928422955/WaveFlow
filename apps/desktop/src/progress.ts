@@ -1,22 +1,41 @@
 import { checkpoint, selectionFor, type Item, type RemoteProgress, type SavedTitle } from './domain'
 
-/** 最近 12 项每轮都查，其余记录轮转。手动刷新扩大到当前片架，不遍历服务器目录。 */
-export function progressBatch(records:SavedTitle[],id:string,cursor=0,manual=false) {
+/** 当前选集和邻集优先，保留最近 12 条历史；后台补查最多 24 项，手动最多 200 项。 */
+export function progressBatch(records:SavedTitle[],id:string,cursor=0,manual=false,season:Item[]=[],selected?:string) {
   const unique=new Set<string>()
+  const focus=Math.max(0,season.findIndex(item=>item.key===selected))
+  for (let offset=0;offset<Math.min(season.length,6);offset++) {
+    const item=season[(focus+offset)%season.length]
+    if (!item.folder && item.key.startsWith('video:')) {
+      unique.add(item.key)
+    }
+  }
+  const fixed=unique.size+12
   for (const entry of records) {
     if (entry.id===id && !entry.pinned && entry.key.startsWith('video:')) {
       unique.add(entry.key)
     }
   }
+  if (manual) {
+    for (const item of season) {
+      if (unique.size>=200) {
+        break
+      }
+      if (!item.folder && item.key.startsWith('video:')) {
+        unique.add(item.key)
+      }
+    }
+    return {keys:[...unique].slice(0,200),next:cursor}
+  }
   const keys=[...unique].slice(0,200)
   if (keys.length<=24) {
     return {keys,next:0}
   }
-  const older=keys.slice(12)
+  const older=keys.slice(fixed)
   const start=cursor%older.length
   const rotated=older.slice(start).concat(older.slice(0,start))
-  const next=(start+12)%older.length
-  return {keys:keys.slice(0,12).concat(manual?rotated:rotated.slice(0,12)),next}
+  const next=(start+24-fixed)%older.length
+  return {keys:keys.slice(0,fixed).concat(rotated.slice(0,24-fixed)),next}
 }
 
 /** 只在原片一致且远端更新时替换本地记录；无可靠时间时保留本机断点。 */

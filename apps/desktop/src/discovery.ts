@@ -1,6 +1,6 @@
 import type { Card } from './domain'
 import { fileKey, groupMovies } from './movieGroups'
-import type { MovieWork } from './movieLibrary'
+import type { MovieLookup, MovieWork } from './movieLibrary'
 
 /** 系列只认元数据中的合集名，不从片名、续集数字或年份猜测。 */
 export function filmSetName(item:Card) {
@@ -14,7 +14,7 @@ function releaseOrder(left:Card,right:Card) {
 }
 
 /** 同组多版本只算一部电影，封面保留原始来源和文件键。 */
-export function filmSets(items:Card[],id:string,works:Map<string,MovieWork>) {
+export function filmSets(items:Card[],id:string,works:MovieLookup) {
   const groups=new Map<string,Map<MovieWork|Card,Card>>()
   for (const item of items) {
     const name=filmSetName(item)
@@ -46,7 +46,7 @@ export function setMembers(items:Card[],name:string) {
 }
 
 /** 优先使用无冲突的作品编号；拆开的不同版本必须能独立移动。 */
-export function orderedFilms(items:Card[],name:string,id:string,works:Map<string,MovieWork>,raw?:string|null) {
+export function orderedFilms(items:Card[],name:string,id:string,works:MovieLookup,raw?:string|null) {
   const members=setMembers(items,name)
   const groups=groupMovies(members.map(item=>({id:item.sourceId??id,item,parent:'',series:null})))
   const identities=new Map<string,string>()
@@ -87,7 +87,7 @@ export function moveFilm(rows:{key:string}[],index:number,step:-1|1) {
 }
 
 /** 同系列优先，其次按重合类型数和评分选择；不以随机影片补空位。 */
-export function relatedFilms(selected:Card,items:Card[],id:string,works:Map<string,MovieWork>) {
+export function relatedFilms(selected:Card,items:Card[],id:string,works:MovieLookup) {
   const set=filmSetName(selected)
   const genres=new Set(selected.feature?.genres.filter(Boolean))
   if (selected.folder || selected.saved?.season || !set && !genres.size) {

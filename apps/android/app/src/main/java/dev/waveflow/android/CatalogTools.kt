@@ -68,12 +68,25 @@ internal enum class CatalogSort(val label: Int) {
     RELEASE(R.string.by_release), LENGTH(R.string.by_length)
 }
 
+/** 年份提取、标签解析和大小写转换只做一次；相同排序键沿用入库顺序。 */
+private inline fun <Item, Value : Comparable<Value>> List<Item>.byField(
+    descending: Boolean, field: (Item) -> Value?,
+): List<Item> {
+    val rows = mapTo(ArrayList(size)) { it to field(it) }
+    if (descending) {
+        rows.sortByDescending { it.second }
+    } else {
+        rows.sortBy { it.second }
+    }
+    return rows.map { it.first }
+}
+
 /** 按可用字段排序，缺少评分和时长的影片置后。 */
 internal fun List<Video>.localOrder(mode: CatalogSort): List<Video> = when (mode) {
     CatalogSort.ADDED -> sortedByDescending { it.added }
-    CatalogSort.TITLE -> sortedBy { it.title.lowercase() }
-    CatalogSort.RATING -> sortedByDescending { it.info.summary.substringAfter("★ ", "").substringBefore(" ").toDoubleOrNull() }
-    CatalogSort.RELEASE -> sortedByDescending { mediaYear(it.info.summary + " " + it.title) }
+    CatalogSort.TITLE -> byField(descending = false) { it.title.lowercase() }
+    CatalogSort.RATING -> byField(descending = true) { it.info.summary.substringAfter("★ ", "").substringBefore(" ").toDoubleOrNull() }
+    CatalogSort.RELEASE -> byField(descending = true) { mediaYear(it.info.summary + " " + it.title) }
     CatalogSort.LENGTH -> sortedByDescending { it.duration }
 }
 
@@ -93,9 +106,9 @@ internal fun MediaSource.merged(titles: List<HomeTitle>): List<HomeTitle> {
 /** 已合并的服务器候选只按作品展示字段排序。 */
 internal fun List<HomeTitle>.remoteOrder(mode: CatalogSort): List<HomeTitle> = when (mode) {
     CatalogSort.ADDED -> sortedByDescending { it.item.date }
-    CatalogSort.TITLE -> sortedBy { it.entry.name.lowercase() }
+    CatalogSort.TITLE -> byField(descending = false) { it.entry.name.lowercase() }
     CatalogSort.RATING -> sortedByDescending { it.entry.rating }
-    CatalogSort.RELEASE -> sortedByDescending { mediaYear(it.entry.detail) }
+    CatalogSort.RELEASE -> byField(descending = true) { mediaYear(it.entry.detail) }
     CatalogSort.LENGTH -> sortedByDescending { it.entry.minutes }
 }
 

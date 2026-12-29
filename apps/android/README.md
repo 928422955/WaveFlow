@@ -103,7 +103,7 @@ Android 14 及以上使用用户发起的数据传输任务，旧版使用 WorkM
 .\scripts\watch-android.ps1 -Once -Smoke
 ```
 
-第一条只增量编译、安装和启动模拟器版 Debug。第二条按需构建设备测试包，运行 20 项片库、筛选、下载入口、选轨与字幕用例。需提前放好一分钟的 `/sdcard/Download/WaveFlow-fixture.mp4` 样片；不切换网络、不检查更新、不使用真实账号。
+第一条只增量编译、安装和启动模拟器版 Debug。第二条按需构建设备测试包，运行 22 项片库、顶栏、断网提示、下载入口、选轨与字幕用例。需提前放好一分钟的 `/sdcard/Download/WaveFlow-fixture.mp4` 样片；不切换网络、不检查更新、不使用真实账号。
 
 默认工具目录是 `E:\Android`，可用 `-AndroidRoot` 指定其他目录。需有 `Sdk`（含 NDK 28.2.13676358）、`User`、`Avd`、`Gradle` 和 `NativeBuild\bin`，并已安装 JDK、Rust、x86_64 Android target 和 cargo-ndk。脚本使用已缓存的依赖离线构建；Gradle 用户缓存复用 `Gradle`，项目缓存、Kotlin、Rust target、构建临时目录和 APK 均写入 `WaveFlow\debug`。环境变量仅在脚本运行期间生效。
 
@@ -207,7 +207,7 @@ try {
 
 Debug 保留调试信息。Preview 和正式版启用 R8、资源裁剪和 Rust release 构建。用于还原崩溃堆栈的 `android-mapping-版本码` 仅保存在 Actions 构件中。
 
-PR 只做验证。main 构建的签名测试包只存 Actions 构件，不再单独发布。正式发版前同步桌面端 `tauri.conf.json` 版本、`CHANGELOG.md` 对应章节和 Android 三语 `preview-notes.json`。推送 `v主.次.补丁` 后，[统一发布工作流](../../.github/workflows/windows.yml) 调用 Android 工作流，双端通过后才创建同一个正式 Release，包含两个安装包、桌面签名、两份更新清单和 SHA256SUMS。每段为 0 到 999，不能有多余前导零；安卓正式版 versionCode = 1000000 + 主 × 1000000 + 次 × 1000 + 补丁。
+PR、main 分支推送和手动运行只做验证，不生成或签名 APK。正式发版前同步桌面端 `tauri.conf.json` 版本、`CHANGELOG.md` 对应章节和 Android 三语 `preview-notes.json`。推送新的 `v主.次.补丁` 标签后，[统一发布工作流](../../.github/workflows/windows.yml) 调用 Android 工作流，双端通过后才创建同一个正式 Release，包含两个安装包、桌面签名、两份更新清单和 SHA256SUMS。每段为 0 到 999，不能有多余前导零；安卓正式版 versionCode = 1000000 + 主 × 1000000 + 次 × 1000 + 补丁。
 
 签名沿用 Actions Secret `ANDROID_PREVIEW_SIGNING`。Windows 上的签名文件和受 DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`，不要重新初始化或改用调试签名。
 

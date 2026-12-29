@@ -752,15 +752,12 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 @Composable
 private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() -> Unit)?, captions: SubtitleSession, visible: Boolean = true) {
     var sound by remember(visible) { mutableStateOf(false) }
-    val primaryList = remember(visible, player) {
-        LazyListState(player.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0))
-    }
-    val audioList = remember(visible, player) {
-        LazyListState(player.audio.indexOfFirst { it.selected }.coerceAtLeast(0))
-    }
-    val secondaryList = remember(visible, player) {
-        val selected = player.subtitles.filterNot { it.selected }.indexOfFirst { it.id == player.secondaryId }
-        LazyListState(selected + 1)
+    val primaryIndex = remember(player.subtitles) { player.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0) }
+    val primaryList = remember(player) { LazyListState(primaryIndex) }
+    LaunchedEffect(visible, primaryIndex) {
+        if (!visible && (primaryList.firstVisibleItemIndex != primaryIndex || primaryList.firstVisibleItemScrollOffset != 0)) {
+            primaryList.requestScrollToItem(primaryIndex)
+        }
     }
     var secondary by remember(visible, player.subtitlesEnabled) { mutableStateOf(false) }
     val tracks = if (sound) {
@@ -835,9 +832,13 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             }
         }
         if (secondary) {
+            val alternatives = remember(tracks) { tracks.filterNot { it.selected } }
+            val secondaryList = remember(player) {
+                LazyListState(alternatives.indexOfFirst { it.id == player.secondaryId } + 1)
+            }
             LazyColumn(Modifier.heightIn(max = 312.dp), state = secondaryList) {
                 item { TrackRow(stringResource(R.string.no_secondary), "", player.secondaryId == null) { player.selectSecondary(null) } }
-                items(tracks.filterNot { it.selected }, key = { it.id }) { track ->
+                items(alternatives, key = { it.id }) { track ->
                     TrackRow(track.name.ifBlank { stringResource(R.string.track_number, track.id) },
                         track.codec, track.id == player.secondaryId) { player.selectSecondary(track.id) }
                 }
@@ -845,8 +846,12 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
             return@Column
         }
         val choices: @Composable () -> Unit = {
-            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp),
-                state = if (sound) { audioList } else { primaryList }) {
+            val list = if (sound) {
+                remember(player) { LazyListState(tracks.indexOfFirst { it.selected }.coerceAtLeast(0)) }
+            } else {
+                primaryList
+            }
+            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp), state = list) {
                 if (sound && tracks.isEmpty()) {
                     item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
                 }

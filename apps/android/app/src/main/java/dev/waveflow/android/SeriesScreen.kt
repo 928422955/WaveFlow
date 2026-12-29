@@ -22,12 +22,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +60,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -158,7 +163,10 @@ internal fun SeriesScreen(
     var focused by remember(folder) { mutableIntStateOf(current) }
     var expanded by rememberSaveable(show?.key) { mutableStateOf(false) }
     var hidden by rememberSaveable { mutableStateOf(false) }
-    val compact by remember(folder) { derivedStateOf { folder.listState.firstVisibleItemIndex > 0 } }
+    val glassHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 56.dp
+    val barHeight = with(LocalDensity.current) { glassHeight.roundToPx() }
+    val fadeDistance = with(LocalDensity.current) { 48.dp.toPx() }
+    val compact by remember(folder, barHeight) { derivedStateOf { folder.listState.heroBottom() <= barHeight } }
     val open: (SeriesPanel, Int) -> Unit = { target, index ->
         dismissNotice()
         focused = index
@@ -182,7 +190,9 @@ internal fun SeriesScreen(
     val target = panel
     val behind = if (target == null) { Modifier } else { Modifier.clearAndSetSemantics {} }
     Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail").then(behind)) {
-        LazyColumn(state = folder.listState, contentPadding = PaddingValues(bottom = 28.dp)) {
+        LazyColumn(Modifier.frostedTop(glassHeight) {
+            1f - (folder.listState.heroBottom() - barHeight) / fadeDistance
+        }, state = folder.listState, contentPadding = PaddingValues(bottom = 28.dp)) {
             item {
                 val artwork = listOfNotNull(entry, show, season).firstOrNull {
                     it.backdropTag.isNotBlank() || it.coverTag.isNotBlank()
@@ -315,7 +325,7 @@ internal fun SeriesScreen(
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().background(if (compact) { Ink } else { Color.Transparent }).statusBarsPadding()
+        Row(Modifier.fillMaxWidth().statusBarsPadding()
             .padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -340,6 +350,15 @@ internal fun SeriesScreen(
             close = { panel = null }, retain = { cached = sheet; panel = null },
             downloads = downloads, queued = queued, play = start)
     }
+}
+
+/** 用第一项的实际底边决定顶栏过渡，尚未完成测量时保持透明。 */
+private fun LazyListState.heroBottom(): Int {
+    val first = layoutInfo.visibleItemsInfo.firstOrNull() ?: return Int.MAX_VALUE
+    if (first.index > 0) {
+        return 0
+    }
+    return first.offset + first.size
 }
 
 /** 只在横幅滚出屏幕后淡入标题，避免首屏重复显示剧名。 */

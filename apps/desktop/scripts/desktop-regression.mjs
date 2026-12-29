@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root=new URL('../../../',import.meta.url)
 const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.toUpperCase().startsWith('WAVEFLOW_')))
-env.CARGO_TARGET_DIR=fileURLToPath(new URL('target/isolated',root))
+env.CARGO_TARGET_DIR=resolve(fileURLToPath(root),process.env.WAVEFLOW_TEST_TARGET_DIR || 'target/isolated')
 env.WAVEFLOW_TEST_PORT='1431'
 env.TAURI_CONFIG=JSON.stringify({build:{devUrl:'http://127.0.0.1:'+env.WAVEFLOW_TEST_PORT}})
 const smokeP0=[
@@ -28,6 +29,7 @@ const smokeP1=[
 ]
 const p0=[
   ...smokeP0,
+  ['long-playback',{WAVEFLOW_LONG_PLAYBACK:'1'}],
   ['quality',{WAVEFLOW_QUALITY:'1'}],
   ['quality-hd',{WAVEFLOW_QUALITY:'1',WAVEFLOW_QUALITY_HD:'1'}],
   ['fn-hls',{WAVEFLOW_QUALITY:'1',WAVEFLOW_FN_HLS:'1'}],

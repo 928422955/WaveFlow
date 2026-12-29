@@ -5,7 +5,6 @@ use crate::{
     player::Snapshot,
     sources::{Kind, Source, Version, identifier},
 };
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
@@ -442,8 +441,7 @@ async fn create(
     {
         return Err("qualityRejected".into());
     }
-    let base = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
-    hls::serve(base, session, quality.clone(), seconds).await
+    hls::serve(source, secret, session, quality.clone(), seconds).await
 }
 
 /// 复用已有转码会话并刷新本地清单，避免旧缓存和新档位共用分片地址。
@@ -465,7 +463,6 @@ pub async fn change(
     if !available.contains(quality) {
         return Err("qualityUnavailable".into());
     }
-    let base = Url::parse(&source.endpoint).map_err(|_| "invalid")?;
     match reset(source, secret, &session.link, quality, seconds).await {
         Ok(()) => {}
         Err(error) if error == "missing" => {
@@ -483,7 +480,7 @@ pub async fn change(
         }
         Err(error) => return Err(error),
     }
-    match hls::serve(base, session.clone(), quality.clone(), seconds).await {
+    match hls::serve(source, secret, session.clone(), quality.clone(), seconds).await {
         Ok(stream) => Ok(stream),
         Err(error) => {
             reset(source, secret, &session.link, &current.quality, seconds)
@@ -512,9 +509,10 @@ async fn reset(
         }),
     )
     .await?;
-    if reply["updateM3u8"] != true {
+    if reply["result"] != "succ" {
         return Err("qualityRejected".into());
     }
+    tokio::time::sleep(Duration::from_millis(350)).await;
     Ok(())
 }
 
