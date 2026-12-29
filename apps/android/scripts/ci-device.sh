@@ -4,6 +4,17 @@ set -euo pipefail
 cd "$RUNNER_TEMP/device"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_SERIAL=emulator-5554
+export JAVA_HOME="$JAVA_HOME_17_X64"
+export ANDROID_USER_HOME="$RUNNER_TEMP/waveflow-android"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+"$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n WaveFlowCI \
+  -k 'system-images;android-37.0;google_apis;x86_64' -d pixel_6 -p "$ANDROID_AVD_HOME/WaveFlowCI.avd" <<< no
+test -s "$ANDROID_AVD_HOME/WaveFlowCI.avd/config.ini"
+if [[ ! -s "$ANDROID_AVD_HOME/WaveFlowCI.ini" ]]; then
+  printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-37.0\n' "$ANDROID_AVD_HOME/WaveFlowCI.avd" > "$ANDROID_AVD_HOME/WaveFlowCI.ini"
+fi
+"$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx WaveFlowCI
 adb start-server
 "$ANDROID_HOME/emulator/emulator" -avd WaveFlowCI -port 5554 -no-window -no-boot-anim \
   -no-audio -no-snapshot -gpu swiftshader -accel on -cores 2 -memory 3072 > emulator.log 2>&1 &

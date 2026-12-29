@@ -147,7 +147,6 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           image='system-images;android-37.0;google_apis;x86_64'
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" platform-tools emulator "$image"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n WaveFlowCI -k "$image" -d pixel_6 <<< no
       - name: Run library, playback and subtitle checks
         run: bash apps/android/scripts/ci-device.sh
 
