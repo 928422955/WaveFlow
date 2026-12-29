@@ -85,7 +85,8 @@ class PlayerLayoutTest {
             screen.runOnIdle {
                 assertEquals(player.subtitles.single { it.name.contains("Chinese") }.id, player.secondaryId)
                 assertTrue(player.subtitles.single { it.selected }.name.contains("English"))
-                player.adjustSecondary(size = 120)
+                player.adjustSecondary(size = 120, position = 76)
+                assertEquals(76, player.secondaryPosition)
                 assertEquals(120, player.secondarySize)
                 assertEquals(100, player.subtitleSize)
                 player.toggleSubtitles()
@@ -114,7 +115,7 @@ class PlayerLayoutTest {
             assertTrue(!player.paused && player.ready)
         } finally {
             screen.runOnUiThread {
-                player.adjustSecondary(90, 100)
+                player.adjustSecondary(90, 76)
                 player.close()
                 host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 host.finish()

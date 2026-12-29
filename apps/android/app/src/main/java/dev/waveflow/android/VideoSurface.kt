@@ -62,8 +62,9 @@ internal fun borderZoom(pixels: IntArray, width: Int, height: Int, aspect: Float
     if (light.count { it > across / 7 } < depth / 4) {
         return null
     }
-    val first = light.indexOfFirst { it > across / 24 }
-    val last = depth - 1 - light.indexOfLast { it > across / 24 }
+    val threshold = if (horizontal) { across / 5 } else { across / 12 }
+    val first = light.indexOfFirst { it > threshold }
+    val last = depth - 1 - light.indexOfLast { it > threshold }
     val bars = min(first, last)
     if (abs(first - last) > 2 || bars !in 3..depth / 4) {
         return null

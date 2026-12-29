@@ -39,7 +39,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
         Text(stringResource(R.string.caption_tune), Modifier.weight(1f), color = Color.White, fontWeight = FontWeight.SemiBold)
         TextButton(onClick = {
             if (secondary) {
-                player.adjustSecondary(90, 100)
+                player.adjustSecondary(90, 76)
                 return@TextButton
             }
             if (bitmap) {
@@ -60,7 +60,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
                 }
             }
             val position = player.secondaryPosition
-            Adjustment(stringResource(R.string.caption_position), "$position%", position, 60..140, 2) {
+            Adjustment(stringResource(R.string.caption_position), "$position%", position, 60..100, 2) {
                 player.adjustSecondary(position = it)
             }
             return@Column

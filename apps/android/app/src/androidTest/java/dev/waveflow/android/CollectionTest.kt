@@ -39,6 +39,10 @@ class CollectionTest {
         pixels.fill(-1, 128 * 10, 128 * 70)
         val zoom = requireNotNull(borderZoom(pixels, 128, 80, 1.78f, 2.2f))
         assertTrue(zoom in 1.2f..1.24f)
+        for (line in 72..75) {
+            pixels.fill(-1, 128 * line + 14, 128 * line + 114)
+        }
+        assertEquals(zoom, borderZoom(pixels, 128, 80, 1.78f, 2.2f))
         pixels.fill(-1, 0, 128 * 10)
         assertEquals(null, borderZoom(pixels, 128, 80, 1.78f, 2.2f))
     }

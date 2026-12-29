@@ -70,7 +70,7 @@ internal class LocalPlayer(
         private set
     var secondarySize by mutableIntStateOf(history.getInt("second-size", 90))
         private set
-    var secondaryPosition by mutableIntStateOf(history.getInt("second-position", 100))
+    var secondaryPosition by mutableIntStateOf(history.getInt("second-position", 76).coerceIn(60, 100))
         private set
     val online get() = stream != null
     val origin get() = stream?.origin
@@ -141,7 +141,6 @@ internal class LocalPlayer(
         engine.setOptionString("sub-auto", "no")
         engine.setOptionString("sub-use-margins", "no")
         engine.setOptionString("sub-scale-with-window", "no")
-        engine.setOptionString("sub-font-size", "82")
         engine.setOptionString("sub-scale", (subtitleSize / 100.0).toString())
         engine.setOptionString("sub-pos", (100 - subtitleRaise).toString())
         engine.setOptionString("secondary-sub-scale", (secondarySize / 100.0).toString())
@@ -220,6 +219,7 @@ internal class LocalPlayer(
             }
             outputSize = size
             engine.setPropertyString("android-surface-size", size)
+            engine.setPropertyString("sub-font-size", if (width < height) { "82" } else { "60" })
             if (!started) {
                 started = true
                 if (!paused && !playbackAudio.acquire()) {
@@ -503,7 +503,7 @@ internal class LocalPlayer(
             return
         }
         engine.setPropertyDouble("secondary-sub-scale", size.coerceIn(60, 180) / 100.0)
-        engine.setPropertyDouble("secondary-sub-pos", position.coerceIn(60, 140).toDouble())
+        engine.setPropertyDouble("secondary-sub-pos", position.coerceIn(60, 100).toDouble())
         secondarySize = engine.getPropertyDouble("secondary-sub-scale")?.let { (it * 100).roundToInt() } ?: secondarySize
         secondaryPosition = engine.getPropertyDouble("secondary-sub-pos")?.roundToInt() ?: secondaryPosition
         history.edit {
