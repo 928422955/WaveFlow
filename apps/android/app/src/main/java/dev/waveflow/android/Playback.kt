@@ -126,6 +126,7 @@ internal fun Playback(
         controls.interaction++
         Unit
     }
+    MatchStreamingCaption(player, title, episode, initialTracks || visitedTracks)
     val captions = rememberSubtitleSession(player, title, episode, close)
     val dismiss = {
         captions.leave()
@@ -741,7 +742,7 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                     val label = if (kind) { R.string.audio } else { R.string.subtitles }
                     val selected = sound == kind
                     val tint by animateColorAsState(if (selected) { Color.White } else { Muted }, label = "trackTab")
-                    val underline by animateDpAsState(if (selected) { 22.dp } else { 0.dp }, tween(160), label = "trackUnderline")
+                    val underline by animateFloatAsState(if (selected) { 1f } else { 0f }, tween(160), label = "trackUnderline")
                     Box(Modifier.height(48.dp).clip(RoundedCornerShape(10.dp)).selectable(selected, role = Role.Tab) {
                         if (!selected) {
                             captions.leave()
@@ -749,7 +750,8 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, dismiss: (() ->
                         }
                     }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                         Text(stringResource(label), color = tint, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                        Box(Modifier.align(Alignment.BottomCenter).width(underline).height(3.dp).background(Orange, CircleShape))
+                        Box(Modifier.align(Alignment.BottomCenter).width(22.dp).height(3.dp)
+                            .graphicsLayer { scaleX = underline }.background(Orange, CircleShape))
                     }
                 }
             }

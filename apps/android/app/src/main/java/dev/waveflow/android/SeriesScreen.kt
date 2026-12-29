@@ -1,6 +1,5 @@
 package dev.waveflow.android
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -164,7 +163,6 @@ internal fun SeriesScreen(
             }
         }
     }
-    BackHandler(onBack = back)
     val target = panel
     val behind = if (target == null) { Modifier } else { Modifier.clearAndSetSemantics {} }
     Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail").then(behind)) {
@@ -315,12 +313,32 @@ private fun CollapsedSeriesTitle(title: String, compact: Boolean) {
     }
 }
 
+/** 剧集首屏直接显示已知剧名和海报，加载失败在原位重试。 */
+@Composable
+internal fun OpeningSeries(source: MediaSource, title: HomeTitle, back: () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Ink)) {
+        Column {
+            SeriesHero(source, title.entry, title.entry.name, title.entry.info().summary, 0, title)
+            if (source.loading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp))
+            } else {
+                TextButton(onClick = { source.openTitle(title) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text(stringResource(R.string.retry))
+                }
+            }
+        }
+        Box(Modifier.statusBarsPadding().padding(horizontal = 10.dp, vertical = 4.dp)) {
+            RoundIcon(R.drawable.ic_back, R.string.back, click = back)
+        }
+    }
+}
+
 /** 海报和横幅使用服务端图片，缺图时保留标题和真实元数据。 */
 @Composable
-private fun SeriesHero(source: MediaSource, artwork: LibraryEntry?, title: String, summary: String, count: Int) {
-    val image by produceState<ImageBitmap?>(null, artwork?.key, artwork?.backdropTag, artwork?.coverTag) {
-        value = artwork?.let { source.poster(it, wide = true)?.asImageBitmap() }
-    }
+private fun SeriesHero(
+    source: MediaSource, artwork: LibraryEntry?, title: String, summary: String, count: Int, pending: HomeTitle? = null,
+) {
+    val image = heroImage(source, artwork, pending)
     val alpha by animateFloatAsState(if (image == null) { 0f } else { 1f }, tween(250), label = "series-art")
     val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heightIn(max = 360.dp).aspectRatio(1.25f) }
     Box(Modifier.fillMaxWidth().then(size).background(Panel)) {

@@ -1,6 +1,9 @@
 package dev.waveflow.android
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +30,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +49,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.waveflow_mobile.LibraryEntry
+
+/** 首帧复用同账号的缩略图，后台补横图，失败时不清空原图。 */
+@Composable
+internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeTitle?): ImageBitmap? {
+    if (entry == null) {
+        return null
+    }
+    val first = remember(entry.key) { source.previewArt(entry, pending)?.asImageBitmap() }
+    val image by produceState(first, entry.key, entry.coverTag, entry.backdropTag, pending == null) {
+        val art = if (pending != null) { pending.feed.poster(entry, true) } else { source.poster(entry, true) }
+        if (art != null) {
+            value = art.asImageBitmap()
+        }
+    }
+    return image
+}
 
 /** 首页只拉取可见条目的图片，图片按服务器账号隔离。 */
 @Composable
@@ -127,7 +149,11 @@ private fun FeaturedTitles(
 /** 片架和搜索结果点击直达对应来源的详情，不依赖当前浏览器目录。 */
 @Composable
 internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) -> Unit) {
-    Column(modifier.clickable { open(title) }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+    val touches = remember { MutableInteractionSource() }
+    val pressed by touches.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) { 0.95f } else { 1f }, label = "online-press")
+    Column(modifier.graphicsLayer { scaleX = scale; scaleY = scale }
+        .clickable(interactionSource = touches, indication = null) { open(title) }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Box {
             HomeImage(title, Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp)))
             if (title.item.progress > 0) {

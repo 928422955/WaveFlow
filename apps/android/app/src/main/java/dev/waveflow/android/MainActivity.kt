@@ -358,7 +358,10 @@ class MainActivity : ComponentActivity() {
     /** 应用不可见时不继续播放声音。 */
     override fun onStop() {
         cancelStart()
-        player?.pause()
+        player?.let { current ->
+            current.pause()
+            app.refreshPlayback(current.uri)
+        }
         super.onStop()
     }
 

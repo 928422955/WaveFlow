@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
+import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.MediaException
 import uniffi.waveflow_mobile.MediaLibrary
 
@@ -27,6 +28,14 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
     private val images = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         /** 按真实像素占用淘汰，限制在大目录内滚动时的内存。 */
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+
+    /** 详情首帧只查内存，优先横图，没有时沿用刚点击的海报。 */
+    fun peek(owner: String, entry: LibraryEntry): Bitmap? {
+        if (entry.backdropTag.isNotBlank()) {
+            images.get(downloadId(owner, entry.key, "wide:${entry.backdropTag}"))?.let { return it }
+        }
+        return images.get(downloadId(owner, entry.key, entry.coverTag))
     }
 
     val allocatedBytes get() = images.size().toLong()

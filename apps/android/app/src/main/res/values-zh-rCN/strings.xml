@@ -260,4 +260,9 @@
     <string name="series_no_tracks">媒体库未提供轨道信息</string>
     <string name="series_hide">隐藏未看集剧情</string>
     <string name="play_and_choose_tracks">播放并选择字幕与音轨</string>
+    <string name="caption_system">跟随系统</string>
+    <string name="caption_preference">字幕偏好</string>
+    <string name="caption_automatic">自动查找字幕</string>
+    <string name="caption_privacy">在线播放缺少首选字幕时，用片名向迅雷搜索。</string>
+    <string name="sync_automatic">自动同步观看进度</string>
 </resources>

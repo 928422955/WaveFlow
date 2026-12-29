@@ -78,6 +78,7 @@ internal fun SettingsScreen(source: MediaSource, connect: () -> Unit, downloads:
                 SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
             }
         }
+        item { PlaybackSettings() }
         if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
             item {
                 Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {

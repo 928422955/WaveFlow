@@ -58,6 +58,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +97,10 @@ private enum class Tab(@StringRes val label: Int, @DrawableRes val icon: Int) {
 }
 
 private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS }
+
+private data class LibraryRoute(val page: Page, val browser: BrowserFrame? = null) {
+    val detail get() = page == Page.DETAIL || browser?.detail == true
+}
 
 internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val icon: Int) {
     ALL(R.string.local_files, R.drawable.ic_clapperboard),
@@ -161,6 +166,16 @@ internal fun LibraryScreen(
         detail != null -> Page.DETAIL
         else -> Page.LIBRARY
     }
+    val route = if (page == Page.BROWSE) {
+        LibraryRoute(page, BrowserFrame(source.folder, source.editions, source.openingTitle))
+    } else {
+        LibraryRoute(page)
+    }
+    val exitBrowser = {
+        reconnecting = false
+        browsing = false
+    }
+    BackHandler(enabled = page == Page.BROWSE) { source.back(exitBrowser) }
     val addMedia = {
         if (source.offline) {
             onAdd()
@@ -233,34 +248,32 @@ internal fun LibraryScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
     ) {
         AnimatedContent(
-            targetState = page,
+            targetState = route,
+            contentKey = { it.page to it.detail },
             transitionSpec = {
                 when {
-                    initialState == Page.DOWNLOADS || (initialState == Page.STORAGE && targetState == Page.LIBRARY) ->
+                    targetState.detail ->
+                        (fadeIn(tween(165)) + scaleIn(tween(235), initialScale = 0.965f))
+                            .togetherWith(fadeOut(tween(150)))
+                    initialState.detail ->
+                        fadeIn(tween(175)).togetherWith(fadeOut(tween(155)) + scaleOut(tween(190), targetScale = 0.965f))
+                    initialState.page == Page.DOWNLOADS || targetState.page == Page.LIBRARY ->
                         (fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 8 })
                             .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 4 })
-                    targetState == Page.DETAIL || (targetState == Page.BROWSE && source.openingTitle?.entry?.folder == false) ->
-                        (fadeIn(tween(190)) + scaleIn(tween(270), initialScale = 0.93f))
-                            .togetherWith(fadeOut(tween(130)) + scaleOut(tween(220), targetScale = 1.04f))
-                    targetState == Page.LIBRARY ->
-                        (fadeIn(tween(200)) + scaleIn(tween(240), initialScale = 1.03f))
-                            .togetherWith(fadeOut(tween(150)) + slideOutHorizontally(tween(220)) { it / 6 })
                     else -> (fadeIn(tween(180)) + slideInHorizontally(tween(250)) { it / 5 })
                         .togetherWith(fadeOut(tween(120)))
                 }
             },
             label = "library-page",
         ) { destination ->
-            when (destination) {
+            when (destination.page) {
                 Page.DOWNLOADS -> DownloadsScreen(source, copies, opening, failed, { choosing = true }, onPlay) {
                     downloads = false
                 }
                 Page.STORAGE -> StorageScreen(source, copies, !opening, openDownloads) { storage = false }
-                Page.BROWSE -> pages.SaveableStateProvider(Page.BROWSE.name) {
-                    MediaSourceScreen(source, {
-                        reconnecting = false
-                        browsing = false
-                    }, openDownloads, queued, playVideo, onStream) { snack.currentSnackbarData?.dismiss() }
+                Page.BROWSE -> pages.SaveableStateProvider("browser:${destination.detail}") {
+                    MediaSourceScreen(source, requireNotNull(destination.browser), exitBrowser,
+                        openDownloads, queued, playVideo, onStream) { snack.currentSnackbarData?.dismiss() }
                 }
                 Page.DETAIL -> {
                     val entering = remember { detail }
@@ -298,8 +311,8 @@ internal fun LibraryScreen(
                     Box(Modifier.weight(1f)) {
                         AnimatedContent(tab, transitionSpec = {
                             val direction = targetState.ordinal.compareTo(initialState.ordinal)
-                            (fadeIn(tween(180)) + slideInHorizontally(tween(225)) { direction * it / 10 })
-                                .togetherWith(fadeOut(tween(120)) + slideOutHorizontally(tween(155)) { -direction * it / 14 })
+                            (fadeIn(tween(155)) + slideInHorizontally(tween(185)) { direction * it / 18 })
+                                .togetherWith(fadeOut(tween(95)))
                         }, label = "library-section") { section ->
                             pages.SaveableStateProvider(section.name) {
                                 Column(Modifier.fillMaxSize()) {
@@ -323,19 +336,23 @@ internal fun LibraryScreen(
                                                 val matches = videos.filter(group::includes)
                                                 if (byName) { matches.sortedBy { it.title.lowercase() } } else { matches }
                                             }
-                                            val remote = when (group) {
-                                                LibraryGroup.ALL -> (source.catalog.section("Movie") + source.catalog.section("Series"))
-                                                    .filter { source.homeCopy(it) == null }
-                                                LibraryGroup.FAVORITES -> source.catalog.feeds.flatMap {
-                                                    it.sections["Series"].orEmpty() + it.sections["Movie"].orEmpty()
+                                            val titles by remember(source, group, byName) {
+                                                derivedStateOf {
+                                                    val remote = when (group) {
+                                                        LibraryGroup.ALL -> (source.catalog.section("Movie") + source.catalog.section("Series"))
+                                                            .filter { source.homeCopy(it) == null }
+                                                        LibraryGroup.FAVORITES -> source.catalog.feeds.flatMap {
+                                                            it.sections["Series"].orEmpty() + it.sections["Movie"].orEmpty()
+                                                        }
+                                                            .filter { source.favoriteTitle(it.entry.key, it.feed.id) }
+                                                        else -> emptyList()
+                                                    }
+                                                    if (byName) {
+                                                        remote.sortedBy { it.entry.name.lowercase() }
+                                                    } else {
+                                                        remote.sortedByDescending { it.item.date }
+                                                    }
                                                 }
-                                                    .filter { source.favoriteTitle(it.entry.key, it.feed.id) }
-                                                else -> emptyList()
-                                            }
-                                            val titles = if (byName) {
-                                                remote.sortedBy { it.entry.name.lowercase() }
-                                            } else {
-                                                remote.sortedByDescending { it.item.date }
                                             }
                                             when {
                                                 videos.isEmpty() && source.catalog.feeds.isEmpty() -> EmptyCollection(group.icon, R.string.start_here, R.string.source_add, addMedia)

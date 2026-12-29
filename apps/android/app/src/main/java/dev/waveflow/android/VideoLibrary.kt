@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.LocalWatch
+import uniffi.waveflow_mobile.Original
 
 internal data class PendingWatch(val uri: Uri, val revision: Long, val watch: LocalWatch?)
 internal data class CopyKey(val id: String, val item: String, val version: String)
@@ -58,6 +59,61 @@ internal class VideoLibrary(context: Context) {
     /** 保存同一账号最后解析的版本键，在线断点仍只读播放器实际写入的记录。 */
     fun noteVersion(owner: String, item: String, version: String) {
         history.edit { putString(downloadId(owner, item, "last-version"), version) }
+    }
+
+    /** 仅消费新获取的同版本快照。待提交、手动模式下的旧断点和没有基线的原片不被远端覆盖。 */
+    @Synchronized
+    fun acceptProgress(owner: String, item: String, version: Original, finished: Boolean): Uri? {
+        val baseline = version.baseline ?: return null
+        val uri = copyUri(downloadId(owner, item, version.id))
+        val key = uri.toString()
+        if (!history.contains(key) || history.getLong("revision:$uri", 0) != history.getLong("synced:$uri", 0) ||
+            !history.contains("baseline:$uri") || history.getString("baseline:$uri", null) == baseline ||
+            (version.resumeAt == 0 && !finished)
+        ) {
+            return null
+        }
+        history.edit {
+            putString("baseline:$uri", baseline)
+            putInt(key, version.resumeAt)
+            putBoolean("finished:$uri", finished)
+        }
+        return uri
+    }
+
+    /** 同一原片共用一份修订号；只有认证的媒体原片才登记在线队列，不保存播放地址。 */
+    @Synchronized
+    fun recordProgress(uri: Uri, position: Int, duration: Int, finished: Boolean, origin: PlaybackOrigin?, online: Boolean) {
+        val key = uri.toString()
+        if (history.getInt(key, -1) == position && history.getBoolean("finished:$uri", false) == finished) {
+            return
+        }
+        history.edit {
+            putInt(key, position)
+            if (uri.scheme != "file" || duration <= 0) {
+                return@edit
+            }
+            putInt("duration:$uri", duration)
+            putBoolean("finished:$uri", finished)
+            val revision = history.getLong("revision:$uri", 0)
+            if (online) {
+                val stream = origin ?: return@edit
+                val version = stream.version
+                if (version.baseline == null || uri != copyUri(downloadId(stream.owner, stream.entry.key, version.id))) {
+                    return@edit
+                }
+                if (revision == 0L && !history.contains("baseline:$uri")) {
+                    putString("item:$uri", stream.entry.key)
+                    putString("version:$uri", version.id)
+                    putString("baseline:$uri", version.baseline)
+                }
+                val streams = history.getStringSet("stream-queue", null).orEmpty()
+                if (key !in streams) {
+                    putStringSet("stream-queue", streams + key)
+                }
+            }
+            putLong("revision:$uri", revision + 1)
+        }
     }
 
     /** 本机实际观看记录优先于服务器快照；未播放过的副本不覆盖在线断点。 */
@@ -222,7 +278,9 @@ internal class VideoLibrary(context: Context) {
                 if (task != null) {
                     putString("item:$key", task.item)
                     putString("version:$key", task.version.id)
-                    putString("baseline:$key", task.version.baseline)
+                    if (!history.contains("baseline:$key")) {
+                        putString("baseline:$key", task.version.baseline)
+                    }
                     if (!history.contains(key) && task.version.resumeAt > 0) {
                         putInt(key, task.version.resumeAt)
                     }
@@ -243,7 +301,11 @@ internal class VideoLibrary(context: Context) {
         if (!video.downloaded) {
             return null
         }
-        val uri = video.uri
+        return verifiedKey(video.uri, owner)
+    }
+
+    /** 重新派生私有路径，不能凭同名、同条目号或最后登录账号认领记录。 */
+    private fun verifiedKey(uri: Uri, owner: String): CopyKey? {
         val item = history.getString("item:$uri", null) ?: return null
         val version = history.getString("version:$uri", null) ?: return null
         val id = downloadId(owner, item, version)
@@ -254,19 +316,24 @@ internal class VideoLibrary(context: Context) {
     }
 
     /** 只从本机读取同账号、同版本的未同步记录；没有快照的条目不构造写回请求。 */
-    fun pending(videos: List<Video>, owner: String): List<PendingWatch> = videos.mapNotNull { video ->
-        val uri = video.uri
-        val revision = history.getLong("revision:$uri", 0)
-        if (!video.downloaded || revision <= history.getLong("synced:$uri", 0)) {
-            return@mapNotNull null
-        }
-        val key = copyKey(video, owner) ?: return@mapNotNull null
-        val watch = history.getString("baseline:$uri", null)?.let { before ->
-            val finished = history.getBoolean("finished:$uri", false)
-            val position = if (finished) { video.duration } else { video.position }
-            LocalWatch(key.item, key.version, before, position, video.duration, finished)
-        }
-        PendingWatch(uri, revision, watch)
+    @Synchronized
+    fun pending(videos: List<Video>, owner: String): List<PendingWatch> {
+        val streams = history.getStringSet("stream-queue", null).orEmpty()
+        val copies = videos.asSequence().filter { it.downloaded }.map { it.uri }
+        return (copies + streams.asSequence().map { it.toUri() }).distinct().mapNotNull { uri ->
+            val revision = history.getLong("revision:$uri", 0)
+            if (revision <= history.getLong("synced:$uri", 0)) {
+                return@mapNotNull null
+            }
+            val key = verifiedKey(uri, owner) ?: return@mapNotNull null
+            val watch = history.getString("baseline:$uri", null)?.let { before ->
+                val finished = history.getBoolean("finished:$uri", false)
+                val duration = history.getInt("duration:$uri", 0)
+                val position = if (finished) { duration } else { history.getInt(uri.toString(), 0) }
+                LocalWatch(key.item, key.version, before, position, duration, finished)
+            }
+            PendingWatch(uri, revision, watch)
+        }.toList()
     }
 
     /** 仅确认提交时的修订号，回读期间产生的新断点仍然待同步。 */
@@ -279,6 +346,10 @@ internal class VideoLibrary(context: Context) {
         history.edit {
             putString("baseline:$uri", baseline)
             putLong("synced:$uri", pending.revision)
+            if (history.getLong("revision:$uri", 0) == pending.revision) {
+                val streams = history.getStringSet("stream-queue", null).orEmpty()
+                putStringSet("stream-queue", streams - uri.toString())
+            }
         }
     }
 
@@ -369,6 +440,7 @@ internal class VideoLibrary(context: Context) {
         val keys = history.getStringSet("videos", emptySet()).orEmpty()
         history.edit {
             putStringSet("videos", keys - key)
+            putStringSet("stream-queue", history.getStringSet("stream-queue", null).orEmpty() - key)
             putEpisode(key, null)
             putInfo(key, null)
             if (!downloaded) {

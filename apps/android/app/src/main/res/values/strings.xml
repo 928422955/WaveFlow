@@ -145,7 +145,7 @@
     <string name="http_address">Video URL</string>
     <string name="brand_name">WaveFlow</string>
     <string name="quick_actions">Quick actions</string>
-    <string name="update_check">Check for updates</string>
+    <string name="update_check">App updates</string>
     <string name="update_checking">Checking…</string>
     <string name="update_ready">Install update</string>
     <string name="update_latest">Up to date</string>
@@ -262,4 +262,9 @@
     <string name="series_no_tracks">No track details available</string>
     <string name="series_hide">Hide unwatched episode summaries</string>
     <string name="play_and_choose_tracks">Play and choose tracks</string>
+    <string name="caption_system">System</string>
+    <string name="caption_preference">Subtitles</string>
+    <string name="caption_automatic">Find missing subtitles</string>
+    <string name="caption_privacy">Search Xunlei by title when streaming.</string>
+    <string name="sync_automatic">Sync watch progress</string>
 </resources>

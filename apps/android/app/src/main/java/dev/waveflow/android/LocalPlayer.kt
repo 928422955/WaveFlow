@@ -89,6 +89,12 @@ internal class LocalPlayer(
         private set
     private var onlineTrack: Int? = null
     private var trackCount = 0
+    private val app = context.applicationContext as WaveFlowApp
+    val preferredLanguage = app.preferences.language
+        .preferred(context.resources.configuration.locales[0])
+    var captionLookupStarted = false
+    val canMatchCaption get() = !closed && !closing && ready && !failed && !completed &&
+        !history.contains("sid:$uri") && subtitles.preferredCaption(preferredLanguage) == null
     val subtitlesEnabled get() = subtitles.any { it.selected }
     var subtitleSize by mutableIntStateOf(history.getInt("subtitle-size", 100).coerceIn(60, 180))
         private set
@@ -282,7 +288,7 @@ internal class LocalPlayer(
     }
 
     /** 外部文本已校验并写入私有目录后才交给播放器，回读新轨道确认选中。 */
-    fun applyCaption(file: File, label: String): Boolean {
+    fun applyCaption(file: File, label: String, automatic: Boolean = false): Boolean {
         if (closed || closing || !loaded) {
             return false
         }
@@ -299,8 +305,10 @@ internal class LocalPlayer(
         adjustSubtitles(offset = 0)
         history.edit {
             putString("online-label:$uri", label)
-            putString("sid:$uri", "online")
-            putString("last-sid:$uri", "online")
+            if (!automatic) {
+                putString("sid:$uri", "online")
+                putString("last-sid:$uri", "online")
+            }
         }
         return true
     }
@@ -405,14 +413,16 @@ internal class LocalPlayer(
         val sound = history.getString("aid:$uri", null)
         val text = history.getString("sid:$uri", null)
         refreshTracks()
-        if (sound == null && text == null) {
-            return
-        }
         audio.singleOrNull { it.identity == sound }?.let {
             engine.setPropertyString("aid", it.id.toString())
             refreshSelection(true)
         }
         if (text == null) {
+            val track = subtitles.preferredCaption(preferredLanguage) ?: return
+            if (!track.selected) {
+                engine.setPropertyString("sid", track.id.toString())
+                refreshSelection(false)
+            }
             return
         }
         when (text) {
@@ -490,7 +500,7 @@ internal class LocalPlayer(
                 restoreTracks()
                 return@post
             }
-            if (!loaded || (pendingSeek != null && engine.getPropertyBoolean("seeking") == true)) {
+            if (!loaded || (pendingSeek != null && (interrupted || engine.getPropertyBoolean("seeking") == true))) {
                 return@post
             }
             main.removeCallbacks(seekTimeout)
@@ -615,14 +625,14 @@ internal class LocalPlayer(
         }
     }
 
-    /** 重启通知晚到时以解码器当前时钟为准；旧帧事件和仍在跳转的位置都不能写入历史。 */
+    /** 断流时内核也可能回显跳转目标，必须等时钟实际走过该秒才确认缓存内的跳转。 */
     private fun confirmPendingPosition(): Boolean {
         val target = pendingSeek ?: return false
         if (!loaded || closed || engine.getPropertyBoolean("seeking") != false) {
             return false
         }
         val actual = engine.getPropertyInt("time-pos") ?: return false
-        if (actual < 0 || abs(actual - target) > 1) {
+        if (actual < 0 || abs(actual - target) > 1 || (interrupted && actual <= target)) {
             return false
         }
         main.removeCallbacks(seekTimeout)
@@ -668,19 +678,7 @@ internal class LocalPlayer(
 
     /** 时钟与待同步修订号一起保存，本机文档永不加入远端队列。 */
     private fun record(position: Int, finished: Boolean) {
-        val key = uri.toString()
-        if (history.getInt(key, -1) == position && history.getBoolean("finished:$uri", false) == finished) {
-            return
-        }
-        history.edit {
-            putInt(key, position)
-            if (uri.scheme == "file" && duration > 0) {
-                putBoolean("finished:$uri", finished)
-                if (!online) {
-                    putLong("revision:$uri", history.getLong("revision:$uri", 0) + 1)
-                }
-            }
-        }
+        app.library.recordProgress(uri, position, duration, finished, origin, online)
     }
 
     /** 退到后台时暂停并保存断点，回到前台由用户手动继续。 */
@@ -722,6 +720,9 @@ internal class LocalPlayer(
     /** 只在文件就绪后提交绝对秒数跳转。 */
     fun seek(target: Int) {
         if (!closing && loaded && duration > 0) {
+            if (online) {
+                savePosition()
+            }
             main.removeCallbacks(seekTimeout)
             seekTarget = target.coerceIn(0, duration)
             pendingSeek = seekTarget

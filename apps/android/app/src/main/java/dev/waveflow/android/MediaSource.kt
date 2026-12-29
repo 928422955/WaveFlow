@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,8 +22,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.waveflow_mobile.EpisodeMedia
 import uniffi.waveflow_mobile.SeriesDetails
@@ -140,7 +144,8 @@ internal class MediaSource(
     val offline get() = app.offline
     var slot: TransferSlot? = null
         private set
-    private var session: MediaLibrary? = null
+    private var session by mutableStateOf<MediaLibrary?>(null)
+    private val syncLock = Mutex()
     private var query: Job? = null
     private var captionJob: Job? = null
     var captionStatus by mutableStateOf<CaptionStatus?>(null)
@@ -180,6 +185,30 @@ internal class MediaSource(
 
     init {
         scope.launch {
+            snapshotFlow {
+                if (!app.preferences.sync || offline || restoring) {
+                    null
+                } else {
+                    playbackRevision to progressAccounts()
+                }
+            }.conflate().collect { state ->
+                val available = state?.second ?: return@collect
+                for ((identity, connection) in available) {
+                    try {
+                        submitProgress(identity, connection, automatic = true)
+                    } catch (_: IOException) {
+                        ensureActive()
+                    } catch (_: MediaException) {
+                        ensureActive()
+                    } catch (_: IllegalStateException) {
+                        ensureActive()
+                    } catch (_: SecurityException) {
+                        ensureActive()
+                    }
+                }
+            }
+        }
+        scope.launch {
             val saved = accounts.list()
             servers = (servers + saved).distinctBy { it.id }
             refreshHome()
@@ -215,7 +244,7 @@ internal class MediaSource(
                 Toast.makeText(app, R.string.download_busy, Toast.LENGTH_SHORT).show()
                 return false
             }
-            disconnect()
+            disconnect(keepArtwork = true)
             selectedServer = server
             provider = server.type
         }
@@ -366,7 +395,16 @@ internal class MediaSource(
         }
     }
 
-    /** 仅在线来源页面按需加载可见海报，离线首页只使用片库的本地文件。 */
+    /** 只从当前账号的内存缓存取图，不因路由切换借用其他账号的封面。 */
+    fun previewArt(entry: LibraryEntry, pending: HomeTitle?): Bitmap? {
+        val identity = if (pending != null) { pending.feed.owner } else { owner }
+        if (identity == null) {
+            return null
+        }
+        return posters.peek(identity, entry)
+    }
+
+    /** 横幅不可用时回退到竖版封面。 */
     suspend fun poster(entry: LibraryEntry, wide: Boolean = false): Bitmap? {
         if (wide && entry.backdropTag.isNotBlank()) {
             artwork(entry.key, entry.backdropTag, true)?.let { return it }
@@ -476,6 +514,12 @@ internal class MediaSource(
             genres = full.genres.ifEmpty { video.genres },
             rating = full.rating ?: video.rating,
         ) ?: video
+        if (app.preferences.sync && movie != null) {
+            for (version in versions) {
+                val finished = full?.finished == true && full.version == version.id
+                library.acceptProgress(identity, entry.key, version, finished)?.let(app::refreshPlayback)
+            }
+        }
         return estimate(identity, entry, versions).copy(details = movie)
     }
 
@@ -523,7 +567,7 @@ internal class MediaSource(
         val connection = session ?: return
         val item = editions?.video ?: return
         request {
-            online(resolveMovie(connection, identity, item, version, approved))
+            online(resolveMovie(connection, identity, item, version, approved, fresh = false))
         }
     }
 
@@ -561,6 +605,7 @@ internal class MediaSource(
     /** 从首页和详情发起原片请求都核对网络和账号；不把认证信息传给界面。 */
     private suspend fun resolveMovie(
         connection: MediaLibrary, identity: String, item: LibraryEntry, version: Original, approved: Network?,
+        fresh: Boolean = true,
     ): OnlineMovie {
         val network = downloader.transport.downloadNetwork(approved)
         val stream = connection.transfer(item.key, version.id)
@@ -572,6 +617,9 @@ internal class MediaSource(
             throw DownloadError(R.string.wrong_account)
         }
         val id = downloadId(identity, item.key, version.id)
+        if (fresh && app.preferences.sync) {
+            library.acceptProgress(identity, item.key, version, finished = false)?.let(app::refreshPlayback)
+        }
         library.noteVersion(identity, item.key, version.id)
         return OnlineMovie(library.copyUri(id), item.name, version.resumeAt, network, stream,
             PlaybackOrigin(identity, item, version))
@@ -586,7 +634,7 @@ internal class MediaSource(
             ?: catalog.feeds.firstOrNull { it.owner == origin.owner }?.connection
             ?: throw DownloadError(R.string.server_expired)
         try {
-            return resolveMovie(connection, origin.owner, origin.entry, origin.version, approved)
+            return resolveMovie(connection, origin.owner, origin.entry, origin.version, approved, fresh = false)
         } catch (failure: MediaException) {
             throw DownloadError(failure.label())
         } catch (_: IllegalStateException) {
@@ -652,7 +700,47 @@ internal class MediaSource(
         return library.pending(app.videos, identity).size
     }
 
-    /** 用户手动发起才尝试合并；每条独立回读，冲突和未知基线留在本机。 */
+    /** 同账号优先用当前会话，其他已登录账号只使用自己片架的连接。 */
+    private fun progressAccounts(): Map<String, MediaLibrary> = buildMap {
+        for (feed in catalog.feeds) {
+            val identity = feed.owner ?: continue
+            val connection = feed.connection ?: continue
+            put(identity, connection)
+        }
+        val active = session
+        val identity = owner
+        if (mediaServer && active != null && identity != null) {
+            put(identity, active)
+        }
+    }
+
+    /** 自动与手动共用串行写回。每条重验连接和网络，服务端回读成功才确认对应修订。 */
+    private suspend fun submitProgress(identity: String, connection: MediaLibrary, automatic: Boolean) {
+        syncLock.withLock {
+            val videos = app.videos
+            val queue = withContext(Dispatchers.Default) { library.pending(videos, identity) }
+            if (queue.isEmpty()) {
+                return
+            }
+            val network = downloader.transport.currentNetwork()
+            for (pending in queue) {
+                val watch = pending.watch ?: continue
+                if ((automatic && !app.preferences.sync) || progressAccounts()[identity] !== connection || offline) {
+                    return
+                }
+                if (downloader.transport.currentNetwork() != network) {
+                    throw DownloadError(R.string.network_changed)
+                }
+                val updated = connection.syncProgress(watch) ?: continue
+                library.acknowledge(pending, updated)
+            }
+            if (identity == owner) {
+                syncRemaining = pendingCount()
+            }
+        }
+    }
+
+    /** 默认手动合并当前账号；自动模式也保留手动重试入口。 */
     fun syncProgress() {
         if (!mediaServer) {
             return
@@ -660,18 +748,7 @@ internal class MediaSource(
         val connection = session ?: return
         val identity = owner ?: return
         syncRemaining = null
-        request {
-            val network = downloader.transport.currentNetwork()
-            for (pending in library.pending(app.videos, identity)) {
-                val watch = pending.watch ?: continue
-                if (downloader.transport.currentNetwork() != network) {
-                    throw DownloadError(R.string.network_changed)
-                }
-                val updated = connection.syncProgress(watch) ?: continue
-                library.acknowledge(pending, updated)
-            }
-            syncRemaining = pendingCount()
-        }
+        request { submitProgress(identity, connection, automatic = false) }
     }
 
     /** 批量选集时只读取已勾选的集，版本缺失时停在原目录，不猜测替代版本。 */
@@ -1005,8 +1082,8 @@ internal class MediaSource(
         transfer?.cancel()
     }
 
-    /** 清空内存会话，不影响任何已完成的本地副本。 */
-    fun disconnect() {
+    /** 首页跨账号跳转可沿用按账号隔离的海报；主动断开时清空内存图片。 */
+    fun disconnect(keepArtwork: Boolean = false) {
         query?.cancel()
         captionJob?.cancel()
         captionStatus = null
@@ -1020,7 +1097,9 @@ internal class MediaSource(
         homeLibrary = ""
         provider = null
         refreshHome()
-        posters.clear()
+        if (!keepArtwork) {
+            posters.clear()
+        }
         path = emptyList()
         error = null
         editions = null

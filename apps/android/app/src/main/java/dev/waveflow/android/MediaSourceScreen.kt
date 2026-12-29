@@ -8,7 +8,6 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.text.format.Formatter
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -114,17 +113,21 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
     }
 }
 
+/** 导航离场时保留已显示的内容，避免先清空详情再露出目录。 */
+internal data class BrowserFrame(val folder: Folder?, val editions: Editions?, val pending: HomeTitle?) {
+    val detail get() = editions != null || pending != null || folder?.show != null || !folder?.episodes.isNullOrEmpty()
+}
+
 /** 服务端内容只在用户进入来源后请求，不进入离线首页的加载流程。 */
 @Composable
 internal fun MediaSourceScreen(
-    source: MediaSource, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
+    source: MediaSource, frame: BrowserFrame, exit: () -> Unit, downloads: () -> Unit, queued: () -> Unit,
     play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, dismissNotice: () -> Unit,
 ) {
     val type = source.provider ?: return
-    val folder = source.folder
-    val editions = source.editions
+    val (folder, editions, pending) = frame
     val back = { source.back(exit) }
-    val pendingMovie = source.openingTitle?.takeUnless { it.entry.folder }
+    val pendingMovie = pending?.takeUnless { it.entry.folder }
     val movie = editions?.video ?: pendingMovie?.entry
     if (movie != null) {
         key(movie.key) {
@@ -132,14 +135,15 @@ internal fun MediaSourceScreen(
         }
         return
     }
-    if (folder != null && (folder.show != null || folder.episodes.isNotEmpty()) &&
-        source.openingTitle == null
-    ) {
+    if (pending != null) {
+        OpeningSeries(source, pending, back)
+        return
+    }
+    if (folder != null && frame.detail) {
         SeriesScreen(source, folder, back, downloads, queued, play, stream, dismissNotice)
         return
     }
-    val title = source.openingTitle?.entry?.name ?: folder?.title?.ifBlank { null } ?: stringResource(type.label)
-    BackHandler(onBack = back)
+    val title = folder?.title?.ifBlank { null } ?: stringResource(type.label)
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)

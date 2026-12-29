@@ -69,6 +69,7 @@ Invoke-Device test -s /sdcard/Download/WaveFlow-fixture.mp4
 try {
     Invoke-Suite 'PreviewUpdateTest' 4 @()
     Invoke-Suite 'ProviderTest' 4 @()
+    Invoke-Suite 'WatchSyncTest' 2 @('-e','isolated','true')
     Invoke-Suite 'StreamRecoveryTest' 1 @('-e','fixture','true')
     Invoke-Suite 'FnDownloadTest' 2 @('-e','fixture','true','-e','screenOff','true','-e','dropWifi','true','-e','keepSeason','true')
     Invoke-Device am force-stop $package

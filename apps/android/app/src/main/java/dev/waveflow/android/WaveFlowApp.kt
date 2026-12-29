@@ -48,6 +48,7 @@ class WaveFlowApp : Application(), Configuration.Provider {
             }
         }
     }
+    internal val preferences by lazy { PlaybackPreferences(this) }
     internal val library by lazy { VideoLibrary(this) }
     private val indexLock = Mutex()
     private var indexRevision = 0L

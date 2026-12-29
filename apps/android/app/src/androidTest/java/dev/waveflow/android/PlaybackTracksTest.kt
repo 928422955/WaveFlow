@@ -135,6 +135,7 @@ class PlaybackTracksTest {
         val id = UUID.randomUUID().toString()
         val file = File(app.filesDir, "downloads/$id")
         val title = "Tracks ${id.take(8)}"
+        val previous = app.preferences.language
         val task = Download(id, "video:$id", title, Original("hd", "HD", null, 0, null))
         try {
             file.parentFile?.mkdirs()
@@ -148,7 +149,9 @@ class PlaybackTracksTest {
             runBlocking { app.refresh() }
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithText(title).performClick()
+            screen.runOnIdle { app.preferences.prefer(CaptionLanguage.SIMPLE) }
             openTracks()
+            screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
             verifyGestures(id)
             screen.onNodeWithText("Chinese", substring = true).performClick().assertIsSelected()
             screen.onNodeWithContentDescription(app.getString(R.string.caption_tune)).performClick()
@@ -168,6 +171,7 @@ class PlaybackTracksTest {
             screen.onNodeWithText(app.getString(R.string.audio)).performClick()
             screen.onNodeWithText("jpn").performClick().assertIsSelected()
             leavePlayer()
+            screen.runOnIdle { app.preferences.prefer(CaptionLanguage.ENGLISH) }
             openTracks()
             screen.onNodeWithText("Chinese", substring = true).assertIsSelected()
             val toggle = screen.onNodeWithContentDescription(app.getString(R.string.sub_toggle))
@@ -191,6 +195,7 @@ class PlaybackTracksTest {
             leavePlayer()
             assertNull(app.getSystemService(ConnectivityManager::class.java).activeNetwork)
         } finally {
+            app.preferences.prefer(previous)
             val copy = app.library.videos().find { it.uri.lastPathSegment == id }
             if (copy != null) {
                 runBlocking { app.library.forget(copy) }

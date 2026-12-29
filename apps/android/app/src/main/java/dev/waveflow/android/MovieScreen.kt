@@ -1,6 +1,5 @@
 package dev.waveflow.android
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,7 +52,6 @@ internal fun MovieScreen(
     back: () -> Unit, downloads: () -> Unit, queued: () -> Unit, dismissNotice: () -> Unit,
     play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit,
 ) {
-    BackHandler(onBack = back)
     val watch = rememberTransferAction(playing = true)
     val begin = rememberTransferAction()
     var options by remember { mutableStateOf(false) }
@@ -75,16 +73,7 @@ internal fun MovieScreen(
             value = source.artwork("logo:" + entry.key.removePrefix("video:"), tag)?.asImageBitmap()
         }
     }
-    val image by produceState<ImageBitmap?>(null, entry.coverTag, entry.backdropTag, pending == null) {
-        val art = if (pending != null) {
-            pending.feed.poster(entry, wide = true)
-        } else {
-            source.poster(entry, wide = true)
-        }
-        if (art != null) {
-            value = art.asImageBitmap()
-        }
-    }
+    val image = heroImage(source, entry, pending)
     val summary = listOf(details?.classification.orEmpty(), details?.countries.orEmpty().joinToString(" / "), entry.info().summary)
         .filter { it.isNotBlank() }.joinToString("  ·  ")
     val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }

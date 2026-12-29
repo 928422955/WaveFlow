@@ -3,6 +3,7 @@ package dev.waveflow.android
 import android.widget.Toast
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,7 +66,7 @@ private suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
     }
 }
 
-/** 只有用户按搜索后才提交输入框里的文字，不传媒体地址、文件内容和观看记录。 */
+/** 只提交手动关键词或已授权的片名，不传媒体地址、文件内容和观看记录。 */
 private suspend fun searchSubtitles(app: WaveFlowApp, query: String): List<SubtitleMatch> = withContext(Dispatchers.IO) {
     val url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle".toHttpUrl().newBuilder()
         .addQueryParameter("name", query.trim()).build()
@@ -134,14 +135,19 @@ internal fun subtitleTerm(title: String, episode: Episode?): String {
     return listOf(name.take(148), code).joinToString(" ").trim()
 }
 
-private val simplified = Regex("""简体|簡體|简中|簡中|(?i)\b(?:chs|zh-hans|zh-cn|sc)\b""")
-private val traditional = Regex("""繁体|繁體|繁中|(?i)\b(?:cht|zh-hant|zh-tw|tc)\b""")
+private val simplified = Regex("""简体|簡體|简中|簡中|(?i)\b(?:chs|zh-hans|zh-cn|sc|simplified)\b""")
+private val traditional = Regex("""繁体|繁體|繁中|(?i)\b(?:cht|zh-hant|zh-tw|tc|traditional)\b""")
 private val chinese = Regex("""中文|汉语|漢語|(?i)\b(?:zh|chi|zho|chinese)\b""")
 private val english = Regex("""英[文语語]|(?i)\b(?:en|eng|english)\b""")
 
 /** 优先使用接口标记，只在未标明时从文件名识别语种，不把中文片名当成中文字幕。 */
 internal fun SubtitleMatch.languageLabel(): Int? {
-    val tags = language.ifBlank { name }.replace('_', ' ')
+    return captionLabel(language.ifBlank { name })
+}
+
+/** 本地轨道名和在线服务使用相同的语种判定。 */
+private fun captionLabel(text: String): Int? {
+    val tags = text.replace('_', ' ')
     val simple = simplified.containsMatchIn(tags)
     val complex = traditional.containsMatchIn(tags)
     val hasChinese = simple || complex || chinese.containsMatchIn(tags)
@@ -156,15 +162,52 @@ internal fun SubtitleMatch.languageLabel(): Int? {
     }
 }
 
+/** 优先精确语种，简繁未知的中文轨和双语轨仅作备选。 */
+internal fun List<PlaybackTrack>.preferredCaption(preferred: Int): PlaybackTrack? {
+    var fallback: PlaybackTrack? = null
+    for (track in this) {
+        when (captionLabel(track.name)) {
+            preferred -> return track
+            R.string.caption_chinese -> if (preferred != R.string.caption_english && fallback == null) {
+                fallback = track
+            }
+            R.string.caption_bilingual -> if (fallback == null) {
+                fallback = track
+            }
+        }
+    }
+    return fallback
+}
+
+/** 自动应用必须片名、季集、语种和时长同时可信；无季号的分集仅供手选。 */
+internal fun automaticCaption(rows: List<SubtitleMatch>, term: String, seconds: Int, preferred: Int): SubtitleMatch? {
+    val episode = episodeTag.find(term)?.episodeCode()
+    val title = episodeTag.replace(term, "").filter(Char::isLetterOrDigit)
+    if (seconds <= 0 || title.length < 2 || episode?.startsWith("E") == true) {
+        return null
+    }
+    return rows.filter { row ->
+        if (row.seconds <= 0 || abs(row.seconds - seconds) > 2 || row.languageLabel() != preferred) {
+            return@filter false
+        }
+        val stem = row.name.substringBeforeLast('.')
+        val tags = episodeTag.findAll(stem).toList()
+        if (tags.map { it.episodeCode() } != listOfNotNull(episode)) {
+            return@filter false
+        }
+        val base = tags.firstOrNull()?.let { stem.take(it.range.first) } ?: stem.replace(releaseTag, "")
+        base.filter(Char::isLetterOrDigit).equals(title, ignoreCase = true)
+    }.minByOrNull { abs(it.seconds - seconds) }
+}
+
 /** 排除明确错集的候选，其余按季集、界面语言、时长接近程度稳定排序。 */
-internal fun rankedSubtitles(rows: List<SubtitleMatch>, term: String, seconds: Int, locale: Locale): List<SubtitleMatch> {
+internal fun rankedSubtitles(
+    rows: List<SubtitleMatch>, term: String, seconds: Int, locale: Locale,
+    languageChoice: CaptionLanguage = CaptionLanguage.SYSTEM,
+): List<SubtitleMatch> {
     val episode = episodeTag.find(term)?.episodeCode()
     val name = episodeTag.replace(term, "").filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
-    val preferred = when {
-        locale.language != "zh" -> R.string.caption_english
-        locale.country in listOf("TW", "HK", "MO") || locale.script == "Hant" -> R.string.caption_traditional
-        else -> R.string.caption_simple
-    }
+    val preferred = languageChoice.preferred(locale)
     return rows.mapNotNull { row ->
         val tags = episodeTag.findAll(row.name).map { it.episodeCode() }.toList()
         if (episode != null && tags.isNotEmpty() && tags.none { tag ->
@@ -178,7 +221,7 @@ internal fun rankedSubtitles(rows: List<SubtitleMatch>, term: String, seconds: I
         val priority = when {
             language == preferred -> 0
             language == R.string.caption_bilingual -> 1
-            locale.language == "zh" && language != null && language != R.string.caption_english -> 2
+            preferred != R.string.caption_english && language != null && language != R.string.caption_english -> 2
             else -> 3
         }
         val distance = if (row.seconds > 0 && seconds > 0) { abs(row.seconds - seconds) } else { Int.MAX_VALUE }
@@ -327,7 +370,55 @@ internal class SubtitleSession(
     }
 }
 
-/** 只有点击搜索或键盘提交才查询；字幕写入后必须由内核确认选中再收起面板。 */
+/** 手选和自动匹配共用校验与解码；手动介入后废弃在途的自动结果。 */
+private suspend fun loadCaption(app: WaveFlowApp, player: LocalPlayer, match: SubtitleMatch, automatic: Boolean) {
+    val file = withContext(Dispatchers.IO) {
+        val bytes = normalized(subtitleBytes(app, match.url))
+        ensureActive()
+        app.library.captions.store(player.uri, match.format, bytes)
+    }
+    if (automatic && !player.canMatchCaption) {
+        return
+    }
+    val label = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
+    if (!player.applyCaption(file, label, automatic)) {
+        throw IOException()
+    }
+}
+
+/** 仅在线原片主动授权后补缺；离线副本、手选、已关闭和低置信结果不自动更改。 */
+@Composable
+internal fun MatchStreamingCaption(player: LocalPlayer, title: String, episode: Episode?, manual: Boolean) {
+    val app = LocalContext.current.applicationContext as WaveFlowApp
+    val enabled = !manual && player.online && player.ready && !player.failed && !player.completed &&
+        !player.closing && app.preferences.online && !app.offline && player.duration > 0
+    LaunchedEffect(player, enabled) {
+        if (!enabled || !player.canMatchCaption || player.captionLookupStarted || title.contains("://")) {
+            return@LaunchedEffect
+        }
+        val term = subtitleTerm(title, episode)
+        if (term.isBlank() || term.any { it.isISOControl() || it in "@?=&" }) {
+            return@LaunchedEffect
+        }
+        val duration = player.duration
+        val preferred = player.preferredLanguage
+        player.captionLookupStarted = true
+        try {
+            val match = withContext(Dispatchers.IO) {
+                automaticCaption(searchSubtitles(app, term), term, duration, preferred)
+            }
+            if (match != null && player.canMatchCaption) {
+                loadCaption(app, player, match, automatic = true)
+            }
+        } catch (_: IOException) {
+            return@LaunchedEffect
+        } catch (_: SecurityException) {
+            return@LaunchedEffect
+        }
+    }
+}
+
+/** 手动选择由内核确认成功后再收起面板。 */
 @Composable
 internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode: Episode?, dismiss: () -> Unit): SubtitleSession {
     val app = LocalContext.current.applicationContext as WaveFlowApp
@@ -337,18 +428,10 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
             val locale = app.resources.configuration.locales[0]
             val duration = player.duration
             withContext(Dispatchers.IO) {
-                rankedSubtitles(searchSubtitles(app, term), term, duration, locale)
+                rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language)
             }
         }, apply = { match ->
-            val file = withContext(Dispatchers.IO) {
-                val bytes = normalized(subtitleBytes(app, match.url))
-                ensureActive()
-                app.library.captions.store(player.uri, match.format, bytes)
-            }
-            val label = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
-            if (!player.applyCaption(file, label)) {
-                throw IOException()
-            }
+            loadCaption(app, player, match, automatic = false)
             Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()
             dismiss()
         })

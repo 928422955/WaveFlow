@@ -55,6 +55,15 @@ class SubtitleSearchTest {
         assertEquals(listOf(simple, other, english), sorted)
         assertEquals(listOf(simple), rankedSubtitles(listOf(simple, simple.copy(name = "Sample.E04.srt")),
             "Sample E03", 3600, Locale.ENGLISH))
+        val preferred = CaptionLanguage.SIMPLE.label
+        val term = "Sample S02E03"
+        val uncertain = listOf(wrong, other, english, simple.copy(seconds = 0), simple.copy(name = "Sample.srt"),
+            simple.copy(name = "Sample2.S02E03.srt"), simple.copy(name = "Sample.S02E03.E04.srt"))
+        assertEquals(null, automaticCaption(uncertain, term, 3600, preferred))
+        assertEquals(simple, automaticCaption(uncertain + simple, term, 3600, preferred))
+        assertEquals(null, automaticCaption(listOf(simple), "Sample E03", 3600, preferred))
+        assertEquals(english, rankedSubtitles(listOf(simple, english), term, 3600, Locale.CHINA,
+            CaptionLanguage.ENGLISH).first())
         assertEquals("Sample E03", subtitleTerm("Sample · #03 · Title", null))
     }
 
