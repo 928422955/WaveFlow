@@ -78,44 +78,45 @@ Debug 保留未混淆的 Kotlin 和 Rust 开发构建。Preview 与正式 APK �
 
 纯 Kotlin/JVM 模块 `:core:offline` 判断播放来源、下载网络限制和续传响应是否可信，不负责发起请求或播放。接入下载器时必须先确认文件可读、限制实际写入长度并核对落盘结果。
 
-在 `apps/android` 中，Windows 用 `.\gradlew.bat :core:offline:build`，Linux 用 `bash gradlew :core:offline:build`。首次执行需要下载固定版本的 Gradle 和 Maven 依赖。单测报告位于 `core/offline/build/reports/tests/test/index.html`。
+离线模块由 CI 执行单测。首次配置开发环境时需要准备 Gradle、Maven 和 Cargo 依赖。
 
-[Android 工作流](../../.github/workflows/android.yml) 在安卓目录、共用来源协议或工作流变化时执行，也可在 Actions 手动触发。构建只依赖安卓项目和 `crates/waveflow-core/src/sources.rs`，不编译桌面端。检查 Gradle Wrapper、Kotlin 和 Rust 单测、Lint、调试包、设备测试包、Preview 包、16 KB ZIP 对齐与双架构原生库。CI 在独立的 Android 17 模拟器上使用同次构建的 Debug 和测试 APK，运行 20 项片库、下载入口、选轨与字幕回归。测试只用生成的样片和固定数据，不连接真实账号，也不检查应用更新。日常构建与分发使用 CI，无需在本机生成安装包。
+[Android 工作流](../../.github/workflows/android.yml) 在安卓目录、共用来源协议或工作流变化时执行，也可在 Actions 手动触发。构建只依赖安卓项目和 `crates/waveflow-core/src/sources.rs`，不编译桌面端。检查 Gradle Wrapper、Kotlin 和 Rust 单测、Lint、调试包、设备测试包、Preview 包、16 KB ZIP 对齐与双架构原生库。CI 不启动模拟器。交互回归复用本机 Android 17 模拟器；Preview 和正式版的打包、签名及分发交给 CI。
 
 PR 只做验证。main 构建的签名测试包只存 Actions 构件，不再单独发布。正式发版前同步桌面端 `tauri.conf.json` 版本、`CHANGELOG.md` 对应章节和 Android 三语 `preview-notes.json`。推送 `v主.次.补丁` 后，[统一发布工作流](../../.github/workflows/windows.yml) 调用 Android 工作流，双端通过后才创建同一个正式 Release，包含两个安装包、桌面签名、两份更新清单和 SHA256SUMS。每段为 0 到 999，不能有多余前导零；安卓正式版 versionCode = 1000000 + 主 × 1000000 + 次 × 1000 + 补丁。
 
-仅需手动排查签名时，在本地运行 `.\gradlew.bat :app:assemblePreview -PpreviewCode=3` 后执行 `.\scripts\sign-preview.ps1`。签名文件与受 Windows DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`。仅首次创建签名时才使用 `-Initialize -ConfigureGitHub` 初始化并设置 Actions Secret `ANDROID_PREVIEW_SIGNING`。后续必须复用同一密钥，不能用调试签名替代。
+签名沿用 Actions Secret `ANDROID_PREVIEW_SIGNING`。Windows 上的签名文件和受 DPAPI 保护的密码保存在仓库外的 `%LOCALAPPDATA%\WaveFlow\android-preview`，不要重新初始化或改用调试签名。
 
-## 本机复跑
+## 本机增量调试
 
-在 `apps/android` 的 PowerShell 中执行。下列路径适用于当前 Windows 开发机，不修改其他项目的系统配置。
+在 `apps/android` 目录打开 PowerShell，复用 `WaveFlow_API37`（`emulator-5572`）。脚本先核对设备名、Android 17、x86_64 和开机状态，只覆盖 Debug，不清空数据，也不操作实体手机或 Preview。
 
 ```powershell
-$env:ANDROID_HOME = 'E:\Android\Sdk'
-$env:ANDROID_USER_HOME = 'E:\Android\User'
-$env:ANDROID_AVD_HOME = 'E:\Android\Avd'
-$env:GRADLE_USER_HOME = 'E:\Android\Gradle'
-$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
-$env:Path = "$env:ANDROID_HOME\platform-tools;$env:ANDROID_HOME\emulator;E:\Android\NativeBuild\bin;$env:Path"
-rustup target add aarch64-linux-android x86_64-linux-android
-cargo install cargo-ndk --version 4.1.2 --locked
-cargo test --manifest-path native/Cargo.toml --locked --lib
-.\gradlew.bat :core:offline:build :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
-adb -s emulator-5572 install -r app\build\outputs\apk\debug\app-debug.apk
+.\scripts\watch-android.ps1 -Once
+.\scripts\watch-android.ps1 -Once -Smoke
 ```
+
+第一条只增量编译、安装和启动模拟器版 Debug。第二条按需构建设备测试包，运行 20 项片库、筛选、下载入口、选轨与字幕用例。需提前放好一分钟的 `/sdcard/Download/WaveFlow-fixture.mp4` 样片；不切换网络、不检查更新、不使用真实账号。
+
+默认工具目录是 `E:\Android`，可用 `-AndroidRoot` 指定其他目录。需有 `Sdk`（含 NDK 28.2.13676358）、`User`、`Avd`、`Gradle` 和 `NativeBuild\bin`，并已安装 JDK、Rust、x86_64 Android target 和 cargo-ndk。脚本使用已缓存的依赖离线构建；Gradle 用户缓存复用 `Gradle`，项目缓存、Kotlin、Rust target、构建临时目录和 APK 均写入 `WaveFlow\debug`。环境变量仅在脚本运行期间生效。
+
+为避免 Kotlin 跨盘写入增量缓存失败，脚本把 Android 构建输入和共享的 `sources.rs` 增量同步到 `WaveFlow\debug\workspace`，不复制桌面工程。只在原仓库编辑，副本里的源码会被覆盖或清理。
+
+### 手动离线检查
+
+以下 ADB 命令需将 SDK 的 platform-tools 加入当前终端 PATH。
 
 如需启动已创建的模拟器，在执行安装命令前使用 `emulator -list-avds` 确认名称，再用 `emulator -avd WaveFlow_API37 -port 5572 -no-window -no-snapshot -gpu host -memory 4096 -cores 4` 启动，等设备开机。优先用宿主机显卡，显卡不可用时再用 `-gpu swiftshader` 做功能验证，不能用软件渲染的帧耗时判断真机性能。设备回归只对专用英文模拟器执行，不操作实体手机。
 
 1. 准备一分钟的 H.264 文件 `WaveFlow-fixture.mp4`，通过 `adb -s emulator-5572 push WaveFlow-fixture.mp4 /sdcard/Download/` 发送到模拟器。首次用系统选片器打开它，在中段暂停并返回首页。
 2. 在模拟器上开启飞行模式并关闭 Wi-Fi。执行 `.\scripts\check-offline.ps1 -Device emulator-5572`。脚本检查最近文件名、暂停跳转、主动回退、强停冷启动与续播后时钟前进。脚本不修改网络状态，结束后手动恢复网络。该检查不涉及 NAS。
-3. 调试 APK 包含 arm64-v8a 与 x86_64。联调使用 Maven Central 上的 `dev.jdtech.mpv:libmpv:1.1.0`（AAR SHA-256：`20fd972e70d8e73bf8900d911f3ae0eeae354606baeb0fe58caa1a6380e196aa`）。发布前单独核对原生构建来源、依赖许可和源码交付，不能把当前调试包当正式发行包。
+3. 本地快速调试只编 x86_64，CI 的调试 APK 包含 arm64-v8a 和 x86_64。联调使用 Maven Central 上的 `dev.jdtech.mpv:libmpv:1.1.0`（AAR SHA-256：`20fd972e70d8e73bf8900d911f3ae0eeae354606baeb0fe58caa1a6380e196aa`）。发布前单独核对原生构建来源、依赖许可和源码交付，不能把当前调试包当正式发行包。
 
 ### 模拟器下载回归
 
 专用 API 37 模拟器连接 Wi-Fi 后执行。测试通过 Compose 操作登录、目录、原片选择和暂停。进程内 MockWebServer 只监听模拟器回环地址，覆盖服务端返回整片而非续传、明确重下、页面重建、换账号拦截、同账号续传和逐字节核对。无需真实账号，测试结束关闭回环桩。
 
 ```powershell
-adb -s emulator-5572 install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+.\scripts\watch-android.ps1 -Once -Smoke
 adb -s emulator-5572 shell pm grant dev.waveflow.android.debug android.permission.ACCESS_LOCAL_NETWORK
 adb -s emulator-5572 shell pm grant dev.waveflow.android.debug android.permission.POST_NOTIFICATIONS
 adb -s emulator-5572 shell am instrument -w -e fixture true -e class dev.waveflow.android.FnDownloadTest dev.waveflow.android.debug.test/androidx.test.runner.AndroidJUnitRunner
@@ -167,9 +168,9 @@ try {
 
 ### 持续检查
 
-准备好 API 37 模拟器、样片和上述权限后，在配置好开发环境的 PowerShell 中运行 `.\scripts\watch-android.ps1`。启动时先检查一次，此后只在 Android 源码、构建定义、回归脚本或共享来源代码变化后运行。连续保存会合并，构建失败不安装应用。仅操作 `emulator-5572` 上的 `WaveFlow_API37`，不启动其他设备。
+在 `apps/android` 运行 `.\scripts\watch-android.ps1`。启动时先增量编译一次，此后监听 Android 源码、构建定义、回归脚本和共享来源代码，连续保存会合并。编译失败不会安装，同一监听进程会跳过未变化的 APK。加 `-Smoke` 才运行交互测试，不自动执行完整出行旅程。
 
-在另一个终端执行 `.\scripts\watch-android.ps1 -Status` 查看阶段。失败摘要位于 `.gradle/local-check/failure.txt`，下一次通过即清除。用 `.\scripts\watch-android.ps1 -Stop` 停止监听；已开始的设备回归会先恢复网络。本脚本不注册系统服务或开机任务。
+在另一个终端执行 `.\scripts\watch-android.ps1 -Status` 查看阶段。失败摘要位于 `E:\Android\WaveFlow\debug\local-check\failure.txt`，下一次通过即清除。用 `.\scripts\watch-android.ps1 -Stop` 停止监听；已开始的设备回归会先执行完毕。本脚本不注册系统服务或开机任务。
 
 ## 工程基线
 

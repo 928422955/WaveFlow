@@ -1,4 +1,7 @@
 param(
+    [switch]$Once,
+    [switch]$Smoke,
+    [string]$AndroidRoot = 'E:\Android',
     [switch]$Status,
     [switch]$Stop
 )
@@ -6,7 +9,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $shared = Join-Path $root '..\..\crates\waveflow-core'
-$state = Join-Path $root '.gradle\local-check'
+$AndroidRoot = (Resolve-Path -LiteralPath $AndroidRoot).Path
+$output = Join-Path $AndroidRoot 'WaveFlow\debug'
+$workspace = Join-Path $output 'workspace\apps\android'
+$sourceFolders = @('app\src','core\offline\src','native\src','gradle')
+$state = Join-Path $output 'local-check'
 $device = 'emulator-5572'
 $package = 'dev.waveflow.android.debug'
 $statusPath = Join-Path $state 'status.json'
@@ -39,7 +46,12 @@ function Invoke-Checked([string]$Command, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     $result = & $Command @Arguments 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "$Command failed: $(($result | Select-Object -Last 12) -join [Environment]::NewLine)"
+        $errors = $result | Where-Object { "$_" -match '^\s*(e: |error|FAILURE|adb: |Execution failed|> (?!Task )|Caused by:|Suppressed:)' } | Select-Object -First 12
+        if (!$errors) { $errors = $result | Select-Object -Last 10 }
+        throw "$Command failed: $($errors -join [Environment]::NewLine)"
+    }
+    if ($Once) {
+        $result | Select-String -Pattern '^BUILD SUCCESSFUL|^TotalTime:|^Status:|^Success$' | ForEach-Object { Write-Host $_.Line }
     }
 }
 
@@ -48,29 +60,96 @@ function Assert-Device {
     $name = adb -s $device emu avd name | Select-Object -First 1
     if (!$name -or $name.Trim() -ne 'WaveFlow_API37' -or
         (adb -s $device shell getprop ro.kernel.qemu) -ne '1' -or
-        (adb -s $device shell getprop ro.build.version.sdk) -ne '37') {
+        (adb -s $device shell getprop ro.build.version.sdk) -ne '37' -or
+        (adb -s $device shell getprop ro.product.cpu.abi) -ne 'x86_64' -or
+        (adb -s $device shell getprop sys.boot_completed) -ne '1') {
         throw 'The dedicated WaveFlow Android 17 emulator is not available.'
     }
 }
 
-<# 先做静态和单元检查；任何环节出错都不继续安装，等待下一次修改再重试。 #>
+<# 仅在指定的 Android 17 模拟器上执行本地交互回归，不改变网络或登录状态。 #>
+function Invoke-Smoke {
+    Assert-Device
+    Invoke-Checked 'adb' @('-s',$device,'shell','test','-s','/sdcard/Download/WaveFlow-fixture.mp4')
+    $suite = @(
+        'LibraryPlaybackTest','HomeCacheTest','CollectionTest','SubtitleSearchTest',
+        'MobileInteractionTest#movieOverviewAndToolbar',
+        'MobileInteractionTest#trackSelectionKeepsColumnsAligned',
+        'MobileInteractionTest#downloadsOpenFromProfileAndStorage'
+    ) | ForEach-Object { "dev.waveflow.android.$_" }
+    $report = adb -s $device shell am instrument -w -e isolated true -e fixture true -e class ($suite -join ',') "$package.test/androidx.test.runner.AndroidJUnitRunner"
+    if ($LASTEXITCODE -or !($report -match '^OK \(20 tests\)')) {
+        $summary = $report | Where-Object { $_ -match 'Error in |Exception|AssertionError|Tests run:|INSTRUMENTATION_|at dev\.waveflow' } | Select-Object -First 12
+        throw "Android 17: $($summary -join [Environment]::NewLine)"
+    }
+    Write-Host 'Android 17: OK (20 tests)'
+}
+
+<# 让 Kotlin 源码和生成代码同盘，仅同步构建输入，删除仅限副本中的过期源码。 #>
+function Sync-BuildInputs {
+    $files = @('build.gradle.kts','settings.gradle.kts','gradle.properties','gradlew.bat',
+        'app\build.gradle.kts','app\proguard-rules.pro','core\offline\build.gradle.kts',
+        'native\Cargo.toml','native\Cargo.lock','..\..\crates\waveflow-core\src\sources.rs')
+    foreach ($folder in $sourceFolders) {
+        $files += Get-ChildItem -LiteralPath "$root\$folder" -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($root.Length + 1)
+        }
+        if (Test-Path -LiteralPath "$workspace\$folder") {
+            foreach ($copy in Get-ChildItem -LiteralPath "$workspace\$folder" -Recurse -File) {
+                $relative = $copy.FullName.Substring($workspace.Length + 1)
+                if (![IO.File]::Exists("$root\$relative")) {
+                    Remove-Item -LiteralPath $copy.FullName
+                }
+            }
+        }
+    }
+    foreach ($file in $files) {
+        $source = [IO.FileInfo]::new("$root\$file")
+        $target = [IO.FileInfo]::new("$workspace\$file")
+        if (!$target.Exists -or $target.LastWriteTimeUtc -ne $source.LastWriteTimeUtc -or $target.Length -ne $source.Length) {
+            $target.Directory.Create()
+            $source.CopyTo($target.FullName, $true) | Out-Null
+        }
+    }
+}
+
+<# 日常只做模拟器增量编译，测试包按需构建，不安装未变化的产物。 #>
 function Invoke-Check {
     $script:round++
     Set-Phase 'building'
-    Invoke-Checked 'cargo' @('test','--manifest-path','native/Cargo.toml','--locked','--lib')
-    Invoke-Checked '.\gradlew.bat' @(':core:offline:build',':app:lintDebug',':app:assembleDebug',
-        ':app:assembleDebugAndroidTest','--console=plain','--max-workers=6')
+    Assert-Device
+    Sync-BuildInputs
+    $tasks = @(':app:assembleDebug')
+    $apks = @('debug/app-debug.apk')
+    if ($Smoke) {
+        $tasks += ':app:assembleDebugAndroidTest'
+        $apks += 'androidTest/debug/app-debug-androidTest.apk'
+    }
+    $tasks += @('--offline','--console=plain','--max-workers=5','--build-cache','--stacktrace',
+        '-Pkotlin.compiler.execution.strategy=in-process','-PemulatorOnly=true')
+    Invoke-Checked '.\gradlew.bat' $tasks
     if (Test-Path -LiteralPath $stopPath) {
         return
     }
     Set-Phase 'installing'
     Assert-Device
-    foreach ($apk in 'debug/app-debug.apk','androidTest/debug/app-debug-androidTest.apk') {
-        Invoke-Checked 'adb' @('-s',$device,'install','-r',"app/build/outputs/apk/$apk")
+    $changed = $false
+    foreach ($apk in $apks) {
+        $path = Join-Path $workspace "app\build\outputs\apk\$apk"
+        $stamp = (Get-Item -LiteralPath $path).LastWriteTimeUtc.Ticks
+        if ($installed[$apk] -ne $stamp) {
+            Invoke-Checked 'adb' @('-s',$device,'install','-r','-t',$path)
+            $installed[$apk] = $stamp
+            $changed = $true
+        }
     }
-    Set-Phase 'testing'
-    & "$PSScriptRoot\check-journey.ps1" -Device $device
-    Invoke-Checked 'adb' @('-s',$device,'shell','am','start','-W','-n',"$package/dev.waveflow.android.MainActivity")
+    if ($Smoke) {
+        Set-Phase 'testing'
+        Invoke-Smoke
+    }
+    if ($changed -or $Smoke) {
+        Invoke-Checked 'adb' @('-s',$device,'shell','am','start','-W','-n',"$package/dev.waveflow.android.MainActivity")
+    }
     if (Test-Path -LiteralPath $failurePath) {
         Remove-Item -LiteralPath $failurePath
     }
@@ -82,7 +161,7 @@ if ($Status -or $Stop) {
         return 'stopped'
     }
     $current = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
-    if (!(Get-Process -Id $current.pid -ErrorAction SilentlyContinue)) {
+    if ($current.phase -eq 'stopped' -or !(Get-Process -Id $current.pid -ErrorAction SilentlyContinue)) {
         return 'stopped'
     }
     if ($Stop) {
@@ -92,25 +171,52 @@ if ($Status -or $Stop) {
     return $current
 }
 
+$installed = @{}
+$previous = @{}
+$environment = @{
+    ANDROID_HOME = "$AndroidRoot\Sdk"
+    ANDROID_USER_HOME = "$AndroidRoot\User"
+    ANDROID_AVD_HOME = "$AndroidRoot\Avd"
+    ANDROID_NDK_HOME = "$AndroidRoot\Sdk\ndk\28.2.13676358"
+    GRADLE_USER_HOME = "$AndroidRoot\Gradle"
+    CARGO_TARGET_DIR = "$output\cargo"
+    CARGO_NET_OFFLINE = 'true'
+    TEMP = "$output\tmp"
+    TMP = "$output\tmp"
+    Path = "$AndroidRoot\Sdk\platform-tools;$AndroidRoot\NativeBuild\bin;$env:Path"
+}
 $created = $false
 $mutex = [Threading.Mutex]::new($true, 'Local\WaveFlowAndroid17Checks', [ref]$created)
 if (!$created) {
     $mutex.Dispose()
     throw 'WaveFlow Android checks are already running.'
 }
-Push-Location $root
+Push-Location
 try {
     [IO.Directory]::CreateDirectory($state) | Out-Null
+    [IO.Directory]::CreateDirectory($workspace) | Out-Null
+    Set-Location -LiteralPath $workspace
+    [IO.Directory]::CreateDirectory($environment.TEMP) | Out-Null
+    foreach ($name in $environment.Keys) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+    }
     if (Test-Path -LiteralPath $stopPath) {
         Remove-Item -LiteralPath $stopPath
     }
-    foreach ($folder in 'app\src','core\offline\src','native\src','gradle') {
+    if ($Once) {
+        Invoke-Check
+        return
+    }
+    foreach ($folder in $sourceFolders) {
         Add-Watch (Join-Path $root $folder) '*' $true
     }
     foreach ($folder in $root,"$root\app","$root\core\offline") {
         Add-Watch $folder '*.gradle.kts'
     }
     Add-Watch $root 'gradle.properties'
+    Add-Watch $root 'gradlew.bat'
+    Add-Watch "$root\app" 'proguard-rules.pro'
     Add-Watch "$root\native" 'Cargo.*'
     Add-Watch "$shared\src" 'sources.rs'
     Add-Watch $PSScriptRoot 'check-*.ps1'
@@ -119,7 +225,7 @@ try {
         try {
             Invoke-Check
         } catch {
-            [IO.File]::WriteAllText($failurePath, "$phase : $($_.Exception.Message.Split([char]10)[0])")
+            [IO.File]::WriteAllText($failurePath, "$phase : $($_.Exception.Message)")
             Set-Phase 'failed'
         }
         if (Test-Path -LiteralPath $stopPath) {
@@ -128,13 +234,16 @@ try {
         Wait-Event | Out-Null
         do {
             Get-Event | Where-Object { $_.SourceIdentifier -like 'WaveFlow.*' } | Remove-Event
-            Start-Sleep -Seconds 3
+            Start-Sleep -Milliseconds 500
         } while (Get-Event | Where-Object { $_.SourceIdentifier -like 'WaveFlow.*' })
     }
 } finally {
     Get-EventSubscriber | Where-Object { $_.SourceIdentifier -like 'WaveFlow.*' } | Unregister-Event
     foreach ($watch in $watchers) {
         $watch.Dispose()
+    }
+    foreach ($name in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
     }
     Set-Phase 'stopped'
     Pop-Location

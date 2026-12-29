@@ -4,6 +4,8 @@ plugins {
 }
 
 val nativeDir = rootProject.file("native")
+val emulatorOnly = providers.gradleProperty("emulatorOnly").orNull == "true"
+val debugAbis = if (emulatorOnly) { listOf("x86_64") } else { listOf("x86_64", "arm64-v8a") }
 val releaseVersion = providers.gradleProperty("releaseVersion").orNull
 val previewCode = providers.gradleProperty("previewCode").orElse("1").get().toInt()
 require(previewCode in 1..2_100_000_000)
@@ -20,9 +22,10 @@ abstract class NativeGenerator : Exec() {
 val buildBridge = tasks.register<NativeGenerator>("buildBridge") {
     workingDir(nativeDir)
     inputs.files(nativeInputs)
+    inputs.property("debugAbis", debugAbis)
     destination.set(bridge.map { it.dir("jniLibs") })
     commandLine(
-        "cargo", "ndk", "--platform", "29", "-t", "x86_64", "-t", "arm64-v8a",
+        "cargo", "ndk", "--platform", "29", *debugAbis.flatMap { listOf("-t", it) }.toTypedArray(),
         "-o", destination.get().asFile, "build", "--locked", "--lib",
     )
 }
@@ -65,7 +68,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
-            ndk.abiFilters += setOf("x86_64", "arm64-v8a")
+            ndk.abiFilters += debugAbis
         }
         release {
             ndk.abiFilters += "arm64-v8a"
