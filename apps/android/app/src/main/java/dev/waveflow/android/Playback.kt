@@ -1,5 +1,9 @@
 package dev.waveflow.android
 
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.foundation.Image
+import androidx.compose.ui.layout.ContentScale
+import android.os.SystemClock
 import android.content.pm.ActivityInfo
 import android.net.Network
 import android.view.Window
@@ -14,7 +18,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.DragInteraction
@@ -28,7 +35,9 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,6 +55,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -79,8 +89,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -92,7 +105,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.IOException
@@ -103,6 +118,19 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private enum class PlayerPanel { TRACKS, FRAME, INFO }
+
+/** 切集和等待首帧使用同一张内存剧照，缺图时为中间的加载反馈让出空间。 */
+@Composable
+internal fun PlaybackCover(art: ImageBitmap?) {
+    Box(Modifier.fillMaxSize().background(Ink).testTag("playback-cover"), contentAlignment = Alignment.Center) {
+        if (art == null) {
+            Icon(painterResource(R.drawable.wave_mark), null, Modifier.offset(y = (-58).dp).size(44.dp), Orange)
+        } else {
+            Image(art, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.18f)))
+        }
+    }
+}
 
 /** 视频始终在同一块 Surface 上播放；旋转、控制层动画和手势都不重建解码器。 */
 @OptIn(ExperimentalLayoutApi::class)
@@ -118,6 +146,9 @@ internal fun Playback(
     initialTracks: Boolean,
     onlineNext: (() -> Unit)? = null,
     queue: List<QueueEntry> = emptyList(),
+    nextUnavailable: Boolean = false,
+    launchArt: ImageBitmap? = null,
+    launchTime: Long = 0L,
     retry: (suspend (Network?) -> Unit)? = null,
 ) {
     val controls = remember { PlayerControls() }
@@ -174,7 +205,6 @@ internal fun Playback(
             panel = null
         }
     }
-    AutoHide(player, controls, panel != null)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         val activity = LocalActivity.current as? MainActivity
         val miniature = activity?.miniature == true
@@ -185,33 +215,67 @@ internal fun Playback(
             current?.let { number -> queue.singleOrNull { it.number == number + 1 }?.label }
         }
         val localNext = if (next == null) { null } else { advance }
+        val endNotice = when {
+            !player.completed || advance != null -> null
+            nextUnavailable -> R.string.next_unavailable
+            episode != null && episode.number < episode.last -> R.string.missing_episode
+            else -> null
+        }
         PlaybackSession(player, localNext)
-        VideoSurface(player, miniature, panel == null, localNext)
+        var displayed by remember(player) { mutableStateOf(false) }
+        VideoSurface(player, miniature, panel == null, localNext,
+            onFrame = if (!displayed && !player.failed && !player.closing) { { displayed = true } } else { null },
+        )
+        val previewing = !miniature && !player.failed && !player.completed && (!displayed || player.closing)
+        AnimatedVisibility(
+            visible = previewing, enter = fadeIn(tween(90)), exit = fadeOut(tween(165)),
+        ) {
+            PlaybackCover(launchArt)
+        }
 
         val countdown = playbackAdvance(player, sleep, !miniature && panel == null, advance)
         if (miniature) {
             return@Box
         }
-        if (!player.failed) {
-            PlayerGestures(player, controls, window)
-        }
-        val loading = !player.ready && !player.failed && !player.completed
+        val loading = (!player.ready || previewing) && !player.failed && !player.completed
         val buffering = player.buffering && !player.paused && player.ready && !controls.scrubbing
         var waiting by remember { mutableStateOf(false) }
         LaunchedEffect(loading, buffering) {
-            if (loading || buffering) {
-                delay(250)
+            when {
+                loading && !displayed && launchTime > 0L -> delay((450L - (SystemClock.elapsedRealtime() - launchTime)).coerceAtLeast(0L))
+                loading || buffering -> delay(250)
             }
             waiting = loading || buffering
         }
-        if (waiting && (loading || buffering)) {
+        if (waiting && !player.closing && (loading || buffering)) {
             val label = stringResource(if (loading) { R.string.player_loading } else { R.string.player_buffering })
-            CircularProgressIndicator(Modifier.align(Alignment.Center).size(34.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
+            CircularProgressIndicator(Modifier.align(Alignment.Center).size(26.dp).semantics { contentDescription = label }, strokeWidth = 3.dp)
+        }
+        if (loading && !displayed && !player.ready) {
+            if (waiting && !player.closing) {
+                Box(Modifier.align(Alignment.TopStart).displayCutoutPadding().padding(16.dp)) {
+                    LocalIconButton(R.drawable.ic_back, R.string.back, click = back)
+                }
+            }
+            return@Box
+        }
+        if (!player.failed) {
+            PlayerGestures(player, controls, window)
         }
         val shown = !controls.locked && panel == null && (controls.visible || player.completed) && !controls.dragging && !controls.holding
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val portrait = maxHeight > maxWidth
             val landscape = maxWidth > maxHeight
+            val canChooseRate = shown && !loading && !player.failed && countdown == null
+            var rates by remember(player, landscape, canChooseRate) { mutableStateOf(false) }
+            var speedCenter by remember { mutableIntStateOf(0) }
+            val closeRates = {
+                rates = false
+                controls.interaction++
+                Unit
+            }
+            BackHandler(enabled = rates, onBack = closeRates)
+            AutoHide(player, controls, panel != null || rates)
             val density = LocalDensity.current
             val direction = LocalLayoutDirection.current
             val cutout = WindowInsets.displayCutout
@@ -278,7 +342,7 @@ internal fun Playback(
                     Modifier.align(Alignment.Center).offset(y = transportOffset).chrome(progress, placed, 0),
                 ) {
                     AnimatedVisibility(
-                        visible = !controls.scrubbing && !(waiting && buffering),
+                        visible = !rates && !controls.scrubbing && !(waiting && buffering),
                         enter = fadeIn(tween(150)), exit = fadeOut(tween(90)),
                     ) {
                         if (!loading) {
@@ -292,15 +356,19 @@ internal fun Playback(
                         countdown != null -> Box(Modifier.widthIn(max = 440.dp).padding(horizontal = 12.dp)) {
                             NextEpisodeCard(preview, countdown)
                         }
-                        !loading -> PlayerFooter(player, controls, episode, advance, landscape, compact, shown, openPanel,
-                            iconOnly = available < 328)
+                        !loading -> PlayerFooter(
+                            player, controls, endNotice, advance, landscape, compact, openPanel,
+                            iconOnly = available < 328, rates = rates,
+                            positionSpeed = { speedCenter = it },
+                            openRates = { rates = canChooseRate },
+                        )
                     }
                 }
             }
             if (player.failed) {
                 PlaybackFailure(player, Modifier.align(Alignment.Center), retry)
             }
-            if (player.ready && !player.failed && !controls.locked && !controls.dragging && panel == null) {
+            if (player.ready && !player.failed && !controls.locked && !controls.dragging && panel == null && !rates) {
                 ChapterAction(player, Modifier.align(Alignment.BottomEnd).padding(end = side,
                     bottom = if (shown) { footerHeight + 10.dp } else { bottom + 12.dp }))
             }
@@ -320,7 +388,11 @@ internal fun Playback(
                 })
                 AnimatedVisibility(
                     visible = controls.visible,
-                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = side - 12.dp),
+                    modifier = if (portrait) {
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 12.dp)
+                    } else {
+                        Modifier.align(Alignment.CenterEnd).padding(end = side - 12.dp)
+                    },
                     enter = fadeIn(tween(120)), exit = fadeOut(tween(120)),
                 ) {
                     RoundIcon(R.drawable.ic_locked, R.string.unlock_controls) {
@@ -350,13 +422,36 @@ internal fun Playback(
                     val inset = if (landscape) { 10.dp } else { 16.dp }
                     val frame = Modifier.fillMaxWidth().padding(start = inset, end = inset, bottom = inset)
                     when (lastPanel) {
-                        PlayerPanel.TRACKS -> TrackPicker(player, frame.imePadding(), captions, sheet != null)
+                        PlayerPanel.TRACKS -> {
+                            val area = frame.imePadding()
+                            val tracks = if (captions.editing) { area } else { area.height(452.dp) }
+                            TrackPicker(player, tracks, captions, sheet != null, landscape)
+                        }
                         PlayerPanel.FRAME -> FramePicker(player, frame, hide)
                         PlayerPanel.INFO -> PlaybackTools(player, queue, sleep, frame.imePadding(), dismiss) {
                             MediaInfo(player, Modifier)
                         }
                     }
                 }
+            }
+            if (rates) {
+                Box(Modifier.fillMaxSize().testTag("rate-dismiss").clickable(
+                    interactionSource = null, indication = null,
+                    onClickLabel = stringResource(R.string.dismiss), onClick = closeRates,
+                ))
+            }
+            if (canChooseRate) {
+                val rowWidth = (maxWidth - (side - 12.dp) * 2).coerceAtLeast(0.dp)
+                val menuWidth = (with(density) { 180.sp.toDp() } + 24.dp).coerceIn(204.dp, 288.dp)
+                    .coerceAtMost(rowWidth)
+                RateMenu(
+                    player, rates, closeRates,
+                    Modifier.align(Alignment.BottomCenter).padding(top = top, bottom = footerHeight + 4.dp)
+                        .width(menuWidth).absoluteOffset {
+                            val limit = ((rowWidth - menuWidth) / 2).roundToPx()
+                            IntOffset((speedCenter - rowWidth.roundToPx() / 2).coerceIn(-limit, limit), 0)
+                        },
+                )
             }
         }
     }
@@ -438,25 +533,77 @@ private fun AutoHide(player: LocalPlayer, controls: PlayerControls, menu: Boolea
 /** 画幅与字幕共用手势面板，选择后回到原播放位置。 */
 @Composable
 private fun FramePicker(player: LocalPlayer, modifier: Modifier, close: () -> Unit) {
-    Column(modifier.testTag("frame-picker")) {
+    Column(modifier.testTag("frame-picker"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (choices in VideoFrame.entries.chunked(3)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (choice in choices) {
                     val active = player.framing == choice && (player.smartFrame || player.zoom == 1f)
                     val label = choice.label?.let { stringResource(it) } ?: choice.key
-                    Box(
-                        Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
-                            .background(if (active) { Orange.copy(alpha = 0.16f) } else { Color.Transparent })
+                    val shape = RoundedCornerShape(16.dp)
+                    Column(
+                        Modifier.weight(1f).heightIn(min = 82.dp).clip(shape)
+                            .background(if (active) { Orange.copy(alpha = 0.14f) } else { Color.White.copy(alpha = 0.045f) })
+                            .border(
+                                1.dp,
+                                if (active) { Orange.copy(alpha = 0.55f) } else { Color.White.copy(alpha = 0.06f) },
+                                shape,
+                            )
                             .selectable(active, role = Role.RadioButton) {
                                 player.frame(choice)
                                 close()
-                            }.testTag("frame-${choice.key}"),
-                        contentAlignment = Alignment.Center,
+                            }.testTag("frame-${choice.key}")
+                            .padding(horizontal = 5.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterVertically),
                     ) {
-                        Text(label, color = if (active) { Orange } else { Color.White },
-                            fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                        FramePreview(choice, active)
+                        Text(
+                            label, color = if (active) { Orange } else { Color.White },
+                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, lineHeight = 16.sp,
+                            maxLines = 2, textAlign = TextAlign.Center,
+                        )
                     }
                 }
+                repeat(3 - choices.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+/** 画幅选项用真实比例的小画面预览，填满模式以裁切内框区分。 */
+@Composable
+private fun FramePreview(choice: VideoFrame, active: Boolean) {
+    val outerShape = RoundedCornerShape(7.dp)
+    val ratio = (choice.ratio ?: (16.0 / 9.0)).toFloat()
+    val width = if (ratio >= 42f / 24f) { 42.dp } else { 24.dp * ratio }
+    val height = if (ratio >= 42f / 24f) { 42.dp / ratio } else { 24.dp }
+    Box(
+        Modifier.width(52.dp).height(34.dp).clip(outerShape)
+            .background(Color.Black.copy(alpha = 0.42f))
+            .border(1.dp, Color.White.copy(alpha = 0.12f), outerShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.width(width).height(height).clip(RoundedCornerShape(3.dp))
+                .background(
+                    when {
+                        choice == VideoFrame.FILL -> Orange.copy(alpha = 0.34f)
+                        active -> Orange.copy(alpha = 0.20f)
+                        else -> Color.White.copy(alpha = 0.08f)
+                    },
+                )
+                .border(
+                    1.5.dp,
+                    if (choice == VideoFrame.FILL || active) { Orange } else { Color.White.copy(alpha = 0.72f) },
+                    RoundedCornerShape(3.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (choice == VideoFrame.FILL) {
+                Box(Modifier.width(10.dp).height(10.dp).border(1.dp, Orange, RoundedCornerShape(2.dp)))
+            }
+            if (choice == VideoFrame.SMART) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Orange.copy(alpha = 0.65f)))
             }
         }
     }
@@ -467,25 +614,26 @@ private fun FramePicker(player: LocalPlayer, modifier: Modifier, close: () -> Un
 private fun PlayerHeader(
     player: LocalPlayer, title: String, back: () -> Unit, open: (PlayerPanel) -> Unit, controls: PlayerControls,
 ) {
-    Row(Modifier.fillMaxWidth().testTag("player-header"), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = back) {
-            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(26.dp), Color.White)
-        }
-        Text(title, Modifier.weight(1f).padding(start = 6.dp, end = 12.dp), color = Color.White,
-            fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Row(
+        Modifier.fillMaxWidth().testTag("player-header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        LocalIconButton(R.drawable.ic_back, R.string.back, click = back)
+        Text(
+            title, Modifier.weight(1f).padding(start = 2.dp, end = 4.dp), color = Color.White,
+            fontSize = 17.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
         if (player.ready && !player.paused && !player.completed) {
-            IconButton(onClick = {
+            LocalIconButton(R.drawable.ic_unlocked, R.string.lock_controls) {
                 controls.locked = true
                 controls.visible = true
                 controls.hint = ""
                 controls.interaction++
-            }) {
-                Icon(painterResource(R.drawable.ic_unlocked), stringResource(R.string.lock_controls), Modifier.size(22.dp), Color.White)
             }
         }
-        IconButton(onClick = { open(PlayerPanel.INFO) }, enabled = player.ready) {
-            Icon(painterResource(R.drawable.ic_more), stringResource(R.string.play_tools), Modifier.size(23.dp), Color.White)
-        }
+        LocalIconButton(R.drawable.ic_more, R.string.play_tools, enabled = player.ready) { open(PlayerPanel.INFO) }
     }
 }
 
@@ -500,11 +648,12 @@ private fun SkipButton(player: LocalPlayer, forward: Boolean, controls: PlayerCo
     val scale by animateFloatAsState(if (down) { 0.8f } else { 1f }, label = "skipPress")
     IconButton(
         enabled = enabled, interactionSource = press,
-        modifier = Modifier.size(56.dp).semantics { contentDescription = label }.graphicsLayer {
+        modifier = Modifier.size(54.dp).semantics { contentDescription = label }.graphicsLayer {
             scaleX = scale
             scaleY = scale
             alpha = if (enabled) { 1f } else { 0.35f }
-        }.background(Color.Black.copy(alpha = 0.22f), CircleShape),
+        }.clip(CircleShape).background(Color.Black.copy(alpha = 0.30f))
+            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
         onClick = {
             controls.skip(player, if (forward) { step } else { -step })
         },
@@ -512,9 +661,9 @@ private fun SkipButton(player: LocalPlayer, forward: Boolean, controls: PlayerCo
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 painterResource(R.drawable.ic_replay10), null,
-                Modifier.size(32.dp).graphicsLayer { scaleX = if (forward) { -1f } else { 1f } }, Color.White,
+                Modifier.size(34.dp).graphicsLayer { scaleX = if (forward) { -1f } else { 1f } }, Color.White,
             )
-            Text(step.toString(), Modifier.padding(top = 2.dp), Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            Text(step.toString(), Modifier.padding(top = 1.dp), Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         }
     }
 }
@@ -530,16 +679,22 @@ private fun Transport(player: LocalPlayer, controls: PlayerControls) {
     val press = remember { MutableInteractionSource() }
     val down by press.collectIsPressedAsState()
     val scale by animateFloatAsState(if (down) { 0.88f } else { 1f }, label = "playPress")
-    Row(Modifier.testTag("player-transport"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(34.dp)) {
+    Row(Modifier.testTag("player-transport"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(40.dp)) {
         SkipButton(player, false, controls)
         IconButton(
             onClick = { player.toggle(); controls.interaction++ }, interactionSource = press,
-            modifier = Modifier.size(68.dp).graphicsLayer { scaleX = scale; scaleY = scale }
-                .background(Color.Black.copy(alpha = 0.42f), CircleShape),
+            modifier = Modifier.size(72.dp).graphicsLayer { scaleX = scale; scaleY = scale }
+                .background(Color.Black.copy(alpha = 0.52f), CircleShape)
+                .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape),
         ) {
             Crossfade(action, animationSpec = tween(130), label = "playState") { state ->
                 val icon = if (state == R.string.pause) { R.drawable.ic_pause } else { R.drawable.ic_play }
-                Icon(painterResource(icon), stringResource(state), Modifier.size(36.dp), Color.White)
+                Icon(
+                    painterResource(icon), stringResource(state),
+                    Modifier.size(if (icon == R.drawable.ic_play) { 32.dp } else { 30.dp })
+                        .graphicsLayer { translationX = if (icon == R.drawable.ic_play) { 1.5.dp.toPx() } else { 0f } },
+                    Color.White,
+                )
             }
         }
         SkipButton(player, true, controls)
@@ -554,7 +709,7 @@ private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
     val time = preview ?: player.displaySeconds
     val duration = player.duration.coerceAtLeast(1)
     val label = stringResource(R.string.player_time)
-    val thumbSize by animateDpAsState(if (controls.scrubbing) { 18.dp } else { 12.dp }, tween(120), label = "thumb")
+    val thumbSize by animateDpAsState(if (controls.scrubbing) { 20.dp } else { 14.dp }, tween(120), label = "thumb")
     val thickness by animateDpAsState(if (controls.scrubbing) { 7.dp } else { 4.dp }, tween(120), label = "track")
     val touches = remember { MutableInteractionSource() }
     var sliding by remember { mutableStateOf(false) }
@@ -582,15 +737,23 @@ private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
             }
         },
         thumb = {
-            Box(Modifier.size(thumbSize).background(Color.White, CircleShape))
+            Box(
+                Modifier.size(thumbSize).background(Orange.copy(alpha = if (controls.scrubbing) { 0.26f } else { 0.18f }), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier.size(if (controls.scrubbing) { 11.dp } else { 8.dp })
+                        .background(Color.White, CircleShape),
+                )
+            }
         },
         track = {
             val fraction = (time.toFloat() / duration).coerceIn(0f, 1f)
             val chapters = player.chapters
-            Box(Modifier.fillMaxWidth().height(thickness).background(Color.White.copy(alpha = 0.3f), CircleShape)
+            Box(Modifier.fillMaxWidth().height(thickness).background(Color.White.copy(alpha = 0.18f), CircleShape)
                 .drawWithCache {
-                    val gap = 6.dp.toPx()
-                    val stroke = 2.dp.toPx()
+                    val gap = 5.dp.toPx()
+                    val stroke = 1.25.dp.toPx()
                     val trackWidth = size.width
                     val positions = buildList<Float> {
                         var previous = 0f
@@ -605,11 +768,14 @@ private fun Timeline(player: LocalPlayer, controls: PlayerControls) {
                     onDrawWithContent {
                         drawContent()
                         for (offset in positions) {
-                            drawLine(Color.Black.copy(alpha = 0.72f), Offset(offset, 0f), Offset(offset, size.height), stroke)
+                            drawLine(Color.White.copy(alpha = 0.58f), Offset(offset, 0f), Offset(offset, size.height), stroke)
                         }
                     }
                 }) {
-                Box(Modifier.fillMaxWidth(fraction).height(thickness).background(Orange, CircleShape))
+                Box(
+                    Modifier.fillMaxWidth(fraction).height(thickness)
+                        .background(Brush.horizontalGradient(listOf(Color(0xFFFFB067), Orange)), CircleShape),
+                )
             }
         },
     )
@@ -629,22 +795,17 @@ private fun TimeLabel(player: LocalPlayer, controls: PlayerControls, modifier: M
 private fun PlayerFooter(
     player: LocalPlayer,
     controls: PlayerControls,
-    episode: Episode?,
+    endNotice: Int?,
     next: (() -> Unit)?,
     landscape: Boolean,
     compact: Boolean,
-    shown: Boolean,
     open: (PlayerPanel) -> Unit,
     iconOnly: Boolean,
+    rates: Boolean,
+    positionSpeed: (Int) -> Unit,
+    openRates: () -> Unit,
 ) {
     val activity = LocalActivity.current
-    var rates by remember(shown, landscape) { mutableStateOf(false) }
-    val closeRates = {
-        rates = false
-        controls.interaction++
-        Unit
-    }
-    BackHandler(enabled = rates && shown, onBack = closeRates)
     Column(Modifier.fillMaxWidth().testTag("player-footer")) {
         val separateTime = compact
         if (separateTime) {
@@ -653,59 +814,90 @@ private fun PlayerFooter(
         Box(Modifier.padding(horizontal = 6.dp)) {
             Timeline(player, controls)
         }
-        if (rates && shown) {
-            InlineRates(player, closeRates)
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                if (!separateTime) {
-                    TimeLabel(player, controls, Modifier.weight(1f).padding(start = 12.dp))
-                }
-                if (next != null && iconOnly) {
-                    IconButton(onClick = next, modifier = Modifier.size(48.dp)) {
-                        Icon(painterResource(R.drawable.ic_next), stringResource(R.string.next_episode), Modifier.size(22.dp), Color.White)
-                    }
-                }
-                if (next != null && !iconOnly) {
-                    TextButton(onClick = next) {
-                        Icon(painterResource(R.drawable.ic_next), null, Modifier.size(18.dp), Color.White)
-                        Text(stringResource(R.string.next_episode), Modifier.padding(start = 5.dp),
-                            color = Color.White, fontSize = 14.sp, maxLines = 1)
-                    }
-                }
-                if (separateTime) {
-                    Spacer(Modifier.weight(1f))
-                }
-                val speed = stringResource(R.string.player_speed)
-                TextButton(onClick = { rates = true; controls.interaction++ }, modifier = Modifier.semantics { contentDescription = speed }) {
-                    Text(rateLabel(player.speed), color = if (player.speed == 1.0) { Color.White } else { Orange },
-                        fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                }
-                CaptionButton(player, controls) { open(PlayerPanel.TRACKS) }
-                val mode = player.framing
-                val current = mode.label?.let { stringResource(it) } ?: mode.key
-                IconButton(
-                    onClick = { open(PlayerPanel.FRAME) }, enabled = player.ready,
-                    modifier = Modifier.size(48.dp).semantics { stateDescription = current },
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (!separateTime) {
+                TimeLabel(player, controls, Modifier.weight(1f).padding(start = 12.dp))
+            }
+            if (next != null && iconOnly) {
+                LocalIconButton(R.drawable.ic_next, R.string.next_episode, click = next)
+            }
+            if (next != null && !iconOnly) {
+                TextButton(
+                    onClick = next,
+                    modifier = Modifier.height(48.dp).clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.24f))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape),
                 ) {
-                    Icon(painterResource(R.drawable.ic_aspect), stringResource(R.string.framing), Modifier.size(24.dp),
-                        if (mode != VideoFrame.ORIGINAL || player.zoom != 1f) { Orange } else { Color.White })
+                    Icon(painterResource(R.drawable.ic_next), null, Modifier.size(18.dp), Color.White)
+                    Text(stringResource(R.string.next_episode), Modifier.padding(start = 5.dp),
+                        color = Color.White, fontSize = 14.sp, maxLines = 1)
                 }
-                IconButton(modifier = Modifier.size(48.dp), onClick = {
+            }
+            if (separateTime) {
+                Spacer(Modifier.weight(1f))
+            }
+            val speed = stringResource(R.string.player_speed)
+            val speedPress = remember { MutableInteractionSource() }
+            val speedDown by speedPress.collectIsPressedAsState()
+            val speedScale by animateFloatAsState(if (speedDown) { 0.94f } else { 1f }, label = "speedPress")
+            val speedColor by animateColorAsState(
+                if (!rates && player.speed == 1.0) { Color.White } else { Orange },
+                label = "speedColor",
+            )
+            Box(
+                Modifier.height(48.dp).widthIn(min = 56.dp).onPlaced { coordinates ->
+                    positionSpeed((coordinates.positionInParent().x + coordinates.size.width / 2f).roundToInt())
+                }.semantics { contentDescription = speed }
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = speedPress,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = openRates,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier.height(34.dp).graphicsLayer {
+                        scaleX = speedScale
+                        scaleY = speedScale
+                    }.clip(CircleShape)
+                        .background(if (rates) { Orange.copy(alpha = 0.16f) } else { Color.Black.copy(alpha = 0.24f) })
+                        .border(1.dp, if (rates) { Orange.copy(alpha = 0.4f) } else { Color.White.copy(alpha = 0.08f) }, CircleShape)
+                        .padding(horizontal = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(rateLabel(player.speed), color = speedColor, fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp, maxLines = 1)
+                }
+            }
+            CaptionButton(player, controls) { open(PlayerPanel.TRACKS) }
+            val mode = player.framing
+            val current = mode.label?.let { stringResource(it) } ?: mode.key
+            LocalIconButton(
+                R.drawable.ic_aspect, R.string.framing,
+                modifier = Modifier.semantics { stateDescription = current },
+                tint = if (mode != VideoFrame.ORIGINAL || player.zoom != 1f) { Orange } else { Color.White },
+                enabled = player.ready,
+                click = { open(PlayerPanel.FRAME) },
+            )
+            val turn = animateFloatAsState(if (landscape) { 90f } else { 0f }, tween(240), label = "rotate-direction")
+            val rotation = if (landscape) { R.string.player_portrait } else { R.string.player_landscape }
+            LocalIconButton(
+                R.drawable.ic_rotate_screen, rotation,
+                iconModifier = Modifier.graphicsLayer { rotationZ = turn.value },
+                click = {
                     controls.interaction++
                     activity?.requestedOrientation = if (landscape) {
                         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
-                }) {
-                    val label = if (landscape) { R.string.player_portrait } else { R.string.player_landscape }
-                    Icon(painterResource(R.drawable.ic_rotate_screen), stringResource(label),
-                        Modifier.size(24.dp).graphicsLayer { scaleX = if (landscape) { -1f } else { 1f } }, Color.White)
-                }
-            }
+                },
+            )
         }
-        if (episode != null && episode.number < episode.last && next == null && player.completed) {
-            Text(stringResource(R.string.missing_episode), Modifier.padding(horizontal = 12.dp), color = Orange, fontSize = 14.sp)
+        if (endNotice != null) {
+            Text(stringResource(endNotice), Modifier.padding(horizontal = 12.dp), color = Orange, fontSize = 14.sp)
         }
     }
 }
@@ -717,6 +909,14 @@ private fun CaptionButton(player: LocalPlayer, controls: PlayerControls, open: (
     val shown = stringResource(R.string.sub_on)
     val hidden = stringResource(R.string.sub_off)
     val color by animateColorAsState(if (player.subtitlesEnabled) { Orange } else { Color.White }, label = "cc-enabled")
+    val background by animateColorAsState(
+        if (player.subtitlesEnabled) { Orange.copy(alpha = 0.14f) } else { Color.Black.copy(alpha = 0.24f) },
+        label = "cc-background",
+    )
+    val border by animateColorAsState(
+        if (player.subtitlesEnabled) { Orange.copy(alpha = 0.28f) } else { Color.White.copy(alpha = 0.08f) },
+        label = "cc-border",
+    )
     Box(
         Modifier.size(48.dp).clip(CircleShape).semantics {
             if (player.subtitles.isNotEmpty()) {
@@ -741,7 +941,13 @@ private fun CaptionButton(player: LocalPlayer, controls: PlayerControls, open: (
         ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(24.dp), color)
+        Box(
+            Modifier.size(40.dp).graphicsLayer { alpha = if (enabled) { 1f } else { 0.36f } }
+                .clip(CircleShape).background(background).border(1.dp, border, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(painterResource(R.drawable.ic_cc), stringResource(R.string.tracks), Modifier.size(21.dp), color)
+        }
     }
 }
 
@@ -763,21 +969,50 @@ private fun MediaInfo(player: LocalPlayer, modifier: Modifier) {
 /** 整数倍速不带小数尾零。 */
 internal fun rateLabel(rate: Double): String = rate.toString().removeSuffix(".0") + "×"
 
-/** 倍速直接替换进度条下方的操作行；选择后原位返回，不改变暂停状态。 */
+private val rateRows = listOf(listOf(0.5, 0.75, 1.0), listOf(1.25, 1.5, 2.0))
+
+/** 倍速从按钮上方展开，浮层不参与底栏测量，选中后保留播放或暂停状态。 */
 @Composable
-private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(48.dp).testTag("inline-rates"), verticalAlignment = Alignment.CenterVertically) {
-        for (rate in listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)) {
-            val active = rate == player.speed
-            Box(
-                Modifier.weight(1f).height(48.dp).selectable(active, role = Role.RadioButton) {
-                    player.setRate(rate)
-                    close()
-                },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(rateLabel(rate), color = if (active) { Orange } else { Color.White },
-                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+private fun RateMenu(player: LocalPlayer, visible: Boolean, close: () -> Unit, modifier: Modifier) {
+    val pivot = TransformOrigin(0.5f, 1f)
+    AnimatedVisibility(
+        visible = visible, modifier = modifier,
+        enter = fadeIn(tween(110)) + scaleIn(tween(160), initialScale = 0.86f, transformOrigin = pivot),
+        exit = fadeOut(tween(95)) + scaleOut(tween(110), targetScale = 0.92f, transformOrigin = pivot),
+    ) {
+        val shape = RoundedCornerShape(20.dp)
+        Column(
+            Modifier.testTag("rate-menu").clip(shape).background(Panel.copy(alpha = 0.97f))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
+                .verticalScroll(rememberScrollState()).padding(6.dp).selectableGroup(),
+        ) {
+            for ((index, row) in rateRows.withIndex()) {
+                if (index > 0) {
+                    HorizontalDivider(Modifier.padding(horizontal = 10.dp), color = Color.White.copy(alpha = 0.10f))
+                }
+                Row(Modifier.fillMaxWidth()) {
+                    for (rate in row) {
+                        val active = player.speed == rate
+                        Box(
+                            Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
+                                .selectable(active, enabled = visible, role = Role.RadioButton) {
+                                    player.setRate(rate)
+                                    close()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                rateLabel(rate),
+                                Modifier.fillMaxWidth().padding(horizontal = 2.dp)
+                                    .background(if (active) { Orange } else { Color.Transparent }, CircleShape)
+                                    .padding(vertical = 8.dp),
+                                color = if (active) { PanelQuiet } else { Color.White },
+                                fontWeight = if (active) { FontWeight.Bold } else { FontWeight.Medium },
+                                fontSize = 14.sp, textAlign = TextAlign.Center, maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -785,10 +1020,12 @@ private fun InlineRates(player: LocalPlayer, close: () -> Unit) {
 
 /** 面板直接读取当前文件轨道，音轨与字幕的相同编号互不影响。 */
 @Composable
-private fun TrackPicker(player: LocalPlayer, modifier: Modifier, captions: SubtitleSession, visible: Boolean) {
+private fun TrackPicker(
+    player: LocalPlayer, modifier: Modifier, captions: SubtitleSession, visible: Boolean, landscape: Boolean,
+) {
     var sound by remember(visible) { mutableStateOf(false) }
     val primaryIndex = remember(player.subtitles) { player.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0) }
-    val primaryList = remember(player) { LazyListState(primaryIndex) }
+    val primaryList = remember(player, player.subtitlesEnabled) { LazyListState(primaryIndex) }
     LaunchedEffect(visible, primaryIndex) {
         if (!visible && (primaryList.firstVisibleItemIndex != primaryIndex || primaryList.firstVisibleItemScrollOffset != 0)) {
             primaryList.requestScrollToItem(primaryIndex)
@@ -800,7 +1037,7 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, captions: Subti
     } else {
         player.subtitles
     }
-    Column(modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (landscape) { 4.dp } else { 8.dp })) {
         if (captions.aligning) {
             CaptionTimeline(player, captions::back)
             return@Column
@@ -813,65 +1050,78 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, captions: Subti
             SubtitlePicker(captions, player) {}
             return@Column
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (kind in listOf(false, true)) {
-                    val label = if (kind) { R.string.audio } else { R.string.subtitles }
-                    val selected = sound == kind
-                    val tint by animateColorAsState(if (selected) { Color.White } else { Muted }, label = "trackTab")
-                    val underline by animateFloatAsState(if (selected) { 1f } else { 0f }, tween(160), label = "trackUnderline")
-                    Box(Modifier.height(48.dp).clip(RoundedCornerShape(10.dp)).selectable(selected, role = Role.Tab) {
-                        if (!selected) {
-                            captions.leave()
-                            secondary = false
-                            sound = kind
-                        }
-                    }.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                        Text(stringResource(label), color = tint, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Box(Modifier.align(Alignment.BottomCenter).width(22.dp).height(3.dp)
-                            .graphicsLayer { scaleX = underline }.background(Orange, CircleShape))
-                    }
-                }
+        SheetSegmented(
+            options = listOf(
+                SheetSegment(stringResource(R.string.subtitles), R.drawable.ic_cc),
+                SheetSegment(stringResource(R.string.audio), R.drawable.ic_volume),
+            ),
+            selected = if (sound) { 1 } else { 0 },
+            modifier = Modifier.fillMaxWidth(),
+            role = Role.Tab,
+        ) { index ->
+            val nextSound = index == 1
+            if (nextSound != sound) {
+                captions.leave()
+                secondary = false
+                sound = nextSound
             }
-            if (!sound && tracks.isNotEmpty()) {
-                if (player.subtitlesEnabled && (!secondary || player.secondaryId != null)) {
-                    IconButton(onClick = { captions.tuning = true }) {
-                        Icon(painterResource(R.drawable.ic_tune), stringResource(R.string.caption_tune),
-                            Modifier.size(21.dp), Color.White)
-                    }
-                }
+        }
+        if (!sound && tracks.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val canTune = player.subtitlesEnabled && (!secondary || player.secondaryId != null)
+                LocalIconButton(
+                    R.drawable.ic_tune, R.string.caption_tune,
+                    enabled = canTune, background = false,
+                    click = { captions.tuning = true },
+                )
+                Text(
+                    stringResource(R.string.sub_toggle), Modifier.weight(1f), color = Muted,
+                    fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
                 val label = stringResource(R.string.sub_toggle)
                 Switch(
                     checked = player.subtitlesEnabled,
                     onCheckedChange = { player.toggleSubtitles() },
-                    modifier = Modifier.padding(end = 8.dp).testTag("subtitle-toggle")
+                    colors = waveSwitchColors(),
+                    modifier = Modifier.padding(end = 4.dp).testTag("subtitle-toggle")
                         .semantics { contentDescription = label },
                 )
             }
         }
-        HorizontalDivider(color = Color.White.copy(alpha = 0.11f))
+        SheetDivider()
         if (!sound && player.subtitlesEnabled && tracks.size > 1) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (second in listOf(false, true)) {
-                    val active = secondary == second
-                    val label = if (second) { R.string.secondary_caption } else { R.string.primary_caption }
-                    Box(Modifier.weight(1f).clip(CircleShape).background(if (active) { Ink } else { Color.Transparent })
-                        .selectable(active, role = Role.Tab) { secondary = second }.height(40.dp),
-                        contentAlignment = Alignment.Center) {
-                        Text(stringResource(label), color = if (active) { Orange } else { Muted }, fontSize = 14.sp)
-                    }
-                }
-            }
+            SheetSegmented(
+                options = listOf(
+                    SheetSegment(stringResource(R.string.primary_caption)),
+                    SheetSegment(stringResource(R.string.secondary_caption)),
+                ),
+                selected = if (secondary) { 1 } else { 0 },
+                modifier = Modifier.fillMaxWidth(),
+                height = 44.dp,
+                role = Role.Tab,
+            ) { index -> secondary = index == 1 }
         }
         if (secondary) {
             val alternatives = remember(tracks) { tracks.filterNot { it.selected } }
             val secondaryList = remember(player) {
                 LazyListState(alternatives.indexOfFirst { it.id == player.secondaryId } + 1)
             }
-            LazyColumn(Modifier.heightIn(max = 312.dp), state = secondaryList) {
-                item { TrackRow(stringResource(R.string.no_secondary), "", player.secondaryId == null) { player.selectSecondary(null) } }
+            LazyColumn(
+                Modifier.weight(1f),
+                state = secondaryList,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                item {
+                    TrackRow(stringResource(R.string.no_secondary), "", player.secondaryId == null) {
+                        player.selectSecondary(null)
+                    }
+                }
                 items(alternatives, key = { it.id }) { track ->
+                    SheetDivider(inset = true)
                     TrackRow(track.name.ifBlank { stringResource(R.string.track_number, track.id) },
                         track.codec, track.id == player.secondaryId) { player.selectSecondary(track.id) }
                 }
@@ -884,16 +1134,26 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, captions: Subti
             } else {
                 primaryList
             }
-            LazyColumn(Modifier.padding(top = 8.dp).heightIn(max = 312.dp), state = list) {
+            LazyColumn(
+                Modifier.weight(1f).padding(top = 2.dp),
+                state = list,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 if (sound && tracks.isEmpty()) {
                     item { Text(stringResource(R.string.no_audio), Modifier.padding(14.dp), color = Muted) }
                 }
                 items(tracks, key = { it.id }) { track ->
+                    if (track.id != tracks.first().id) {
+                        SheetDivider(inset = true)
+                    }
                     val name = track.name.ifBlank { stringResource(R.string.track_number, track.id) }
                     val description = remember(track.attributes, track.codec) {
-                        listOf(track.attributes, track.codec).filter(String::isNotBlank).joinToString(" · ")
+                        listOf(track.attributes, audioCodecLabel(track.codec)).filter(String::isNotBlank).joinToString(" · ")
                     }
                     TrackRow(name, description, track.selected) { player.selectTrack(sound, track.id) }
+                }
+                if (!sound && visible && player.serverCaptions.isNotEmpty()) {
+                    item(key = "server-captions") { ServerCaptionChoices(player) }
                 }
             }
         }
@@ -908,19 +1168,40 @@ private fun TrackPicker(player: LocalPlayer, modifier: Modifier, captions: Subti
 /** 选中状态使用原生回读值，同时展示封装内的编码类型。 */
 @Composable
 internal fun TrackRow(name: String, codec: String, selected: Boolean, choose: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    val background by animateColorAsState(
+        if (selected) { Orange.copy(alpha = 0.12f) } else { Color.Transparent },
+        label = "trackBackground",
+    )
+    val outline by animateColorAsState(
+        if (selected) { Orange.copy(alpha = 0.28f) } else { Color.White.copy(alpha = 0.045f) },
+        label = "trackOutline",
+    )
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-            .background(if (selected) { Orange.copy(alpha = 0.1f) } else { Color.Transparent })
+        Modifier.fillMaxWidth().clip(shape)
+            .background(background)
+            .border(1.dp, outline, shape)
             .selectable(selected, role = Role.RadioButton, onClick = choose)
-            .heightIn(min = 52.dp).wrapContentHeight().padding(horizontal = 14.dp, vertical = 10.dp),
+            .heightIn(min = 54.dp).wrapContentHeight().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         val color = if (selected) { Orange } else { Color.White }
-        Text(name, Modifier.weight(1f).alignByBaseline(), color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(name, Modifier.weight(1f).alignByBaseline(), color, fontSize = 15.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (codec.isNotBlank()) {
             Text(codec, Modifier.widthIn(max = 96.dp).alignByBaseline(), Muted, fontSize = 12.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Box(Modifier.width(24.dp).height(24.dp), contentAlignment = Alignment.Center) {
+            if (selected) {
+                Box(
+                    Modifier.size(20.dp).clip(CircleShape).background(Orange.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(painterResource(R.drawable.ic_check), null, Modifier.size(13.dp), Orange)
+                }
+            }
         }
     }
 }

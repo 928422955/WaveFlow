@@ -70,14 +70,14 @@ class PlaybackPolicyTest {
         }
     }
 
-    /** 蜂窝下载须明确确认，确认不能越过离线开关。 */
+    /** 下载拒绝计费热点、移动网络、非 Wi-Fi 及离线状态。 */
     @Test
-    fun downloadStopsOnNetworkChange() {
-        assertTrue(canDownload(Connection.NON_CELLULAR, offline = false))
-        assertFalse(canDownload(Connection.CELLULAR, offline = false))
-        assertTrue(canDownload(Connection.CELLULAR, offline = false, confirmed = true))
-        assertFalse(canDownload(Connection.CELLULAR, offline = true, confirmed = true))
-        assertFalse(canDownload(Connection.UNAVAILABLE, offline = false))
-        assertFalse(canDownload(Connection.NON_CELLULAR, offline = true))
+    fun downloadRequiresUnmeteredWifi() {
+        assertTrue(canDownload(wifi = true, unmetered = true, cellular = false, offline = false))
+        assertFalse(canDownload(wifi = true, unmetered = false, cellular = false, offline = false))
+        assertFalse(canDownload(wifi = false, unmetered = true, cellular = false, offline = false))
+        assertFalse(canDownload(wifi = false, unmetered = true, cellular = true, offline = false))
+        assertFalse(canDownload(wifi = true, unmetered = true, cellular = true, offline = false))
+        assertFalse(canDownload(wifi = true, unmetered = true, cellular = false, offline = true))
     }
 }

@@ -95,7 +95,7 @@ internal fun PlaybackSession(player: LocalPlayer, next: (() -> Unit)?) {
                     }
                 }
 
-                /** 与画面右侧双击采用相同的快进步长。 */
+                /** 沿用播放控制栏的快进步长。 */
                 override fun onFastForward() {
                     if (available()) {
                         player.seek(player.displaySeconds + player.gestures.forward)

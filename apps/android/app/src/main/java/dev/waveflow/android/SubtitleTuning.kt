@@ -1,12 +1,20 @@
 package dev.waveflow.android
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -15,7 +23,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -23,6 +33,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
@@ -32,31 +43,48 @@ import kotlin.math.abs
 internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Boolean = false, align: () -> Unit = {}) {
     val selected = player.subtitles.firstOrNull { if (secondary) { it.id == player.secondaryId } else { it.selected } }
     val bitmap = selected?.codec in setOf("HDMV_PGS_SUBTITLE", "DVD_SUBTITLE", "DVB_SUBTITLE", "PGS", "VOBSUB")
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = back) {
-            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.caption_hide), Modifier.size(22.dp), Color.White)
-        }
-        Text(stringResource(R.string.caption_tune), Modifier.weight(1f), color = Color.White, fontWeight = FontWeight.SemiBold)
-        TextButton(onClick = {
-            if (secondary) {
-                player.adjustSecondary(90, 76)
-                return@TextButton
-            }
-            player.resetTiming()
-            if (!bitmap) {
-                player.adjustSubtitles(100, 0, 0)
-            }
-        }) {
+    Row(
+        Modifier.fillMaxWidth().padding(end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LocalIconButton(R.drawable.ic_back, R.string.caption_hide, background = false, click = back)
+        Text(
+            stringResource(R.string.caption_tune), Modifier.weight(1f), color = Color.White,
+            fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(
+            onClick = {
+                if (secondary) {
+                    player.adjustSecondary(90, 76)
+                    return@TextButton
+                }
+                player.resetTiming()
+                if (!bitmap) {
+                    player.adjustSubtitles(100, 0, 0)
+                }
+            },
+            modifier = Modifier.height(40.dp).clip(CircleShape)
+                .background(Orange.copy(alpha = 0.10f))
+                .border(1.dp, Orange.copy(alpha = 0.22f), CircleShape),
+            contentPadding = PaddingValues(horizontal = 13.dp),
+        ) {
             Text(stringResource(R.string.caption_reset), color = Orange)
         }
     }
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 12.dp)) {
+    SheetDivider()
+    Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         if (secondary) {
             if (!bitmap) {
                 val size = player.secondarySize
                 Adjustment(stringResource(R.string.caption_size), "$size%", size, 60..180, 10) {
                     player.adjustSecondary(size = it)
                 }
+            }
+            if (!bitmap) {
+                SheetDivider(inset = true)
             }
             val position = player.secondaryPosition
             Adjustment(stringResource(R.string.caption_position), "$position%", position, 60..100, 2) {
@@ -70,12 +98,24 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
             Adjustment(stringResource(R.string.caption_size), "$size%", size, 60..180, 10) {
                 player.adjustSubtitles(size = it)
             }
+            SheetDivider(inset = true)
             Adjustment(stringResource(R.string.caption_raise), "$raise%", raise, 0..40, 2) {
                 player.adjustSubtitles(raise = it)
             }
         }
+        if (!bitmap) {
+            SheetDivider(inset = true)
+        }
         if (!bitmap && player.activeCaption != null) {
-            TextButton(onClick = align) { Text(stringResource(R.string.alignment)) }
+            TextButton(
+                onClick = align,
+                modifier = Modifier.height(44.dp).clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.045f))
+                    .border(1.dp, Color.White.copy(alpha = 0.07f), CircleShape),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Text(stringResource(R.string.alignment), color = Color.White, fontSize = 14.sp)
+            }
         }
         val offset = player.subtitleOffset
         val time = String.format(LocalConfiguration.current.locales[0], "%.1f", abs(offset) / 10.0)
@@ -84,8 +124,10 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
             offset > 0 -> stringResource(R.string.caption_later, time)
             else -> stringResource(R.string.caption_seconds, time)
         }
-        Adjustment(stringResource(R.string.caption_delay), value, offset, -3000..3000, 1,
-            stringResource(R.string.caption_earlier), stringResource(R.string.caption_after)) {
+        Adjustment(
+            stringResource(R.string.caption_delay), value, offset, -3000..3000, 1,
+            stringResource(R.string.caption_earlier), stringResource(R.string.caption_after),
+        ) {
             player.adjustSubtitles(offset = it)
         }
     }
@@ -99,17 +141,55 @@ internal fun Adjustment(
     increase: String = stringResource(R.string.caption_more, label),
     change: (Int) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
-        IconButton(onClick = { change(current - step) }, enabled = current > range.first,
-            modifier = Modifier.semantics { contentDescription = decrease }) {
-            Text("−", fontSize = 24.sp, color = if (current > range.first) { Orange } else { Muted })
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            label, Modifier.weight(1f), color = Color.White, fontSize = 15.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+        AdjustmentButton(R.drawable.ic_minus, decrease, current > range.first) {
+            change(current - step)
         }
-        Text(value, Modifier.widthIn(min = 100.dp, max = 112.dp), textAlign = TextAlign.Center,
-            color = Color.White, fontSize = 14.sp)
-        IconButton(onClick = { change(current + step) }, enabled = current < range.last,
-            modifier = Modifier.semantics { contentDescription = increase }) {
-            Text("+", fontSize = 22.sp, color = if (current < range.last) { Orange } else { Muted })
+        Box(
+            Modifier.widthIn(min = 92.dp, max = 104.dp).height(38.dp).clip(shape)
+                .background(PanelQuiet).border(1.dp, Color.White.copy(alpha = 0.06f), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                value, textAlign = TextAlign.Center, color = Color.White,
+                fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+            )
+        }
+        AdjustmentButton(R.drawable.ic_plus, increase, current < range.last) {
+            change(current + step)
+        }
+    }
+}
+
+/** 校准步进按钮统一为圆形细描边，禁用时保留占位并降低对比度。 */
+@Composable
+private fun AdjustmentButton(icon: Int, label: String, enabled: Boolean, click: () -> Unit) {
+    IconButton(
+        onClick = click,
+        enabled = enabled,
+        modifier = Modifier.size(48.dp).semantics { contentDescription = label },
+    ) {
+        Box(
+            Modifier.size(36.dp).clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.045f))
+                .border(
+                    1.dp,
+                    if (enabled) { Orange.copy(alpha = 0.24f) } else { Color.White.copy(alpha = 0.06f) },
+                    CircleShape,
+                )
+                .graphicsLayer { alpha = if (enabled) { 1f } else { 0.42f } },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(painterResource(icon), null, Modifier.size(18.dp), if (enabled) { Orange } else { Muted })
         }
     }
 }

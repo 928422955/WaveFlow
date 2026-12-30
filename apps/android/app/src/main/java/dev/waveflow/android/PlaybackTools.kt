@@ -1,21 +1,22 @@
 package dev.waveflow.android
 
 import android.os.SystemClock
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,14 +34,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
@@ -82,6 +83,7 @@ internal class SleepTimer {
 private fun SleepOptions(sleep: SleepTimer) {
     val deadline = sleep.until
     var remaining by remember(deadline) { mutableIntStateOf(sleep.remaining()) }
+    val vibration = LocalHapticFeedback.current
     LaunchedEffect(deadline) {
         while (remaining > 0) {
             delay(1000L)
@@ -91,9 +93,19 @@ private fun SleepOptions(sleep: SleepTimer) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(R.string.sleep_timer), Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
         if (remaining > 0) {
-            Text(clock(remaining), Modifier.testTag("sleep-remaining"), color = Color.White)
-            TextButton(onClick = sleep::extend) {
-                Text(stringResource(R.string.extend_timer), color = Orange)
+            Text(
+                clock(remaining), Modifier.testTag("sleep-remaining").padding(end = 6.dp),
+                color = Orange, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            )
+            TextButton(
+                onClick = sleep::extend,
+                modifier = Modifier.height(40.dp).clip(CircleShape)
+                    .background(Orange.copy(alpha = 0.12f))
+                    .border(1.dp, Orange.copy(alpha = 0.24f), CircleShape),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Text(stringResource(R.string.extend_timer), color = Orange, fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -107,12 +119,26 @@ private fun SleepOptions(sleep: SleepTimer) {
                         else -> stringResource(R.string.timer_minutes, minutes)
                     }
                     val active = sleep.minutes == minutes
-                    Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(13.dp))
-                        .background(if (active) { Orange.copy(alpha = 0.15f) } else { Color.White.copy(alpha = 0.065f) })
-                        .selectable(active, role = Role.RadioButton) { sleep.set(minutes) }
+                    val shape = RoundedCornerShape(14.dp)
+                    val background by animateColorAsState(
+                        if (active) { Orange } else { Color.White.copy(alpha = 0.045f) },
+                        label = "sleepBackground",
+                    )
+                    val border by animateColorAsState(
+                        if (active) { Orange } else { Color.White.copy(alpha = 0.07f) },
+                        label = "sleepBorder",
+                    )
+                    Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
+                        .background(background)
+                        .border(1.dp, border, shape)
+                        .selectable(active, role = Role.RadioButton) {
+                            vibration.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            sleep.set(minutes)
+                        }
                         .padding(horizontal = 4.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
-                        Text(label, color = if (active) { Orange } else { Color.White }, fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, lineHeight = 18.sp)
+                        Text(label, color = if (active) { Ink } else { Color.White }, fontSize = 14.sp,
+                            fontWeight = if (active) { FontWeight.SemiBold } else { FontWeight.Medium },
+                            textAlign = TextAlign.Center, lineHeight = 18.sp)
                     }
                 }
             }
@@ -134,20 +160,19 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
         }
     }
     var tab by remember(options) { mutableIntStateOf(options.first()) }
+    val tabOptions = options.map { label -> SheetTab(stringResource(label), "tools-$label") }
     val tabs = @Composable { buttons: Modifier ->
-        LazyRow(buttons) {
-            itemsIndexed(options) { _, label ->
-                TextButton({ tab = label }, modifier = Modifier.widthIn(min = 48.dp).testTag("tools-$label")
-                    .semantics { selected = label == tab }, contentPadding = PaddingValues(horizontal = 9.dp)) {
-                    Text(stringResource(label), color = if (label == tab) { Orange } else { Muted })
-                }
-            }
-        }
+        SheetTabRow(
+            options = tabOptions,
+            selected = options.indexOf(tab).coerceAtLeast(0),
+            modifier = buttons,
+            onSelect = { tab = options[it] },
+        )
     }
     Column(modifier.heightIn(max = 468.dp)) {
         if (tab != R.string.play_queue && tab != R.string.chapter_list) {
             tabs(Modifier.fillMaxWidth())
-            HorizontalDivider(color = Color.White.copy(alpha = 0.11f))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
         }
         when (tab) {
             R.string.media_info -> info()
@@ -176,7 +201,10 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
                     close()
                 }
             }
-            else -> LazyColumn(contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+            else -> LazyColumn(
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 item {
                     Adjustment(stringResource(R.string.audio_delay), "${player.audioDelay * 100} ms",
                         player.audioDelay, -50..50, 1, change = player::adjustAudio)

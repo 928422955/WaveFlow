@@ -1,11 +1,11 @@
 package dev.waveflow.android
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -104,12 +104,18 @@ internal fun titleArtwork(
 internal fun TitleHeading(title: String, logo: TitleLogo, tag: String, modifier: Modifier, featured: Boolean = false) {
     Box(modifier, contentAlignment = Alignment.BottomStart) {
         when (logo) {
-            TitleLogo.Loading -> Spacer(Modifier.height(if (featured) { 70.dp } else { 68.dp }))
-            TitleLogo.Absent -> Text(title, color = Color.White, fontSize = if (featured) { 27.sp } else { 29.sp }, lineHeight = 34.sp,
+            TitleLogo.Loading, TitleLogo.Absent -> Text(title, color = Color.White, fontSize = if (featured) { 27.sp } else { 29.sp }, lineHeight = 34.sp,
                 fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            is TitleLogo.Ready -> Image(logo.image, title, Modifier.fillMaxWidth(if (featured) { 0.85f } else { 0.62f })
-                .heightIn(max = if (featured) { 70.dp } else { 92.dp }).testTag(tag),
-                alignment = Alignment.BottomStart, contentScale = ContentScale.Fit)
+            is TitleLogo.Ready -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(22.dp, 1.dp).background(Color.White.copy(alpha = 0.6f)))
+                    Text(title, color = Color(0xFFFFEFDF), fontSize = 12.sp, letterSpacing = 1.2.sp,
+                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Image(logo.image, null, Modifier.fillMaxWidth(0.61f)
+                    .heightIn(max = if (featured) { 72.dp } else { 84.dp }).testTag(tag),
+                    alignment = Alignment.BottomStart, contentScale = ContentScale.Fit)
+            }
         }
     }
 }

@@ -7,9 +7,12 @@ import { createServer as createSocket } from 'node:net'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createServer } from 'vite'
+import { createServer, preview as serveBuild } from 'vite'
 import { chromium } from 'playwright-core'
 import { startMediaServer } from './media-server.mjs'
+import { localFirst,largeHome,coldHome } from './local-first.mjs'
+import { subtitleServer, verifyFiltering } from './subtitle-filtering.mjs'
+import { recordLibrarySample } from './library-metrics.mjs'
 import './fixture.mjs'
 
 const root = new URL('../../../',import.meta.url)
@@ -29,6 +32,7 @@ let vite
 let mediaServer
 let launchCopy
 let subtitleFixture
+let subtitleMock
 let stage='setup'
 
 /** 限制轮询时间，失败只报告阶段名称，不输出用户媒体路径或凭据。 */
@@ -84,19 +88,36 @@ async function freePort() {
   return port
 }
 
-/** 只连接本次进程的 WebView2，页面环境从本地 Vite 加载。 */
-async function launch() {
-  const port=await freePort()
-  vite=await createServer({
-    root:process.env.WAVEFLOW_TEST_ROOT??process.cwd(),
+/** 分包采样直接服务本次构建的静态文件，不开启 HMR 或重编译模块。 */
+async function startRenderer() {
+  const source=process.env.WAVEFLOW_TEST_ROOT??process.cwd()
+  const server={host:'127.0.0.1',port:webPort,strictPort:true}
+  if (process.env.WAVEFLOW_BENCH_BUILT==='1') {
+    assert(process.env.WAVEFLOW_TEST_ROOT && process.env.WAVEFLOW_BENCH_SERIES)
+    return serveBuild({configFile:false,root:source,build:{outDir:source},preview:server,logLevel:'error'})
+  }
+  const dev=await createServer({
+    root:source,
+    resolve:{alias:{'@':resolve(source,'src')}},
     configFile:fileURLToPath(new URL('../vite.config.ts',import.meta.url)),
     cacheDir:fileURLToPath(new URL('.local/vite-'+webPort,root)),
-    server:{host:'127.0.0.1',port:webPort,strictPort:true,watch:null,hmr:false},
+    server:{...server,watch:null,hmr:false},
     logLevel:'error'
   })
-  await vite.listen()
+  await dev.listen()
+  return dev
+}
+
+/** 只连接本次进程的 WebView2，页面环境从本地 Vite 加载。 */
+async function launch(restart=false) {
+  const port=await freePort()
+  if (process.env.WAVEFLOW_SUB_FILTER==='1') {
+    subtitleMock=await subtitleServer()
+    process.env.WAVEFLOW_TEST_SUBTITLE_PORT=String(subtitleMock.port)
+  }
+  vite??=await startRenderer()
   const args=[]
-  if (!process.env.WAVEFLOW_BENCH_SWITCH && !process.env.WAVEFLOW_DESIGN && !process.env.WAVEFLOW_BENCH_LIBRARY && !process.env.WAVEFLOW_SOAK_SECONDS && !process.env.WAVEFLOW_NETWORK_ROUNDS) {
+  if (!process.env.WAVEFLOW_LOCAL_FIRST && !process.env.WAVEFLOW_BENCH_SWITCH && !process.env.WAVEFLOW_DESIGN && !process.env.WAVEFLOW_BENCH_LIBRARY && !process.env.WAVEFLOW_SOAK_SECONDS && !process.env.WAVEFLOW_NETWORK_ROUNDS) {
     launchCopy=fileURLToPath(new URL('.local/启动测试 '+process.pid+'-'+Date.now()+'.mkv',root))
     copyFileSync(fixture+'WaveFlow 01.mkv',launchCopy)
     args.push(launchCopy,fixture+'en.srt','https://example.invalid/test.mkv',fixture+'WaveFlow 01.mkv')
@@ -125,6 +146,9 @@ async function launch() {
     await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|set_position',{label:'main',value:{Physical:{x:-16000,y:-16000}}}))
   }
   page.on('pageerror',error=>errors.push({stage,name:error.name,component:error.stack?.match(/[a-zA-Z]+\.vue[^\s)]*:\d+:\d+/)?.[0].split('?')[0]}))
+  if (restart) {
+    return
+  }
   if (launchCopy) {
     stage='open-with'
     await by('player').waitFor()
@@ -154,6 +178,24 @@ async function launch() {
   await by('add').waitFor()
 }
 
+/** 仅对临时片库做完整进程重启，最后一次正常关闭仍清理本轮凭据。 */
+async function restartLibrary() {
+  assert(process.env.WAVEFLOW_LOCAL_FIRST && dirname(sandbox)===testRoot)
+  const marker=resolve(sandbox,'keep-catalog')
+  const previous=app.pid
+  writeFileSync(marker,'restart')
+  try {
+    await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|close',{label:'main'})).catch(()=>{})
+    await until(()=>app.exitCode!==null,5000)
+    await browser.close()
+  } finally {
+    rmSync(marker,{force:true})
+  }
+  await launch(true)
+  assert.notEqual(app.pid,previous)
+  return page
+}
+
 /** 以独立于界面翻译的标记定位交互目标。 */
 function by(id) {
   return page.getByTestId(id)
@@ -174,6 +216,7 @@ async function expectNotice(pattern) {
 
 /** 从片库实际入口进入设置，等待目标分区切换完成。 */
 async function settings(section) {
+  await by('sidebar').waitFor({state:'attached'})
   assert.equal(await by('sidebar').getByTestId('settings').count(),1)
   assert.equal(await page.locator('.topbar [data-testid=settings]').count(),0)
   await by('settings').click()
@@ -333,12 +376,40 @@ async function add(kind,name,endpoint) {
   await by('save').waitFor({state:'hidden'})
 }
 
+/** 仅统计本次隔离 WebView 的窗口监听器、回收后堆大小及 DOM 数量。 */
+async function playbackResources(session,round) {
+  await session.send('HeapProfiler.collectGarbage')
+  const {usedSize}=await session.send('Runtime.getHeapUsage')
+  const {nodes}=await session.send('Memory.getDOMCounters')
+  const {result}=await session.send('Runtime.evaluate',{
+    expression:"['keydown','blur','beforeunload'].map(key=>(getEventListeners(window)[key]??[]).length)",
+    includeCommandLineAPI:true,returnByValue:true
+  })
+  assert.equal(result.value?.length,3)
+  return {round,usedSize,nodes,listeners:result.value}
+}
+
+/** 对比预热后的连续三个区间，过滤一次性初始化，不把单次堆波动当作泄漏。 */
+function verifyPlaybackResources(samples) {
+  const [first,...rest]=samples
+  for (const sample of rest) {
+    assert.deepEqual(sample.listeners,first.listeners,'Window listeners changed after leaving playback')
+  }
+  for (const [field,budget] of [['usedSize',4*1024*1024],['nodes',300]]) {
+    const growing=rest.every((sample,index)=>sample[field]>samples[index][field])
+    assert(!growing || rest.at(-1)[field]-first[field]<=budget,'Sustained playback growth: '+field)
+  }
+}
+
 /** 在同一个 WebView 内按帧计时，开片以时钟前进为准，返回需片库可交互。 */
 async function benchmarkSwitch() {
   await add('local','Switch',fixture)
   await by('video').first().waitFor()
+  const lifecycle=process.env.WAVEFLOW_BENCH_LIFECYCLE==='1'
+  const session=lifecycle?await page.context().newCDPSession(page):undefined
+  const resources=[]
   const samples=[]
-  for (let round=0;round<11;round++) {
+  for (let round=0;round<=(lifecycle?30:10);round++) {
     const sample=await page.evaluate(async()=>{
       const start=performance.now()
       const movie=()=>document.querySelector('[data-testid="video"]')
@@ -364,6 +435,14 @@ async function benchmarkSwitch() {
     assert.equal((await snapshot()).loaded,false)
     samples.push(sample)
     await sleep(300)
+    if (session && round%10===0) {
+      resources.push(await playbackResources(session,round))
+    }
+  }
+  if (session) {
+    await session.detach()
+    writeFileSync(new URL('.local/playback-lifecycle.json',root),JSON.stringify(resources,null,2))
+    verifyPlaybackResources(resources)
   }
   const warm=samples.slice(1)
   const percentile=(column,ratio)=>warm.map(row=>row[column]).sort((left,right)=>left-right)[Math.ceil(warm.length*ratio)-1]
@@ -1433,8 +1512,34 @@ async function measureLibrary(count,extra) {
   const posters=mediaServer.fixture.posters
   await page.evaluate(withPosters=>{
     document.addEventListener('submit',()=>performance.mark('source-submit'),{once:true,capture:true})
+    if (withPosters) {
+      /** 首张图片加载与下一帧之间的间隔可区分网络和渲染停顿。 */
+      function onImage(event) {
+        if (event.target.closest?.('[data-rail=unwatched] .artwork')) {
+          performance.mark('poster-loaded')
+          document.removeEventListener('load',onImage,true)
+        }
+      }
+      document.addEventListener('load',onImage,true)
+      const tasks=new PerformanceObserver(list=>{
+        for (const entry of list.getEntries()) {
+          performance.mark('poster-task',{startTime:entry.startTime,detail:Math.round(entry.duration)})
+        }
+      })
+      tasks.observe({type:'longtask'})
+      document.addEventListener('waveflow-posters-ready',()=>tasks.disconnect(),{once:true})
+    }
+    let previousFrame=0
+    let longestFrame=0
+    let frames=0
     /** 首屏只计入横向片架与视口交集内实际解码的海报。 */
     function measurePosters() {
+      const now=performance.now()
+      if (previousFrame) {
+        longestFrame=Math.max(longestFrame,now-previousFrame)
+      }
+      previousFrame=now
+      frames++
       const rail=document.querySelector('[data-rail=unwatched]')
       const bounds=rail.getBoundingClientRect()
       const visible=[...rail.querySelectorAll('.artwork')].filter(element=>{
@@ -1444,10 +1549,11 @@ async function measureLibrary(count,extra) {
       })
       const loaded=visible.filter(element=>element.querySelector('img')?.naturalWidth)
       if (loaded.length && !performance.getEntriesByName('first-poster').length) {
-        performance.mark('first-poster')
+        performance.mark('first-poster',{detail:{frames,longestFrameMs:Math.round(longestFrame)}})
       }
       if (loaded.length && loaded.length===visible.length) {
         performance.mark('visible-posters',{detail:visible.length})
+        document.dispatchEvent(new Event('waveflow-posters-ready'))
         return
       }
       requestAnimationFrame(measurePosters)
@@ -1457,6 +1563,7 @@ async function measureLibrary(count,extra) {
         return
       }
       observer.disconnect()
+      performance.mark('cards-mounted',{detail:document.querySelectorAll('[data-rail=unwatched] .contour').length})
       requestAnimationFrame(()=>requestAnimationFrame(()=>performance.mark('first-cards')))
       if (withPosters) {
         requestAnimationFrame(measurePosters)
@@ -1472,10 +1579,15 @@ async function measureLibrary(count,extra) {
   const cardsMs=await page.evaluate(()=>Math.round(performance.measure('submit-to-cards','source-submit','first-cards').duration))
   const mounted=await by('video').count()
   assert(mounted>0 && mounted<=24)
+  if (!process.env.WAVEFLOW_BENCH_SERIES) {
+    assert.equal(mediaServer.fixture.rootReads,1,'Adding a source must reuse the validated root')
+  }
   const unwatched=await page.locator('.shelf:has([data-rail=unwatched]) h2 small').innerText()
   assert.equal(unwatched.trim(),'10000')
   if (mediaServer.fixture.pages) {
     assert(mediaServer.fixture.pages.length<=16,'Expected fewer than 17 requests for 10,000 movies')
+    assert.deepEqual(mediaServer.fixture.pages.map(({start,limit})=>[start,limit]),
+      [[0,200],...Array.from({length:13},(_,index)=>[200+index*800,800])])
   }
   let posterStats
   if (posters) {
@@ -1483,15 +1595,28 @@ async function measureLibrary(count,extra) {
     await page.waitForFunction(()=>performance.getEntriesByName('visible-posters').length,null,{timeout:8000})
     await until(()=>posters.active===0)
     posterStats=await page.evaluate(()=>({
+      fallbacks:performance.getEntriesByName('cards-mounted')[0].detail,
+      mountedMs:Math.round(performance.measure('mounted','source-submit','cards-mounted').duration),
+      imageMs:performance.getEntriesByName('poster-loaded').length?Math.round(performance.measure('image','source-submit','poster-loaded').duration):undefined,
+      longTasks:performance.getEntriesByName('poster-task').map(entry=>entry.detail),
+      ...performance.getEntriesByName('first-poster')[0].detail,
       firstMs:Math.round(performance.measure('first','source-submit','first-poster').duration),
       visibleMs:Math.round(performance.measure('visible','source-submit','visible-posters').duration),
       visible:performance.getEntriesByName('visible-posters')[0].detail
     }))
     posterStats.requests=posters.paths.length
+    if (posterStats.imageMs!==undefined) {
+      posterStats.frameWaitMs=posterStats.firstMs-posterStats.imageMs
+    }
+    posterStats.requestDelayMs=Math.round(posters.started-mediaServer.fixture.directoryEnd)
+    posterStats.requestsMs=Math.round(posters.finished-posters.started)
     posterStats.peak=posters.peak
     assert(posters.peak>0 && posters.peak<=4)
     assert(posters.paths.length>=posterStats.visible && posters.paths.length<mounted)
     assert.equal(new Set(posters.paths).size,posters.paths.length)
+    if (!process.env.WAVEFLOW_BENCH_SERIES) {
+      assert.equal(posterStats.fallbacks,0,'Known posters should not paint fallback artwork while loading')
+    }
     checks.push(stage)
   }
   stage='rail-history'
@@ -1517,12 +1642,50 @@ async function measureLibrary(count,extra) {
   await by('layout-editor').waitFor({state:'hidden'})
   await until(async()=>await first.evaluate(element=>element.clientWidth)===initialWidth)
   checks.push(stage)
+  if (!process.env.WAVEFLOW_BENCH_SERIES) {
+    stage='bounded-poster-rail'
+    const firstKey=await rail.locator('.cover-card').first().getAttribute('data-card')
+    const mountedInRail=await rail.locator('.tile').count()
+    assert(await rail.evaluate(element=>element.scrollWidth<40000))
+    stage='bounded-poster-rebase'
+    await rail.evaluate(element=>{
+      const [first,second]=element.querySelectorAll('.tile')
+      element.scrollLeft=(second.getBoundingClientRect().left-first.getBoundingClientRect().left)*95
+    })
+    await until(async()=>await rail.locator('.cover-card').first().getAttribute('data-card')!==firstKey)
+    await until(async()=>rail.evaluate(element=>{
+      const bounds=element.getBoundingClientRect()
+      return [...element.querySelectorAll('.cover-card')].some(card=>{
+        const rect=card.getBoundingClientRect()
+        return card.textContent.includes('Film 95') && rect.left>=bounds.left && rect.right<=bounds.right
+      })
+    }))
+    stage='bounded-poster-tail'
+    await rail.evaluate(element=>{element.scrollLeft=element.scrollWidth})
+    await until(async()=> (await rail.locator('.cover-card').last().innerText()).includes('Film 9999'))
+    assert.equal(await rail.locator('.tile').count(),mountedInRail)
+    assert(await rail.evaluate(element=>element.scrollWidth-element.scrollLeft-element.clientWidth<2))
+    const tail=await rail.locator('.cover-card').last().getAttribute('data-card')
+    stage='bounded-poster-history'
+    await by('tab-movies').click()
+    await by('nav-back').click()
+    await until(async()=>await rail.locator('.cover-card').last().getAttribute('data-card')===tail)
+    assert(await rail.evaluate(element=>element.scrollWidth-element.scrollLeft-element.clientWidth<2))
+    stage='bounded-poster-start'
+    await rail.evaluate(element=>{element.scrollLeft=0})
+    await until(async()=>await rail.locator('.cover-card').first().getAttribute('data-card')===firstKey)
+    assert.equal(mediaServer.fixture.directoryRequests,requests)
+    checks.push('bounded-poster-rail')
+  }
   stage='rail-history'
   await shortcuts.evaluate(element=>element.scrollLeft=element.scrollWidth)
   const shortcutOffset=await shortcuts.evaluate(element=>element.scrollLeft)
   assert(shortcutOffset>0)
-  await rail.evaluate(element=>element.scrollLeft=element.clientWidth)
-  const left=await rail.evaluate(element=>element.scrollLeft)
+  const left=await rail.evaluate(async element=>{
+    element.scrollLeft=element.clientWidth
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    return element.scrollLeft
+  })
   assert(left>0)
   await by('tab-movies').click()
   const viewport=page.locator('.cinema')
@@ -1531,11 +1694,16 @@ async function measureLibrary(count,extra) {
   assert(top>0)
   await page.keyboard.press('Enter')
   await by('movie-detail').waitFor()
+  stage='rail-history-grid'
   await by('nav-back').click()
   await until(async()=>Math.abs(await viewport.evaluate(element=>element.scrollTop)-top)<2)
+  stage='rail-history-horizontal'
   await by('nav-back').click()
   await until(async()=>Math.abs(await rail.evaluate(element=>element.scrollLeft)-left)<2)
   assert(Math.abs(await shortcuts.evaluate(element=>element.scrollLeft)-shortcutOffset)<2)
+  await settings('general')
+  await closeSettings()
+  stage='rail-history-forward'
   await by('nav-forward').click()
   await until(async()=>Math.abs(await viewport.evaluate(element=>element.scrollTop)-top)<2)
   assert.equal(requests,mediaServer.fixture.directoryRequests)
@@ -1560,17 +1728,26 @@ async function measureLibrary(count,extra) {
     const result={sources:count,total:10000,mounted,readyMs,cardsMs,posterStats,cachedMs,progressMs}
     checks.push(result)
     writeFileSync(new URL('.local/library-bench.json',root),JSON.stringify(result))
+    recordLibrarySample(root,result)
     await by('source-menu').click()
     await requestSourceRemoval(by('source'))
     await by('confirm-remove').click()
     await by('source').waitFor({state:'detached'})
     return
   }
+  stage='library-search'
   const searchMs=await page.evaluate(async()=>{
     const input=document.querySelector('[data-testid=search]')
     const before=performance.now()
     input.value='Film 9999'
     input.dispatchEvent(new Event('input',{bubbles:true}))
+    while (performance.now()-before<3000) {
+      const results=document.querySelectorAll('[data-testid=video]')
+      if (results.length===1 && results[0].textContent.includes(input.value)) {
+        break
+      }
+      await new Promise(requestAnimationFrame)
+    }
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
     return Math.round(performance.now()-before)
   })
@@ -1580,16 +1757,28 @@ async function measureLibrary(count,extra) {
   await by('video').click()
   await by('movie-detail').waitFor()
   const beforePlay=mediaServer.fixture.directoryRequests
+  await by('detail-play').evaluate(button=>{window.detailPlaybackButton=button})
   await by('detail-play').press('Enter')
   await until(async()=> (await snapshot()).position>0.25)
+  if (!process.env.WAVEFLOW_BENCH_SERIES) {
+    assert.equal(await by('movie-detail').count(),0)
+    assert.equal(await by('sidebar').count(),0)
+  }
   await by('back').click()
   await by('movie-detail').waitFor()
+  stage='detail-playback-focus'
+  assert(await by('detail-play').evaluate(button=>{
+    const same=button===window.detailPlaybackButton
+    delete window.detailPlaybackButton
+    return same
+  }))
   await until(async()=>by('detail-play').evaluate(button=>button===document.activeElement),2500)
+  stage='filtered-history-focus'
   await page.keyboard.press('Escape')
   assert.equal(await by('search').inputValue(),'Film 9999')
   await until(async()=>by('video').evaluate(button=>button===document.activeElement),2500)
   assert.equal(mediaServer.fixture.directoryRequests,beforePlay)
-  checks.push(stage)
+  checks.push('filtered-playback-return')
   const globalStart=performance.now()
   stage='global-query'
   await by('find-all').click()
@@ -1647,6 +1836,10 @@ async function measureLibrary(count,extra) {
   assert.equal(await page.locator('.shelf:has([data-rail=movies]) h2 small').innerText(),'10000')
   assert.equal(await by('video').count(),24)
   assert((await by('poster-facts').first().innerText()).includes(count+' 个片源'))
+  if (!process.env.WAVEFLOW_BENCH_SERIES) {
+    phases.unsharedBytes=await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('movie_library')).byteLength)
+    assert(phases.bytes<phases.unsharedBytes,'Identical directory entries must share payloads')
+  }
   if (process.env.WAVEFLOW_BENCH_SOURCES) {
     phases.progressMs=await benchShelfRefresh()
     stage='cached-library-tabs'
@@ -1749,20 +1942,31 @@ async function measureLibrary(count,extra) {
             await Promise.all(animations.map(animation=>animation.finished))
           }
           const started=performance.now()
+          let previous=started
+          let longestFrame=0
+
+          /** 记录从点击到首张目标卡片绘制期间的最长帧等待。 */
+          async function nextFrame() {
+            await new Promise(resolve=>requestAnimationFrame(resolve))
+            const now=performance.now()
+            longestFrame=Math.max(longestFrame,now-previous)
+            previous=now
+          }
+
           button.click()
           const clicked=performance.now()
           await Promise.resolve()
           const flushed=performance.now()
-          await new Promise(resolve=>requestAnimationFrame(resolve))
+          await nextFrame()
           while (!document.querySelector('[data-rail=unwatched] [data-testid=video]') ||
                  document.querySelector('[data-testid=source-menu] .cut')?.textContent!==button.title) {
             if (performance.now()-started>5000) {
               throw new Error('Selected source did not display its home rail')
             }
-            await new Promise(resolve=>requestAnimationFrame(resolve))
+            await nextFrame()
           }
           const ready=performance.now()
-          await new Promise(resolve=>requestAnimationFrame(resolve))
+          await nextFrame()
           const end=performance.now()
           const card=document.querySelector('[data-rail=unwatched] [data-testid=video]')
           if (!card || JSON.parse(card.dataset.card)[1]!==localStorage.getItem('lastSource')) {
@@ -1770,7 +1974,7 @@ async function measureLibrary(count,extra) {
           }
           return {
             total:Math.round(end-started),click:Math.round(clicked-started),flush:Math.round(flushed-clicked),
-            ready:Math.round(ready-flushed),frame:Math.round(end-ready)
+            ready:Math.round(ready-flushed),frame:Math.round(end-ready),longestFrame:Math.round(longestFrame)
           }
         },settled)
         assert.equal(await choice.getAttribute('aria-current'),'true')
@@ -1794,6 +1998,7 @@ async function measureLibrary(count,extra) {
   const result={sources:count,total:10000,mounted,readyMs,cardsMs,posterStats,cachedMs,directoryMs:Math.round(directoryEnd-directoryStart),directoryRequests,searchMs,globalMs,indexFlushMs,unifiedMs,phases,unifiedBackMs}
   checks.push(result)
   writeFileSync(new URL('.local/library-bench.json',root),JSON.stringify(result))
+  recordLibrarySample(root,result)
   stage='global-remove'
   await by('source-menu').click()
   await requestSourceRemoval(by('source'))
@@ -3197,9 +3402,17 @@ async function mergedMovies() {
   mediaServer=await startMediaServer()
   const fixture=mediaServer.fixture
   fixture.movieGroups=true
+  const expected=[]
+  /** 缓存卡片可早于后台第二页显示。按来源和页偏移验证每轮都只有一次完整读取。 */
+  async function expectDirectory(kind) {
+    expected.push([kind,'/Users/demo/Views',null],[kind,'/Users/demo/Items',null],[kind,'/Users/demo/Items','1'])
+    await until(()=>fixture.directoryRequests>=expected.length,3000)
+    assert.deepEqual(fixture.directoryTrace,expected)
+  }
   for (const kind of ['emby','jellyfin']) {
     await add(kind,kind,mediaServer.url+'/'+kind)
     await by('video').waitFor()
+    await expectDirectory(kind)
   }
   await settings('sources')
   const cards=by('source-group-servers').getByTestId('source-card')
@@ -3226,6 +3439,7 @@ async function mergedMovies() {
   await page.reload()
   await by('video').waitFor()
   const initial=await page.evaluate(()=>localStorage.getItem('lastSource'))
+  await expectDirectory('jellyfin')
   const directories=fixture.directoryRequests
   stage='unified-home'
   await by('tab-unified').click()
@@ -3277,6 +3491,7 @@ async function mergedMovies() {
   assert.equal(await by('video').count(),2)
   await page.keyboard.press('Escape')
   await page.keyboard.press('Control+k')
+  await page.locator('dialog.finder[open]').dispatchEvent('close')
   await by('find-term').fill('潮线')
   await by('merge-film').waitFor()
   assert.equal(await by('find-hit').count(),2)
@@ -3312,13 +3527,20 @@ async function mergedMovies() {
   await by('detail-copy-menu').getByRole('option').filter({hasText:'emby'}).click()
   await until(async()=>await by('detail-version').getAttribute('data-value')==='stream-A')
   assert.match(await by('detail-play').innerText(),/00:06/)
+  const cachedSidebar=await by('sidebar').elementHandle()
+  assert.equal(await page.locator('.cinema .sections').count(),0)
   await by('detail-play').click()
   await until(async()=> (await snapshot()).position>=5.9)
+  assert.equal(await by('sidebar').count(),0)
+  assert.equal(await cachedSidebar.evaluate(element=>element.isConnected),false)
   assert((await snapshot()).position<10)
   assert.equal(fixture.playedBy,'emby')
   assert.equal(mediaServer.played.at(-1),'stream-A')
   await by('back').click()
   await by('player').waitFor({state:'detached'})
+  await by('sidebar').waitFor()
+  assert(await cachedSidebar.evaluate(element=>element===document.querySelector('[data-testid=sidebar]')))
+  await cachedSidebar.dispose()
   assert.equal(await page.evaluate(()=>localStorage.getItem('lastSource')),initial)
   assert.match(await by('detail-copy').innerText(),/emby/)
   await by('detail-pin').click()
@@ -3357,7 +3579,8 @@ async function mergedMovies() {
   assert.equal(fixture.directoryRequests,directories)
   await by('tab-home').click()
   await by('video').waitFor()
-  assert(fixture.directoryRequests>directories)
+  await expectDirectory('jellyfin')
+  assert.equal(fixture.directoryRequests,directories+3)
   const afterOpen=fixture.directoryRequests
   await by('nav-back').click()
   await by('favorite').waitFor()
@@ -4217,12 +4440,17 @@ async function benchmarkNext() {
     await sleep(server.nextStreamLatency+180)
     await by('queue-next').click()
     await until(()=>server.playbackInfo.slice(requests).filter(path=>path==='/Items/ep2/PlaybackInfo').length===2)
-    await until(async()=> (await snapshot()).position>2 && !(await snapshot()).ended)
+    await until(()=>server.openingRanges.length>1)
     assert.equal(server.openingRanges[1][1],'"opening"')
-    assert(server.openingRanges.slice(2).some(([range,tag])=>[undefined,'bytes=0-'].includes(range) && !tag))
+    stage='opening-replaced-fresh-stream'
+    await until(()=>server.openingRanges.slice(2).some(([range,tag])=>[undefined,'bytes=0-'].includes(range) && !tag))
+    await until(async()=>{
+      const state=await snapshot()
+      return state.loaded && !state.ended && state.position>2 && state.position<25
+    })
     await by('back').click()
     server.replaceOpening=false
-    checks.push(stage)
+    checks.push('opening-replaced')
     await nextSeasonOpening(server)
   }
 }
@@ -4994,25 +5222,30 @@ async function exercise() {
     const qualityServer=mediaServer.fixture
     const adaptive=process.env.WAVEFLOW_ADAPTIVE==='1'
     const dual=process.env.WAVEFLOW_QUALITY_DUAL==='1'
-    /** 画质由分辨率与码率两个选择器组成；选择分辨率后按需再选码率档位。 */
+    /** 分辨率切换和同档码率调整分开操作，失败场景不等待被拒绝的目标生效。 */
     async function selectQuality(choice) {
-      const [resolution,bitrate]=choice==='direct'?['direct',undefined]:choice.split(':')
+      const [resolution,bitrate]=choice.split(':')
+      if (bitrate && await by('quality').getAttribute('data-value')===resolution) {
+        if (await by('quality-menu').count()) {
+          await page.keyboard.press('Escape')
+          await by('quality-menu').waitFor({state:'detached'})
+        }
+        await by('quality-bitrate').click()
+        assert.equal(await by('quality-bitrate-'+bitrate).count(),1)
+        await by('quality-bitrate-'+bitrate).click()
+        return
+      }
       if (!await by('quality-menu').count()) {
         await by('quality').click()
       }
       await by('quality-'+resolution).click()
-      if (!bitrate) {
-        return
-      }
-      await until(async()=> !(await by('quality').count()) || await by('quality-bitrate').isEnabled())
-      if (!await by('quality-bitrate').count()) {
-        return
-      }
-      if (await by('quality-bitrate').getAttribute('data-value')===bitrate) {
-        return
-      }
-      await by('quality-bitrate').click()
-      await by('quality-bitrate-'+bitrate).click()
+    }
+    /** 成功切档必须同时核对两个选择器，防止仅靠解码尺寸掩盖码率错误。 */
+    async function expectQuality(choice) {
+      const [resolution,bitrate]=choice.split(':')
+      await until(async()=>await by('quality').isEnabled() &&
+        await by('quality').getAttribute('data-value')===resolution &&
+        await by('quality-bitrate').getAttribute('data-value')===(bitrate??'direct'))
     }
     /** 打开画面面板后选择目标画质。 */
     async function pickQuality(choice) {
@@ -5044,7 +5277,7 @@ async function exercise() {
     if (qualityServer.hd) {
       for (let index=0;index<17;index++) {
         const resolution=index<5?'360p':index<10?'480p':index<14?'720p':'1080p'
-        qualityServer.profiles.push({resolution,bitrate:200000+index*250000})
+        qualityServer.profiles.push({resolution,bitrate:250000+index*200000})
       }
     }
     if (adaptive) {
@@ -5112,6 +5345,7 @@ async function exercise() {
           return state.loaded && state.paused && !state.seeking && state.height===height && Math.abs(state.position-12)<0.25 &&
             await by('toggle').isEnabled()
         })
+        await expectQuality(choice)
         const status=await snapshot()
         const roles=status.tracks.filter(track=>track.kind==='sub').map(track=>[track.title,track.id,track.selected])
         assert(status.tracks.some(track=>track.title==='zh.srt' && track.selected),JSON.stringify(roles))
@@ -5153,12 +5387,13 @@ async function exercise() {
       await page.keyboard.press('Escape')
       await by('picture-panel').waitFor({state:'detached'})
       checks.push(stage)
-      for (const [choice,height] of [['360p:600000',360],['480p:1500000',480],['direct',720]]) {
+      for (const [choice,height] of [['360p:900000',360],['360p:600000',360],['480p:1500000',480],['direct',720]]) {
         stage='fn-hls-'+choice
         if (!await by('picture-panel').count()) {
           await by('picture').click()
         }
         await pickQuality(choice)
+        await expectQuality(choice)
         await until(async()=>{
           const state=await snapshot()
           return state.loaded && state.paused && !state.seeking && state.height===height && Math.abs(state.position-12)<0.25
@@ -5237,12 +5472,14 @@ async function exercise() {
           }
           const started=performance.now()
           await selectQuality(choice)
+          await expectQuality(choice)
+          await expectNotice(choice==='direct'?/原画/:new RegExp(height+'p'))
           const decoded=await until(async()=>{
             const state=await snapshot()
-            return state.loaded && !state.seeking && state.width===width && state.height===height && state.paused===paused && state
+            return state.loaded && !state.seeking && state.width===width && state.height===height && state.paused===paused &&
+              (!paused || Math.abs(state.position-12)<0.25) && state
           })
           assert.equal((await signal()).transcoding,choice!=='direct')
-          await expectNotice(choice==='direct'?/原画/:new RegExp(height+'p'))
           if (paused) {
             assert(Math.abs(decoded.position-12)<0.25)
           } else {
@@ -5293,7 +5530,7 @@ async function exercise() {
     await by('track-panel').waitFor({state:'detached'})
     const switches=[
       ['360p:600000',360],
-      ['360p:900000',360],
+      ['360p:500000',360],
       ['480p:1500000',360,'oversized'],
       ['480p:1500000',360,'truncated'],
       ['480p:1500000',360,'rollback'],
@@ -5307,12 +5544,8 @@ async function exercise() {
       qualityServer.oversized=failure==='oversized'
       qualityServer.truncated=failure==='truncated'
       await by('picture').click()
-      await by('quality').click()
-      if (choice==='360p:900000') {
-        assert.equal(await by('quality-360p:900000').count(),1)
-      }
       await selectQuality(choice)
-      if (choice==='360p:900000' || failure) {
+      if (choice==='360p:500000' || failure) {
         await by('quality-rejected').waitFor()
         if (failure==='rollback') {
           assert.match(qualityServer.invalidPart,/^1500000-[56]\.ts$/)
@@ -5320,17 +5553,19 @@ async function exercise() {
         if (failure) {
           assert.deepEqual(qualityServer.resetRates.slice(-2),[1500000,600000])
         } else {
-          assert.equal(qualityServer.resetRequest.quality.bitrate,900000)
+          assert.equal(qualityServer.resetRequest.quality.bitrate,500000)
         }
         assert.equal(qualityServer.selectedBitrate,600000)
-        assert.equal(await by('quality').getAttribute('data-value'),'360p:600000')
+        await expectQuality('360p:600000')
         assert(!mediaServer.fixture.stoppedTranscode)
         await page.keyboard.press('Escape')
         await by('picture-panel').waitFor({state:'detached'})
       } else {
         stage='quality-reload-'+choice
-        await until(async()=>await by('toggle').isEnabled() && await by('picture-panel').count()===0 &&
+        await until(async()=>await by('toggle').isEnabled() && await by('picture-panel').count()===1 &&
           (choice==='direct'?mediaServer.fixture.stoppedTranscode:mediaServer.fixture.selectedBitrate===Number(choice.split(':')[1])))
+        await expectQuality(choice)
+        await closePicture()
       }
       stage=scenario
       await until(async()=>{
@@ -5429,18 +5664,19 @@ async function exercise() {
         await until(()=>qualityServer.stoppedLinks.length===2)
         assert.deepEqual([...qualityServer.tasks.entries()],[['/quality-preset-2.m3u8',600000]])
         assert.equal((await snapshot()).height,360)
-        assert.equal(await by('quality').getAttribute('data-value'),'360p:600000')
+        await expectQuality('360p:600000')
         checks.push(stage)
         stage='quality-new-job'
         qualityServer.truncated=false
         await by('quality').click()
       }
       await selectQuality(choice)
-      await by('picture-panel').waitFor({state:'detached'})
       await until(async()=>{
         const state=await snapshot()
         return state.loaded && state.paused && !state.seeking && state.height===height && Math.abs(state.position-12)<0.25
       })
+      await expectQuality(choice)
+      await closePicture()
     }
     assert.equal(qualityServer.created,previousJobs+3)
     assert.equal(qualityServer.qualityRequest.audio_guid,'second')
@@ -5452,6 +5688,14 @@ async function exercise() {
     stage='quality-separate'
     qualityServer.noReset=false
     qualityServer.separateQuality=true
+    await by('back').click()
+    await by('quick-play').click()
+    await until(async()=>{
+      const state=await snapshot()
+      return state.loaded && !state.paused && state.position>0.3
+    })
+    await by('toggle').click()
+    await until(async()=> (await snapshot()).paused)
     const separateBefore=qualityServer.streamQueries
     await by('picture').click()
     await by('quality').waitFor()
@@ -5488,11 +5732,33 @@ async function exercise() {
     checks.push(stage)
     return
   }
+  if (process.env.WAVEFLOW_LOCAL_FIRST==='cold') {
+    mediaServer=await startMediaServer()
+    await verify('cold-home',()=>coldHome({page,by,add,until,server:mediaServer,checks}))
+    return
+  }
+  if (process.env.WAVEFLOW_LOCAL_FIRST==='large') {
+    mediaServer=await startMediaServer()
+    await verify('large-home',()=>largeHome({by,add,until,server:mediaServer,checks,restartLibrary}))
+    return
+  }
+  if (process.env.WAVEFLOW_LOCAL_FIRST==='1') {
+    mediaServer=await startMediaServer()
+    await verify('local-first',()=>localFirst({page,by,add,until,server:mediaServer,checks,restartLibrary}))
+    return
+  }
   if (process.env.WAVEFLOW_OFFLINE==='1') {
     mediaServer=await startMediaServer()
+    mediaServer.fixture.brokenShowPoster=true
     await add('fn','Offline',mediaServer.url+'/')
     await by('video').waitFor()
     await until(()=>by('video').locator('img').first().evaluate(image=>image.naturalWidth>0))
+    stage='missing-poster-fallback'
+    await until(()=>mediaServer.fixture.showPosterFailed)
+    await by('folder').locator('.contour').waitFor()
+    assert.match(await by('folder').locator('.poster-name').innerText(),/雾港来信/)
+    mediaServer.fixture.brokenShowPoster=false
+    checks.push(stage)
     stage='offline-snapshot'
     mediaServer.fixture.offline=true
     await page.reload()
@@ -5561,6 +5827,15 @@ async function exercise() {
   }
   if (process.env.WAVEFLOW_SUB_PRESETS==='1') {
     await verify('subtitle-presets',subtitlePresets)
+    return
+  }
+  if (subtitleMock) {
+    await add('local','Fixtures',fixture)
+    await by('video').first().click()
+    await until(async()=> (await snapshot()).position>0.2)
+    await by('toggle').click()
+    await until(async()=> (await snapshot()).paused)
+    await verify('subtitle-filtering',()=>verifyFiltering({by,page,until,snapshot,server:subtitleMock,checks}))
     return
   }
   if (process.env.WAVEFLOW_SUB_LAYOUT==='1') {
@@ -6116,10 +6391,12 @@ async function exercise() {
         assert(await by('video').evaluate(element=>element===document.activeElement))
         await by('nav-forward').click()
         await by('movie-detail').waitFor()
+        stage='movie-history-details'
         assert.equal(mediaServer.fixture.detailRequests,details)
         await by('nav-back').click()
         await by('nav-back').click()
         await by('folder').waitFor()
+        stage='movie-history-directory'
         assert.equal(mediaServer.fixture.directoryRequests,requests)
         checks.push('movie-history')
       }
@@ -6696,6 +6973,12 @@ try {
   console.log(JSON.stringify({ok:true,checks}))
 } catch (error) {
   process.exitCode=1
+  if (page && !page.isClosed() && stage.startsWith('bounded-poster-')) {
+    errors.push(await page.locator('[data-rail=unwatched]').evaluateAll(rails=>rails.map(rail=>({
+      left:rail.scrollLeft,width:rail.clientWidth,total:rail.scrollWidth,count:rail.children.length,
+      before:rail.style.getPropertyValue('--rail-before'),after:rail.style.getPropertyValue('--rail-after')
+    }))))
+  }
   if (stage==='adaptive-decode' && page && !page.isClosed()) {
     const {width,height,paused,buffering,cache,position}=await snapshot()
     const {bytesPerSecond}=await signal()
@@ -6762,9 +7045,11 @@ try {
     })))
   }
   const assertion=typeof error.actual==='number'?{actual:error.actual,expected:error.expected}:undefined
-  console.error(JSON.stringify({ok:false,stage,checks,errors,assertion,reason:error.message.split('\n')[0]}))
+  const line=error.stack?.match(/e2e\.mjs:(\d+):/)?.[1]
+  console.error(JSON.stringify({ok:false,stage,checks,errors,assertion,line,reason:error.message.split('\n')[0]}))
 } finally {
   mediaServer?.close()
+  subtitleMock?.close()
   if (page && app?.exitCode===null) {
     await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('plugin:window|close',{label:'main'})).catch(()=>{})
     if (app.exitCode===null) {

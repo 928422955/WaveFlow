@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.lifecycle.Lifecycle
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -72,6 +73,9 @@ class PlaybackSessionTest {
             assertTrue(controller.dispatchMediaButtonEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
             controller.dispatchMediaButtonEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
             screen.waitUntil(3000) { player.paused && controller.playbackState?.state == PlaybackState.STATE_PAUSED }
+            screen.waitUntil(3000) {
+                screen.onAllNodesWithTag("playback-cover").fetchSemanticsNodes().isEmpty()
+            }
             transport.pause()
             transport.seekTo(12_800L)
             screen.waitUntil(5000) { player.seconds == 12 && controller.playbackState?.position == 12_000L }

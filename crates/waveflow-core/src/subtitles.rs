@@ -20,8 +20,10 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+mod inspection;
 mod retime;
 mod transcript;
+pub use inspection::inspect_subtitles;
 pub use retime::{Shift, retime};
 pub use transcript::{Cue, transcript};
 
@@ -207,7 +209,11 @@ fn client() -> Result<Client> {
 
 /// 限制服务响应大小，不信任缺失或不准确的 Content-Length。
 async fn bytes(request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-    let mut response = request.send().await.map_err(|_| "network")?;
+    read_bytes(request.send().await.map_err(|_| "network")?).await
+}
+
+/// 只接受成功的完整响应，保留网络和服务状态以便重试。
+async fn read_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
     match response.status().as_u16() {
         200 => {}
         401 | 403 => return Err("credentials".into()),
@@ -514,8 +520,9 @@ fn xunlei_candidate(entry: &Value, episode: Option<(u16, u16)>) -> Option<Public
         return None;
     }
     let language = entry["languages"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
         .take(8)
         .collect::<Vec<_>>()
@@ -541,9 +548,12 @@ async fn search_xunlei(
         (None, Some((season, number))) => format!("{term} S{season:02}E{number:02}"),
         _ => term.to_owned(),
     };
-    let request = client()?
-        .get("https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
-        .query(&[("name", &title)]);
+    let endpoint = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle";
+    #[cfg(debug_assertions)]
+    let endpoint = fixture_port()
+        .map(|port| format!("http://127.0.0.1:{port}/search"))
+        .unwrap_or_else(|| endpoint.into());
+    let request = client()?.get(endpoint).query(&[("name", &title)]);
     let data: Value = serde_json::from_slice(&bytes(request).await?).map_err(|_| "protocol")?;
     if data["code"].as_i64() != Some(0) {
         return Err("server".into());
@@ -556,8 +566,28 @@ async fn search_xunlei(
         .filter_map(|entry| xunlei_candidate(entry, explicit.or(episode)))
         .filter(|hit| seen.insert(hit.url.clone()))
         .take(300)
-        .collect();
+        .collect::<Vec<_>>();
+    #[cfg(debug_assertions)]
+    let entries = if let Some(port) = fixture_port() {
+        let mut local = entries;
+        for entry in &mut local {
+            entry.url = Url::parse(&format!("http://127.0.0.1:{port}{}", entry.url.path()))
+                .map_err(|_| "protocol")?;
+        }
+        local
+    } else {
+        entries
+    };
     Ok((title, entries))
+}
+
+/// 只在隔离调试进程允许回环服务，端口零表示禁止访问公网字幕服务。
+#[cfg(debug_assertions)]
+fn fixture_port() -> Option<u16> {
+    std::env::var_os("WAVEFLOW_E2E")?;
+    std::env::var("WAVEFLOW_TEST_SUBTITLE_PORT")
+        .ok()
+        .map(|port| port.parse().unwrap_or(0))
 }
 
 /// 迅雷按片名检索，OpenSubtitles 按 IMDb 编号和季集检索。
@@ -567,6 +597,10 @@ pub async fn search_public(
     episode: Option<(u16, u16)>,
 ) -> Result<(String, Vec<PublicSubtitle>)> {
     let term = public_term(query)?;
+    #[cfg(debug_assertions)]
+    if fixture_port().is_some_and(|port| port == 0 || provider != PublicProvider::Xunlei) {
+        return Ok((term.into(), Vec::new()));
+    }
     if provider == PublicProvider::Xunlei {
         if valid_imdb(term) {
             return Ok((String::new(), Vec::new()));
@@ -733,6 +767,18 @@ fn validate_public(data: &[u8], suffix: &str) -> Result<()> {
     valid.then_some(()).ok_or_else(|| "protocol".into())
 }
 
+/// 只对成功读完的正文进行解码与格式判断，不包含网络和存储操作。
+fn validated_text(file: &Path, data: Vec<u8>, language: &str) -> Result<Vec<u8>> {
+    let content = subtitle_utf8(data, language)?;
+    validate_public(
+        &content,
+        file.extension()
+            .and_then(|ext| ext.to_str())
+            .ok_or("invalid")?,
+    )?;
+    Ok(content)
+}
+
 impl Catalog {
     /// OpenSubtitles 统一下发 SRT；迅雷保留原始格式，缓存目录不接受前端路径。
     fn public_path(&self, provider: PublicProvider, id: u64, name: &str) -> Result<PathBuf> {
@@ -754,11 +800,19 @@ impl Catalog {
     }
 
     /// 仅正文损坏时尝试同版本副本，限流、网络和存储错误立即返回；缓存使用真实内容编号。
-    pub async fn download_public(&self, candidates: &[PublicSubtitle]) -> Result<(PathBuf, u64)> {
+    pub async fn download_public(
+        &self,
+        candidates: &[PublicSubtitle],
+        rejected: &mut HashSet<Url>,
+    ) -> Result<(PathBuf, u64)> {
         for entry in candidates {
             match self.download_copy(entry).await {
                 Ok(file) => return Ok((file, entry.id)),
-                Err(error) if error == "protocol" => continue,
+                Err(error) if error == "invalidContent" => {
+                    if entry.provider == PublicProvider::Xunlei {
+                        rejected.insert(entry.url.clone());
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -771,19 +825,42 @@ impl Catalog {
             return Ok(path);
         }
         let file = self.public_path(entry.provider, entry.id, &entry.name)?;
-        let data = bytes(client()?.get(entry.url.clone())).await?;
-        self.cache_text(file, data, &entry.language)
+        let response = client()?
+            .get(entry.url.clone())
+            .send()
+            .await
+            .map_err(|_| "network")?;
+        if entry.provider == PublicProvider::Xunlei
+            && response.status().as_u16() == 200
+            && (response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE)
+                || response
+                    .headers()
+                    .get(reqwest::header::CONTENT_ENCODING)
+                    .is_some_and(|value| value != "identity"))
+        {
+            return Err("server".into());
+        }
+        let data = read_bytes(response).await?;
+        let content = validated_text(&file, data, &entry.language).map_err(|error| {
+            if error == "protocol" {
+                "invalidContent".to_string()
+            } else {
+                error
+            }
+        })?;
+        self.store_text(file, content)
     }
 
     /// 服务器与公开源共用编码转换和格式检查，仅把有效的 UTF-8 字幕原子写入缓存。
     fn cache_text(&self, file: PathBuf, data: Vec<u8>, language: &str) -> Result<PathBuf> {
-        let content = subtitle_utf8(data, language)?;
-        validate_public(
-            &content,
-            file.extension()
-                .and_then(|ext| ext.to_str())
-                .ok_or("invalid")?,
-        )?;
+        let content = validated_text(&file, data, language)?;
+        self.store_text(file, content)
+    }
+
+    /// 原子落盘与内容验证分开，磁盘故障不能让有效字幕进入坏文件集合。
+    fn store_text(&self, file: PathBuf, content: Vec<u8>) -> Result<PathBuf> {
         let dir = self.subtitle_dir();
         fs::create_dir_all(&dir).map_err(|_| "storage")?;
         let mut temp = NamedTempFile::new_in(dir).map_err(|_| "storage")?;
@@ -809,6 +886,10 @@ impl Catalog {
 
     /// 前端只获知是否已配置，不读取密钥。
     pub fn assrt_available(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if fixture_port().is_some() {
+            return false;
+        }
         self.credential(SERVICE)
             .and_then(|entry| entry.get_password().map_err(|_| "credentials".into()))
             .is_ok()
@@ -921,6 +1002,11 @@ mod tests {
         assert_eq!(hit.language, "简体&英语");
         assert!(hit.id < (1 << 53));
         assert_eq!(hit.id, xunlei_candidate(&entry, None).unwrap().id);
+        let mut sparse = entry.clone();
+        sparse["languages"] = Value::Null;
+        sparse["duration"] = json!(0);
+        let missing = xunlei_candidate(&sparse, None).unwrap();
+        assert!(missing.duration_ms.is_none() && missing.language.is_empty());
         assert!(!serde_json::to_string(&hit).unwrap().contains(cid));
         assert!(xunlei_candidate(&entry, Some((3, 2))).is_none());
         for bad in [

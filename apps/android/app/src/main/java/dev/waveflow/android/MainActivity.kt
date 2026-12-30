@@ -1,5 +1,12 @@
 package dev.waveflow.android
 
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.unit.dp
 import android.content.res.Configuration
 import android.os.Build
 import android.os.SystemClock
@@ -24,19 +31,18 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.layout.layout
@@ -44,7 +50,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -81,6 +86,8 @@ class MainActivity : ComponentActivity() {
     private var previousRotationAnimation: Int? = null
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
+    private var launchArt: ImageBitmap? = null
+    private var launchTime = 0L
     private var startingPlayer by mutableStateOf(false)
     private var startup: Job? = null
     @Volatile private var startingStream: OnlineFile? = null
@@ -94,13 +101,11 @@ class MainActivity : ComponentActivity() {
         app.attach()
         setContent {
             val picker = rememberLauncherForActivityResult(PickVideos(), ::importVideos)
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Orange, onPrimary = Ink, surface = Panel, background = Ink,
-                onSurface = Color.White, onSurfaceVariant = Muted,
-                inverseSurface = Color(0xFF302F36), inverseOnSurface = Color.White, inversePrimary = Orange,
-            )) {
+            MaterialTheme(colorScheme = WaveStyle.colors) {
                 val active = player
-                val libraryLayer = if (active == null) {
+                val betweenEpisodes = startingPlayer && previousRotationAnimation != null
+                val showLibrary = active == null && !betweenEpisodes
+                val libraryLayer = if (showLibrary) {
                     Modifier.fillMaxSize()
                 } else {
                     Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
@@ -108,7 +113,7 @@ class MainActivity : ComponentActivity() {
                 Box(libraryLayer) {
                     LibraryScreen(
                         videos, failed, opening && !startingPlayer, source,
-                        visible = active == null,
+                        visible = showLibrary,
                         playVideo = ::open,
                         onStream = ::stream,
                         onFavorite = app::favorite,
@@ -119,15 +124,40 @@ class MainActivity : ComponentActivity() {
                 if (active != null) {
                     val episode = videos.find { it.uri == active.uri }?.episode
                     val following = remember(active, source.folder, videos) { source.following(active.origin) }
-                    val next = episode?.next(videos) ?: following?.copy
+                    val candidate = episode?.next(videos) ?: following?.copy
                     key(active) {
+                        var checked by remember(candidate) { mutableStateOf<CopyCheck?>(null) }
+                        LaunchedEffect(candidate, active.completed) {
+                            if (candidate != null) {
+                                checked = withContext(Dispatchers.IO) { library.inspect(candidate) }
+                            }
+                        }
+                        val next = candidate?.takeIf { checked != null && checked?.issue == null }
+                        val scope = rememberCoroutineScope()
+                        val playLocal: (Video) -> Unit = { video ->
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) { library.inspect(video) }
+                                if (player !== active || active.closing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                    return@launch
+                                }
+                                if (video == candidate) {
+                                    checked = result
+                                }
+                                if (result.issue != null) {
+                                    Toast.makeText(this@MainActivity, result.issue, Toast.LENGTH_SHORT).show()
+                                    return@launch
+                                }
+                                leavePlayback(video)
+                            }
+                        }
                         LaunchedEffect(active.ready) {
                             if (active.ready) {
                                 source.noteSeason(active.season)
+                                active.origin?.let(source.catalog::noteEpisode)
                             }
                         }
                         val confirm = rememberTransferAction(playing = true)
-                        val onlineNext: (() -> Unit)? = if (following != null && next == null && !source.offline) {
+                        val onlineNext: (() -> Unit)? = if (following != null && candidate == null && !source.offline) {
                             {
                                 confirm { network ->
                                     source.playEpisode(following.entry, network) { movie ->
@@ -150,7 +180,7 @@ class MainActivity : ComponentActivity() {
                                         row.entry.key == active.origin?.entry?.key, row.copy != null,
                                         row.entry.detail.removePrefix("#").toIntOrNull()) {
                                         if (row.copy != null) {
-                                            leavePlayback(row.copy)
+                                                playLocal(row.copy)
                                         } else {
                                             confirm { network ->
                                                 source.playEpisode(row.entry, network) { movie ->
@@ -163,12 +193,14 @@ class MainActivity : ComponentActivity() {
                                 else -> videos.filter { it.downloaded && it.episode?.season == season }
                                     .sortedBy { it.episode?.number }.map { video ->
                                         QueueEntry(video.title, video.uri == active.uri, true, video.episode?.number) {
-                                            leavePlayback(video)
+                                            playLocal(video)
                                         }
                                     }
                             }
                         }
-                        Playback(active, window, videoName, { leavePlayback() }, episode, next, { leavePlayback(it) }, openTracks, onlineNext, queue) {
+                        Playback(active, window, videoName, { leavePlayback() }, episode, next, playLocal, openTracks,
+                            onlineNext, queue, nextUnavailable = checked?.issue != null,
+                            launchArt = launchArt, launchTime = launchTime) {
                             retryStream(active, it)
                         }
                     }
@@ -176,11 +208,14 @@ class MainActivity : ComponentActivity() {
                 var waiting by remember { mutableStateOf(false) }
                 LaunchedEffect(startingPlayer) {
                     if (startingPlayer) {
-                        delay(190)
+                        delay(450)
                     }
                     waiting = startingPlayer
                 }
                 BackHandler(enabled = startingPlayer, onBack = ::cancelStart)
+                if (betweenEpisodes) {
+                    PlaybackCover(launchArt)
+                }
                 if (startingPlayer) {
                     Box(Modifier.fillMaxSize().pointerInput(Unit) {
                         awaitPointerEventScope {
@@ -190,13 +225,12 @@ class MainActivity : ComponentActivity() {
                         }
                     })
                 }
-                AnimatedVisibility(waiting || active?.closing == true, enter = fadeIn(tween(120)), exit = fadeOut(tween(170))) {
-                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                        if (startingPlayer) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator()
-                                TextButton(onClick = ::cancelStart) { Text(stringResource(R.string.cancel)) }
-                            }
+                AnimatedVisibility(waiting && startingPlayer, enter = fadeIn(tween(100)), exit = fadeOut(tween(90))) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Row(Modifier.background(Panel.copy(alpha = 0.94f), CircleShape).padding(start = 16.dp, end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            TextButton(onClick = ::cancelStart) { Text(stringResource(R.string.cancel)) }
                         }
                     }
                 }
@@ -236,7 +270,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 只打开本机文档或已下载副本，授权失效时不回源。 */
-    private fun open(video: Video, tracks: Boolean = false) = launchPlayer(video.title, tracks) {
+    private fun open(video: Video, tracks: Boolean = false) = launchPlayer(video.title, tracks, video.launchImage()) {
         val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
         try {
             if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
@@ -250,7 +284,9 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 原片绑定到发起播放时的网络；初始化失败时释放文件和网络会话。 */
-    private fun stream(movie: OnlineMovie, tracks: Boolean) = launchPlayer(movie.title, tracks) {
+    private fun stream(movie: OnlineMovie, tracks: Boolean) = launchPlayer(movie.title, tracks,
+        movie.origin?.let { source.posters.peek(it.owner, it.entry)?.asImageBitmap() },
+    ) {
         val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
         startingStream = input
         if (!currentCoroutineContext().isActive) {
@@ -302,11 +338,13 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 本地与在线共用启动和窗口切换；播放器只在前台接收已打开的文件。 */
-    private fun launchPlayer(title: String, tracks: Boolean, create: suspend () -> LocalPlayer) {
+    private fun launchPlayer(title: String, tracks: Boolean, art: ImageBitmap?, create: suspend () -> LocalPlayer) {
         if (opening || source.removing || player != null) {
             return
         }
         opening = true
+        launchTime = SystemClock.elapsedRealtime()
+        launchArt = art
         startingPlayer = true
         failed = false
         startup = lifecycleScope.launch {
@@ -325,8 +363,9 @@ class MainActivity : ComponentActivity() {
                 if (previousRotationAnimation == null) {
                     previousRotationAnimation = window.attributes.rotationAnimation
                     window.attributes = window.attributes.apply {
-                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE
+                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
                     }
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 }
                 WindowCompat.getInsetsController(window, window.decorView).apply {
                     systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -348,6 +387,7 @@ class MainActivity : ComponentActivity() {
                 startingStream = null
                 pending?.close()
                 if (player == null && !isDestroyed) {
+                    launchArt = null
                     restoreWindow()
                 }
                 startingPlayer = false
@@ -388,6 +428,7 @@ class MainActivity : ComponentActivity() {
                 return@release
             }
             player = null
+            launchArt = null
             app.refreshPlayback(current.uri)
             if (online != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 stream(online, false)

@@ -1,5 +1,7 @@
 package dev.waveflow.android
 
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.withTimeoutOrNull
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.app.PendingIntent
@@ -11,6 +13,7 @@ import android.graphics.drawable.Icon
 import androidx.core.content.ContextCompat
 import androidx.compose.runtime.rememberUpdatedState
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -82,18 +85,20 @@ internal fun borderZoom(pixels: IntArray, width: Int, height: Int, aspect: Float
     return min(fit, depth.toFloat() / (depth - 2 * bars))
 }
 
-/** 只复制当前播放表面的低分辨率画面；转屏、无有效帧时放弃本次采样。 */
-private suspend fun sample(view: SurfaceView, area: Rect): IntArray? = suspendCancellableCoroutine { pending ->
-    val bitmap = createBitmap(128, 80)
+/** 按用途读取表面，取消后等复制结束再回收位图，避免转屏时访问已释放的目标。 */
+private suspend fun <Result> readSurface(
+    view: SurfaceView, area: Rect, width: Int, height: Int, read: (Bitmap) -> Result,
+): Result? = suspendCancellableCoroutine { pending ->
+    val bitmap = createBitmap(width, height)
     try {
         PixelCopy.request(view, area, bitmap, { status ->
-            val pixels = if (pending.isActive && status == PixelCopy.SUCCESS) {
-                IntArray(128 * 80).also { bitmap.getPixels(it, 0, 128, 0, 0, 128, 80) }
-            } else {
-                null
+            try {
+                if (pending.isActive) {
+                    pending.resume(if (status == PixelCopy.SUCCESS) { read(bitmap) } else { null })
+                }
+            } finally {
+                bitmap.recycle()
             }
-            bitmap.recycle()
-            pending.resume(pixels)
         }, Handler(Looper.getMainLooper()))
     } catch (_: IllegalArgumentException) {
         bitmap.recycle()
@@ -101,9 +106,17 @@ private suspend fun sample(view: SurfaceView, area: Rect): IntArray? = suspendCa
     }
 }
 
-/** 仅用户选择智能画幅才采样，连续两次一致才缩放；旋转后按新窗口重新计算。 */
+/** 仅智能画幅需要读取像素，首帧确认无需分配整幅采样数组。 */
+private suspend fun sample(view: SurfaceView, area: Rect): IntArray? =
+    readSurface(view, area, 128, 80) { bitmap ->
+        IntArray(128 * 80).also { bitmap.getPixels(it, 0, 128, 0, 0, 128, 80) }
+    }
+
+/** 播放重启后限时确认表面已有可读帧，失败也不阻碍播放；智能画幅仍需两次一致采样。 */
 @Composable
-internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boolean, next: (() -> Unit)?) {
+internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boolean, next: (() -> Unit)?,
+    onFrame: (() -> Unit)? = null,
+) {
     val activity = LocalActivity.current as? MainActivity
     var size by remember { mutableStateOf(IntSize.Zero) }
     val surface = remember(player) {
@@ -116,6 +129,23 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
             view.keepScreenOn = !player.paused && !player.completed && !player.failed && !player.closing
         },
     )
+    val frameCallback by rememberUpdatedState(onFrame)
+    LaunchedEffect(surface, player.ready, onFrame != null, miniature) {
+        if (!player.ready || onFrame == null || miniature) {
+            return@LaunchedEffect
+        }
+        withTimeoutOrNull(280L) {
+            while (true) {
+                withFrameNanos { }
+                if (surface.holder.surface.isValid && surface.width > 0 && surface.height > 0 &&
+                    readSurface(surface, Rect(0, 0, 1, 1), 1, 1) { Unit } != null
+                ) {
+                    break
+                }
+            }
+        }
+        frameCallback?.invoke()
+    }
     val aspect = player.aspect
     val area = remember(size, aspect) { contentRect(size.width, size.height, aspect) }
     val enabled = allowPip && player.ready && !player.paused && !player.completed && !player.failed && !player.closing
@@ -130,10 +160,11 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
                     return
                 }
                 when (intent.getIntExtra("command", 0)) {
-                    1 -> player.toggle()
+                    1 -> if (!player.paused && !player.completed) { player.pause() }
                     2 -> player.seek(player.displaySeconds + player.gestures.forward)
                     3 -> advance?.invoke()
                     4 -> player.seek(player.displaySeconds - player.gestures.rewind)
+                    5 -> if (player.paused || player.completed) { player.toggle() }
                 }
             }
         }
@@ -150,10 +181,15 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
         }
     }
     val gestures = player.gestures
-    LaunchedEffect(enabled, aspect, area, miniature, player.cropped, player.paused, next != null, player.completed, gestures) {
-        if (activity != null && !area.isEmpty) {
+    val sourceArea = when {
+        miniature -> null
+        player.cropped -> Rect(0, 0, size.width, size.height)
+        else -> area
+    }
+    LaunchedEffect(enabled, aspect, sourceArea, player.paused, next != null, player.completed, gestures) {
+        if (activity != null && sourceArea?.isEmpty != true) {
             val actions = activity.playbackActions(player, next != null)
-            activity.configurePip(enabled && !player.paused, aspect, if (player.cropped) { Rect(0, 0, size.width, size.height) } else { area }, actions)
+            activity.configurePip(enabled && !player.paused, aspect, sourceArea ?: Rect(), actions)
         }
     }
     LaunchedEffect(player.ready, player.smartFrame, area, miniature) {
@@ -210,7 +246,7 @@ internal fun MainActivity.playbackActions(player: LocalPlayer, hasNext: Boolean)
         if (!hasNext && !player.completed) {
             add(pipAction(action, 4, R.drawable.ic_replay10, getString(R.string.rewind, player.gestures.rewind)))
         }
-        add(pipAction(action, 1, if (stopped) { R.drawable.ic_play } else { R.drawable.ic_pause },
+        add(pipAction(action, if (stopped) { 5 } else { 1 }, if (stopped) { R.drawable.ic_play } else { R.drawable.ic_pause },
             getString(if (stopped) { R.string.play } else { R.string.pause })))
         if (!player.completed) {
             add(pipAction(action, 2, R.drawable.ic_forward, getString(R.string.forward, player.gestures.forward)))

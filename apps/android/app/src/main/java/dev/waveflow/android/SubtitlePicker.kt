@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -75,6 +76,7 @@ internal fun SubtitlePicker(session: SubtitleSession, player: LocalPlayer? = nul
     if (session.searching) {
         SubtitleSearchBar(session)
         if (!session.editing) {
+            SheetDivider()
             SubtitleResults(session)
         }
         return
@@ -100,7 +102,47 @@ internal fun SubtitlePicker(session: SubtitleSession, player: LocalPlayer? = nul
             }
         }
     }
+    if (player != null && player.subtitles.isNotEmpty()) {
+        SheetDivider()
+    }
     tracks()
+}
+
+/** 服务器字幕按需加载；收起面板或改选其他轨道时取消，失败保留重试入口。 */
+@Composable
+internal fun ServerCaptionChoices(player: LocalPlayer) {
+    val context = LocalContext.current
+    var pending by remember(player, player.subtitles) { mutableStateOf<ServerCaption?>(null) }
+    val selected = pending
+    if (selected != null) {
+        LaunchedEffect(player, selected) {
+            try {
+                player.selectServerCaption(selected)
+            } catch (failure: IOException) {
+                val message = (failure as? DownloadError)?.label ?: R.string.caption_error
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            } finally {
+                pending = null
+            }
+        }
+    }
+    for (track in player.serverCaptions) {
+        SheetDivider(inset = true)
+        Row(
+            Modifier.fillMaxWidth().testTag("server-caption-${track.index}")
+                .clickable(role = Role.Button) { pending = if (selected == track) { null } else { track } }
+                .heightIn(min = 52.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val label = track.name.ifBlank { stringResource(R.string.track_number, track.index + 1) }
+            Text(label, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (selected == track) {
+                CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
+            } else {
+                Icon(painterResource(R.drawable.ic_download), stringResource(R.string.fetch_subtitles), Modifier.size(20.dp), Muted)
+            }
+        }
+    }
 }
 
 /** 结果顶部保留当前关键词，点片名再修改；取消编辑恢复原结果和滚动位置。 */
@@ -206,7 +248,7 @@ private fun SubtitleResults(session: SubtitleSession) {
     Column(Modifier.fillMaxWidth().heightIn(max = 378.dp).fillMaxHeight().testTag("subtitle-results")) {
         if (rows.isEmpty()) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                if (session.pending != null) {
+                if (session.pending != null || session.checking) {
                     CircularProgressIndicator(Modifier.size(24.dp), color = Orange, strokeWidth = 2.dp)
                     Text(stringResource(R.string.caption_searching), Modifier.padding(top = 12.dp), Muted)
                 } else {
@@ -240,6 +282,9 @@ private fun SubtitleResults(session: SubtitleSession) {
         }
         LazyColumn(state = session.scroll) {
             items(visible, key = { it.url.toString() }) { match ->
+                if (match != visible.first()) {
+                    SheetDivider(inset = true)
+                }
                 val current = session.applying == match
                 val language = match.languageLabel()?.let { stringResource(it) } ?: match.language
                 val subtitle = listOf(language, match.format.uppercase(), if (match.seconds > 0) { clock(match.seconds) } else { "" }).filter { it.isNotBlank() }.joinToString("  ·  ")
@@ -255,6 +300,9 @@ private fun SubtitleResults(session: SubtitleSession) {
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(match.name.substringBeforeLast('.'), color = Muted, fontSize = 13.sp,
                             lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(R.string.preview_lines),
+                            Modifier.clickable(enabled = session.pending == null, role = Role.Button) { session.openPreview(match) }
+                                .padding(vertical = 6.dp), color = Muted, fontSize = 12.sp)
                         if (current && error != null) {
                             Text(stringResource(error), color = Orange, fontSize = 13.sp)
                         }
@@ -263,8 +311,8 @@ private fun SubtitleResults(session: SubtitleSession) {
                         current && session.pending != null ->
                             CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
                         current && error != null -> Text(stringResource(R.string.retry), color = Orange, fontSize = 14.sp)
-                        else -> TextButton(onClick = { session.openPreview(match) }, enabled = session.pending == null) {
-                            Text(stringResource(R.string.preview_lines))
+                        else -> TextButton(onClick = { session.select(match) }, enabled = session.pending == null) {
+                            Text(stringResource(R.string.caption_use), maxLines = 1)
                         }
                     }
                 }
@@ -301,17 +349,20 @@ private fun PreviewSubtitle(session: SubtitleSession, match: SubtitleMatch) {
         Text(match.name, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
         when {
             applying -> CircularProgressIndicator(Modifier.padding(14.dp).size(20.dp), color = Orange, strokeWidth = 2.dp)
-            rows.isNotEmpty() -> TextButton(onClick = { session.select(match) }) {
+            outcome?.isSuccess == true -> TextButton(onClick = { session.select(match) }) {
                 Text(stringResource(if (session.error == null) { R.string.use_sub } else { R.string.retry }))
             }
         }
     }
+    SheetDivider()
     Box(Modifier.fillMaxWidth().heightIn(max = 378.dp).fillMaxHeight().testTag("subtitle-preview"),
         contentAlignment = Alignment.Center) {
         when {
             outcome == null -> CircularProgressIndicator(Modifier.size(24.dp), color = Orange, strokeWidth = 2.dp)
             outcome.isFailure -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(stringResource(if (app.offline) { R.string.update_no_network } else { R.string.caption_preview_failed }), color = Muted)
+                val reason = (outcome.exceptionOrNull() as? DownloadError)?.label
+                val message = if (app.offline) { R.string.update_no_network } else { reason ?: R.string.caption_preview_failed }
+                Text(stringResource(message), color = Muted)
                 TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.retry)) }
             }
             rows.isEmpty() -> Text(stringResource(R.string.no_lines), color = Muted)

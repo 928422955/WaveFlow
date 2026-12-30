@@ -1,5 +1,9 @@
 package dev.waveflow.android
 
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.border
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.annotation.StringRes
@@ -32,6 +36,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -42,7 +47,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -96,6 +100,10 @@ private val localArtwork = object : LruCache<String, ImageBitmap>(16 * 1024 * 10
     override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
 }
 
+/** 播放过渡只复用本机已解码的图，不为首帧额外读盘。 */
+internal fun Video.launchImage(): ImageBitmap? =
+    localArtwork.get("${cover.name}:$added:false") ?: localArtwork.get("${cover.name}:$added:true")
+
 /** 只从应用私有目录读取已生成的缩略图，缺图时显示品牌占位。 */
 @Composable
 internal fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false) {
@@ -145,6 +153,12 @@ private fun Progress(video: Video, modifier: Modifier) {
     }
 }
 
+/** 本地和在线断点按观看时间混排；缺少有效时间的服务端记录保留原顺序。 */
+private sealed class ResumeCard(val key: String, val played: Long) {
+    class Local(val video: Video) : ResumeCard("local:${video.uri}", video.played)
+    class Remote(val title: HomeTitle) : ResumeCard("remote:${title.key}", title.playedAt)
+}
+
 /** 有断点时优先继续观看，否则展示最近加入的影片，横向滑动切换主视觉。 */
 @Composable
 internal fun Home(
@@ -180,10 +194,14 @@ internal fun Home(
     }
     val movies by remember(source) { derivedStateOf { catalog.section("Movie").map(source::playableTitle) } }
     val shows = catalog.section("Series")
-    val fallback = remember(movies, shows) { (movies + shows).sortedByDescending { it.item.date }.take(6) }
+    val highlights = remember(movies, shows, resume) {
+        val continuing = resume.mapTo(hashSetOf()) { it.key }
+        (movies + shows).filterNot { it.key in continuing || it.item.progress > 0 }
+            .sortedByDescending { it.item.date }.take(6)
+    }
     val hasRows = options.order.any { shelf ->
         shelf.name !in hidden && when (shelf) {
-            Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || fallback.isNotEmpty() ||
+            Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || highlights.isNotEmpty() ||
                 (localOnly && videos.any { it.position == 0 })
             Shelf.HISTORY -> history.isNotEmpty()
             Shelf.UNFINISHED -> activeShows.isNotEmpty()
@@ -196,8 +214,7 @@ internal fun Home(
     }
     if (!hasRows) {
         if (source.restoring || source.listingServers || catalog.feeds.any { it.loading }) {
-            Box(Modifier.fillMaxWidth().padding(top = scroll.inset).padding(horizontal = 18.dp).aspectRatio(1.12f)
-                .clip(RoundedCornerShape(24.dp)).background(Panel))
+            Box(Modifier.heroFrame().background(WaveStyle.heroShade))
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 TextButton(onClick = { browse(LibraryGroup.ALL) }) { Text(stringResource(R.string.all)) }
@@ -205,11 +222,27 @@ internal fun Home(
         }
         return
     }
+    val local = remember(videos, featured, highlights, localOnly, source.listingServers) {
+        when {
+            highlights.isNotEmpty() -> emptyList()
+            !localOnly || source.listingServers -> featured.take(1)
+            else -> featured.take(1) + videos.asSequence().filter { it.position == 0 }.take(5).toList()
+        }
+    }
+    val promoteRemote = highlights.isEmpty() && local.isEmpty()
+    val remote = if (promoteRemote) { resume.take(1) } else { highlights }
+    val localRow = if (local.isEmpty()) { featured } else { featured.drop(1) }
+    val remoteRow = if (promoteRemote) { resume.drop(1) } else { resume }
+    val cards = remember(localRow, remoteRow) {
+        (localRow.map(ResumeCard::Local) + remoteRow.map(ResumeCard::Remote)).sortedByDescending { it.played }
+    }
+    val immersive = options.order.firstOrNull { it.name !in hidden } == Shelf.RESUME &&
+        (local.isNotEmpty() || remote.isNotEmpty())
     val state = rememberLazyListState()
     scroll.Track(state)
     LazyColumn(
         state = state,
-        contentPadding = PaddingValues(top = scroll.inset + 6.dp, bottom = 22.dp),
+        contentPadding = PaddingValues(top = if (immersive) { 0.dp } else { scroll.inset + 6.dp }, bottom = WaveStyle.bottomSpace),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         for (shelf in options.order) {
@@ -218,22 +251,49 @@ internal fun Home(
             }
             when (shelf) {
                 Shelf.RESUME -> {
-                    val local = featured.ifEmpty {
-                        if (!source.listingServers && localOnly) { videos.filter { it.position == 0 }.take(8) } else { emptyList() }
-                    }
                     if (local.isNotEmpty()) {
                         item("local-feature") { LocalFeature(local, onPlay, show, quick) }
                     }
-                    val remote = resume.ifEmpty { fallback }
-                    if (local.isEmpty() && remote.isNotEmpty()) {
-                        item("remote-feature") { FeaturedTitles(remote.take(6), source, openTitle, playTitle) }
+                    if (remote.isNotEmpty()) {
+                        item("remote-feature") { FeaturedTitles(remote, source, openTitle, playTitle) }
                     }
-                    if (local.isNotEmpty() || resume.size > 6) {
-                        onlineShelf(shelf, resume, openTitle)
+                    if (cards.isNotEmpty()) {
+                        item("continue-watching:${cards.first().key}") {
+                            Section(shelf.label) { browse(LibraryGroup.STARTED) }
+                            LazyRow(contentPadding = PaddingValues(horizontal = WaveStyle.gutter),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                items(cards, key = { it.key }) { card ->
+                                    if (card is ResumeCard.Local) {
+                                        val video = card.video
+                                        ResumeTile(video.title, video.subtitle(), Modifier.fillParentMaxWidth(0.55f),
+                                            play = { onPlay(video) }, more = { quick(video) }) {
+                                            Artwork(video, Modifier.fillMaxSize())
+                                            Progress(video, Modifier.align(Alignment.BottomCenter))
+                                        }
+                                        return@items
+                                    }
+                                    val title = (card as ResumeCard.Remote).title
+                                    val menu = LocalPosterMotion.current?.menu
+                                    val label = listOfNotNull(
+                                        title.entry.position.takeIf { it > 0 }?.let { clock(it) },
+                                        title.item.library.ifBlank { title.feed.server?.label.orEmpty() }.ifBlank { null },
+                                    ).joinToString(" · ")
+                                    ResumeTile(title.entry.name, label, Modifier.fillParentMaxWidth(0.56f),
+                                        play = { playTitle(title) }, more = { menu?.invoke(title) }) {
+                                        HomeImage(title, Modifier.fillMaxSize(), wide = true)
+                                        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp)
+                                            .background(Color.White.copy(alpha = 0.2f))) {
+                                            Box(Modifier.fillMaxWidth((title.item.progress / 100f).coerceIn(0f, 1f))
+                                                .height(3.dp).background(Orange))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Shelf.HISTORY -> if (history.isNotEmpty()) {
-                    item("history") { VideoShelf(history, shelf.label, show, quick) { browse(LibraryGroup.ALL) } }
+                    item("history") { VideoShelf(history, shelf.label, show, quick) { browse(LibraryGroup.HISTORY) } }
                 }
                 Shelf.UNFINISHED -> if (activeShows.isNotEmpty()) {
                     item("unfinished") { VideoShelf(activeShows, shelf.label, show, quick) { browse(LibraryGroup.STARTED) } }
@@ -241,7 +301,7 @@ internal fun Home(
                 Shelf.SETS -> for ((name, films) in catalog.collections.entries.take(6)) {
                     item("set:$name") {
                         Text(name, Modifier.padding(start = 20.dp, bottom = 12.dp), Color.White,
-                            fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(films, key = { it.key }) { film ->
                                 HomePoster(film, Modifier.fillParentMaxWidth(0.31f), openTitle, "set:$name")
@@ -265,14 +325,35 @@ internal fun Home(
     }
 }
 
+/** 横向续播卡点按即播放，长按保留详情与管理入口。 */
+@Composable
+private fun ResumeTile(
+    title: String, description: String, modifier: Modifier,
+    play: () -> Unit, more: () -> Unit, content: @Composable BoxScope.() -> Unit,
+) {
+    Column(modifier.combinedClickable(onClick = play, onLongClick = more)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1.78f).clip(WaveStyle.poster)) {
+            content()
+            Box(Modifier.matchParentSize().padding(bottom = 3.dp).background(WaveStyle.tileShade))
+            Icon(painterResource(R.drawable.ic_play), stringResource(R.string.resume),
+                Modifier.align(Alignment.BottomStart).padding(10.dp).size(28.dp)
+                    .background(Ink.copy(alpha = 0.42f), CircleShape)
+                    .border(1.dp, Color.White.copy(alpha = 0.56f), CircleShape).padding(7.dp), Color.White)
+        }
+        Title(title, Modifier.padding(top = 7.dp))
+        if (description.isNotBlank()) {
+            Text(description, color = Muted, fontSize = WaveStyle.note, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 /** 有本机影片时才创建轮播，断网时保留原有的续播交互。 */
 @Composable
 private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit, quick: (Video) -> Unit) {
     val pager = rememberPagerState { featured.size }
     HorizontalPager(
         state = pager,
-        contentPadding = PaddingValues(horizontal = 18.dp),
-        pageSpacing = 12.dp,
+        pageSpacing = 0.dp,
         key = { featured[it].uri.toString() },
     ) { index ->
         val video = featured[index]
@@ -281,11 +362,10 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
         val action = if (video.position > 0) { R.string.resume } else { R.string.play }
         val description = stringResource(action)
         Box(
-            Modifier.fillMaxWidth().aspectRatio(1.18f).graphicsLayer {
+            Modifier.heroFrame().clipToBounds().graphicsLayer {
                 val offset = (pager.currentPage - index + pager.currentPageOffsetFraction).absoluteValue.coerceAtMost(1f)
-                scaleY = 1f - 0.08f * offset
                 alpha = 1f - 0.38f * offset
-            }.clip(RoundedCornerShape(24.dp))
+            }
                 .semantics { testTagsAsResourceId = true }.testTag("resume_card")
                 .combinedClickable(onClickLabel = description, onLongClick = { quick(video) }, onClick = { onPlay(video) }),
         ) {
@@ -295,24 +375,28 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
                 scaleX = 1.16f
                 scaleY = 1.16f
             })
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                0f to Color.Transparent, 0.35f to Color.Black.copy(alpha = 0.1f),
-                0.78f to Color.Black.copy(alpha = 0.76f), 1f to Color(0xFF12141A),
-            )))
-            if (video.downloaded) {
-                DownloadMark(Modifier.align(Alignment.TopEnd).padding(14.dp))
-            }
-            Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 18.dp)) {
-                Text(video.title, color = Color.White, fontSize = 26.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.Bold,
+            Box(Modifier.matchParentSize().background(WaveStyle.heroShade).background(WaveStyle.titleShade))
+            Column(Modifier.align(Alignment.BottomStart).padding(horizontal = WaveStyle.gutter, vertical = 12.dp)) {
+                if (video.downloaded) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(painterResource(R.drawable.ic_download), null, Modifier.size(14.dp), Orange)
+                        Text(stringResource(R.string.downloaded), color = Color.White, fontSize = WaveStyle.note)
+                    }
+                }
+                Text(video.title, color = Color.White, fontSize = 28.sp, letterSpacing = (-0.5).sp, fontWeight = FontWeight.Bold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(video.subtitle(), color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp)
+                    video.episode?.let {
+                        Text(it.label, Modifier.padding(start = 10.dp).weight(1.55f, fill = false), color = Muted,
+                            fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     Progress(video, Modifier.padding(start = 14.dp).weight(1f))
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
-                        Modifier.background(Color.White, CircleShape).padding(horizontal = 18.dp, vertical = 11.dp),
+                        Modifier.background(Color.White, CircleShape).heightIn(min = 46.dp).padding(horizontal = 18.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -320,18 +404,25 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
                         Text(description, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
                     RoundIcon(R.drawable.ic_info, R.string.detail) { motion?.selection?.origin = anchor; show(video) }
+                    FeatureDots(pager.currentPage, featured.size, Modifier.weight(1f))
                 }
             }
         }
     }
-    if (featured.size > 1) {
-        Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.Center) {
-            repeat(featured.size) { index ->
-                val active = pager.currentPage == index
-                val width by animateDpAsState(if (active) { 18.dp } else { 5.dp }, label = "page-dot")
-                Box(Modifier.padding(horizontal = 3.dp).width(width).height(5.dp)
-                    .background(if (active) { Orange } else { Muted.copy(alpha = 0.36f) }, CircleShape))
-            }
+}
+
+/** 分页指示与操作同行；紧凑窗口隐藏非必要指示，不挤压播放入口。 */
+@Composable
+internal fun FeatureDots(current: Int, count: Int, modifier: Modifier) {
+    if (count < 2) {
+        return
+    }
+    Row(modifier.clipToBounds(), horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End)) {
+        repeat(count) { index ->
+            val selected = current == index
+            val width by animateDpAsState(if (selected) { 20.dp } else { 5.dp }, tween(180), label = "page-dot")
+            Box(Modifier.width(width).height(5.dp)
+                .background(if (selected) { Color.White } else { Color.White.copy(alpha = 0.35f) }, CircleShape))
         }
     }
 }
@@ -358,7 +449,7 @@ private fun VideoShelf(
 internal fun DownloadMark(modifier: Modifier) {
     Icon(
         painterResource(R.drawable.ic_download), stringResource(R.string.downloaded),
-        modifier.size(21.dp).background(Color(0xFF64E2AB), CircleShape).padding(4.dp), Ink,
+        modifier.size(23.dp).background(Ink.copy(alpha = 0.80f), CircleShape).padding(4.dp), Orange,
     )
 }
 
@@ -366,7 +457,7 @@ internal fun DownloadMark(modifier: Modifier) {
 @Composable
 private fun Section(@StringRes label: Int, more: (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(label), Modifier.weight(1f), Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text(stringResource(label), Modifier.weight(1f), Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold)
         if (more != null) {
             Row(Modifier.clickable(onClick = more), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.all), color = Orange, fontSize = 13.sp)
@@ -379,7 +470,7 @@ private fun Section(@StringRes label: Int, more: (() -> Unit)? = null) {
 /** 长片名省略尾部，详情仍显示完整文件名。 */
 @Composable
 private fun Title(name: String, modifier: Modifier = Modifier) {
-    Text(name, modifier, Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Text(name, modifier, Color.White, fontSize = WaveStyle.body, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 /** 在媒体库与首页复用单个封面，缩略图点击进入详情而非误触开播。 */
@@ -400,7 +491,7 @@ private fun Poster(video: Video, modifier: Modifier, show: (Video) -> Unit, quic
                 onClick = { motion?.selection?.origin = anchor; show(video) },
             ),
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(10.dp))) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(WaveStyle.poster)) {
             Artwork(video, Modifier.fillMaxSize().posterBounds(anchor), portrait = true)
             Progress(video, Modifier.align(Alignment.BottomCenter))
             if (video.downloaded) {
@@ -432,7 +523,7 @@ internal fun QuickActions(
     show: (Video) -> Unit,
     options: CollectionOptions,
 ) {
-    ModalBottomSheet(onDismissRequest = close, containerColor = Panel) {
+    WaveModalSheet(stringResource(R.string.quick_actions), close) {
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 22.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Artwork(video, Modifier.size(62.dp, 88.dp).clip(RoundedCornerShape(10.dp)), portrait = true)
@@ -477,24 +568,30 @@ internal fun QuickActions(
 /** 选中分类保留在媒体库，横向滚动以适应长翻译。 */
 @Composable
 internal fun Filters(selected: LibraryGroup, change: (LibraryGroup) -> Unit) {
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = (selected.ordinal - 1).coerceAtLeast(0))
+    LaunchedEffect(selected) {
+        val layout = state.layoutInfo
+        val active = layout.visibleItemsInfo.firstOrNull { it.index == selected.ordinal }
+        if (active == null || active.offset < 0 || active.offset + active.size > layout.viewportEndOffset) {
+            state.scrollToItem((selected.ordinal - 1).coerceAtLeast(0))
+        }
+    }
     LazyRow(
+        state = state,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         items(LibraryGroup.entries) { group ->
             val active = selected == group
-            val surface by animateColorAsState(if (active) { Orange } else { Panel }, label = "filter")
+            val surface by animateColorAsState(if (active) { Orange.copy(alpha = 0.13f) } else { Panel }, label = "filter")
             Text(
                 stringResource(group.label),
                 Modifier.clip(CircleShape).semantics { isSelected = active }
                     .background(surface)
+                    .border(1.dp, if (active) { Orange.copy(alpha = 0.34f) } else { Color.Transparent }, CircleShape)
                     .clickable { change(group) }.padding(horizontal = 15.dp, vertical = 9.dp),
-                color = if (active) {
-                    Ink
-                } else {
-                    Color.White
-                },
-                fontSize = 14.sp,
+                color = if (active) { Orange } else { Color.White },
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
             )
         }
@@ -511,10 +608,10 @@ internal fun PosterGrid(
         val anchor = options.scrollAnchor(group) ?: return@remember 0
         val index = videos.indexOfFirst { it.uri.toString() == anchor }
         if (index >= 0) {
-            index
+            if (index == 0) { 0 } else { index + 1 }
         } else {
             val online = remote.indexOfFirst { it.key == anchor }
-            if (online >= 0) { videos.size + online } else { 0 }
+            if (online >= 0 && videos.size + online > 0) { videos.size + online + 1 } else { 0 }
         }
     }
     val state = rememberLazyGridState(initialFirstVisibleItemIndex = start)
@@ -530,10 +627,17 @@ internal fun PosterGrid(
         state = state,
         modifier = Modifier.testTag("library-posters").posterDensity(options),
         columns = GridCells.Fixed(options.columns),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 12.dp, bottom = 20.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset, bottom = WaveStyle.bottomSpace),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.catalog_count, videos.size + remote.size),
+                    Modifier.weight(1f), color = Muted, fontSize = 13.sp)
+                OrderMenu(options, group)
+            }
+        }
         items(videos, key = { it.uri.toString() }) { video ->
             Poster(video, Modifier.fillMaxWidth().animateItem(), show, quick)
         }
@@ -611,8 +715,7 @@ internal fun VideoDetails(
     var confirm by rememberSaveable(video.uri) { mutableStateOf(false) }
     key(video.uri) {
         val cover = remember(video.uri, video.added) {
-            localArtwork.get("${video.cover.name}:${video.added}:false")
-                ?: localArtwork.get("${video.cover.name}:${video.added}:true")
+            video.launchImage()
         }
         MoviePage(
             tone = artworkTone(cover), title = video.title, summary = video.info.summary, overview = video.info.overview,
@@ -632,20 +735,35 @@ internal fun VideoDetails(
                 val copies = remember(videos, episode.season) {
                     videos.filter { it.episode?.season == episode.season }.sortedBy { it.episode?.number }
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(episode.label, Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis)
                     Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
                 }
-                LazyRow(contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val start = copies.indexOfFirst { it.uri == video.uri }.coerceAtLeast(0)
+                LazyRow(
+                    state = rememberLazyListState(initialFirstVisibleItemIndex = start),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     items(copies, key = { it.uri.toString() }) { entry ->
                         val selected = video.uri == entry.uri
-                        Text(
-                            "#${entry.episode?.number}  ${entry.title}",
-                            Modifier.clip(CircleShape).background(if (selected) { Orange } else { Panel })
-                                .clickable { show(entry) }.padding(horizontal = 16.dp, vertical = 14.dp),
-                            color = if (selected) { Ink } else { Color.White },
-                        )
+                        Column(Modifier.width(162.dp)) {
+                            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9).clip(WaveStyle.poster)
+                                .clickable(onClickLabel = stringResource(R.string.play)) { play(entry) }) {
+                                Artwork(entry, Modifier.fillMaxSize())
+                                Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play),
+                                    Modifier.align(Alignment.BottomStart).padding(8.dp).size(28.dp)
+                                        .background(Ink.copy(alpha = 0.7f), CircleShape).padding(7.dp), Color.White)
+                                Progress(entry, Modifier.align(Alignment.BottomCenter))
+                            }
+                            Text(
+                                "#${entry.episode?.number}  ${entry.title}",
+                                Modifier.fillMaxWidth().clickable { show(entry) }.padding(vertical = 10.dp),
+                                color = if (selected) { Orange } else { Color.White }, fontSize = 13.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -655,7 +773,7 @@ internal fun VideoDetails(
                     value = source.inspectCopies(listOf(video))[video.uri]
                 }
                 check?.takeIf { it.issue != null || it.tracks > 0 }?.let {
-                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 8.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
+                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
                 }
             }
             if (video.downloaded && !source.offline) {

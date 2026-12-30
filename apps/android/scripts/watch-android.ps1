@@ -80,11 +80,11 @@ function Invoke-Smoke {
         'MobileInteractionTest#downloadsOpenFromProfileAndStorage'
     ) | ForEach-Object { "dev.waveflow.android.$_" }
     $report = adb -s $device shell am instrument -w -e isolated true -e fixture true -e class ($suite -join ',') "$package.test/androidx.test.runner.AndroidJUnitRunner"
-    if ($LASTEXITCODE -or !($report -match '^OK \(25 tests\)')) {
+    if ($LASTEXITCODE -or !($report -match '^OK \(28 tests\)')) {
         $summary = $report | Where-Object { $_ -match 'Error in |Exception|AssertionError|Tests run:|INSTRUMENTATION_|at dev\.waveflow' } | Select-Object -First 12
         throw "Android 17: $($summary -join [Environment]::NewLine)"
     }
-    Write-Host 'Android 17: OK (25 tests)'
+    Write-Host 'Android 17: OK (28 tests)'
 }
 
 <# 让 Kotlin 源码和生成代码同盘，仅同步构建输入，删除仅限副本中的过期源码。 #>

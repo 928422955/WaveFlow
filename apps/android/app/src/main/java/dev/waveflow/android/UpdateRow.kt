@@ -27,10 +27,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -213,11 +211,7 @@ internal fun UpdateSheet(
         error != null -> R.string.retry
         else -> R.string.update_download
     }
-    ModalBottomSheet(
-        onDismissRequest = dismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Ink,
-    ) {
+    WaveModalSheet(stringResource(R.string.update_title), dismiss) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).animateContentSize()
                 .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
@@ -230,7 +224,7 @@ internal fun UpdateSheet(
                     tint = Orange,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(stringResource(R.string.update_title), color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.update_title), color = Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.Bold)
                     Text("${BuildConfig.VERSION_NAME}  →  ${asset.version}   ·   $size", color = Muted, fontSize = 14.sp)
                 }
             }

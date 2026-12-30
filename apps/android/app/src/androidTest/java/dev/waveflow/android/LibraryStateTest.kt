@@ -29,6 +29,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -58,21 +59,28 @@ class LibraryStateTest {
         try {
             screen.runOnUiThread {
                 settings.changeGestures(GestureOptions())
-                host.setContent { PlaybackSettings() }
             }
-            screen.onNodeWithText(host.getString(R.string.playback_gestures)).performClick()
-            screen.onNodeWithTag("gesture-${R.string.rewind_step}-0").performClick()
-            screen.onNodeWithTag("gesture-${R.string.forward_step}-3").performClick()
-            screen.onNodeWithTag("gesture-${R.string.hold_rate}-2").performClick()
-            screen.onNodeWithTag("gesture-${R.string.rewind_step}-0").assertIsSelected()
-            screen.onNodeWithTag("gesture-${R.string.forward_step}-3").assertIsSelected()
-            screen.onNodeWithTag("gesture-${R.string.hold_rate}-2").assertIsSelected()
+            screen.onNodeWithText(host.getString(R.string.profile)).performClick()
+            screen.onNodeWithText(host.getString(R.string.playback_gestures)).performScrollTo().performClick()
+            screen.onNodeWithText(host.getString(R.string.gesture_double)).assertIsDisplayed()
+            screen.onNodeWithTag("autoplay").assertDoesNotExist()
+            for ((label, index) in listOf(R.string.rewind_step to 0, R.string.forward_step to 3, R.string.hold_rate to 2)) {
+                val row = screen.onNodeWithText(host.getString(label))
+                val option = screen.onNodeWithTag("preference-$label-$index")
+                row.performClick()
+                option.performClick()
+                option.assertDoesNotExist()
+                row.performClick()
+                option.assertIsSelected().performClick()
+            }
             assertEquals(GestureOptions(5, 30, 2.5), PlaybackPreferences(host).gestures)
-            screen.onNodeWithText(host.getString(R.string.gestures_reset)).performClick()
+            screen.onNodeWithText(host.getString(R.string.gestures_reset)).performScrollTo().performClick()
             assertEquals(GestureOptions(), PlaybackPreferences(host).gestures)
             assertEquals(autoplay, settings.autoplay)
             assertEquals(language, settings.language)
             assertEquals(GestureOptions(10, 15, 2.0), GestureOptions(-1, 15, Double.NaN).validated())
+            screen.onNodeWithContentDescription(host.getString(R.string.back)).performClick()
+            screen.onNodeWithTag("autoplay").assertIsDisplayed()
         } finally {
             screen.runOnUiThread { settings.changeGestures(previous) }
         }

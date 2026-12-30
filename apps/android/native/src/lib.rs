@@ -245,6 +245,7 @@ pub struct LocalWatch {
 
 #[derive(uniffi::Record)]
 pub struct Caption {
+    pub title: String,
     pub language: String,
     pub candidates: Vec<String>,
 }
@@ -686,6 +687,7 @@ impl MediaLibrary {
                 candidates.push(url.to_string());
             }
             captions.push(Caption {
+                title: sidecar.title,
                 language: sidecar.lang,
                 candidates,
             });

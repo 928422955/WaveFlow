@@ -43,16 +43,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -100,18 +94,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-internal val Ink = Color(0xFF0C0D11)
-internal val Panel = Color(0xFF1C1E25)
-internal val Muted = Color(0xFFA6A6AD)
-internal val Orange = Color(0xFFFF9855)
-
-private enum class Tab(@StringRes val label: Int, @DrawableRes val icon: Int) {
+internal enum class Tab(@StringRes val label: Int, @DrawableRes val icon: Int) {
     HOME(R.string.home, R.drawable.ic_house),
     LIBRARY(R.string.library, R.drawable.ic_library),
     PROFILE(R.string.profile, R.drawable.ic_profile),
 }
 
-private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS }
+private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS, GESTURES, CAPTIONS }
 
 private data class LibraryRoute(val page: Page, val browser: BrowserFrame? = null) {
     val detail get() = page == Page.DETAIL || browser?.detail == true
@@ -123,7 +112,8 @@ internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val ico
     FAVORITES(R.string.favorites, R.drawable.ic_heart),
     STARTED(R.string.started, R.drawable.ic_screen),
     UNWATCHED(R.string.unwatched, R.drawable.ic_bookmark),
-    WATCHED(R.string.watched, R.drawable.ic_play);
+    WATCHED(R.string.watched, R.drawable.ic_play),
+    HISTORY(R.string.history_row, R.drawable.ic_history);
 
     /** 分类只依赖本地索引，不把过期或未播放文件当成观看中。 */
     fun includes(video: Video, options: CollectionOptions): Boolean = when (this) {
@@ -131,6 +121,7 @@ internal enum class LibraryGroup(@StringRes val label: Int, @DrawableRes val ico
         DOWNLOADED -> video.downloaded
         FAVORITES -> video.favorite
         STARTED -> video.position > 0
+        HISTORY -> video.played > 0 && (video.position > 0 || video.finished)
         UNWATCHED -> !options.seen(video.uri.toString(), video.position > 0 || video.finished)
         WATCHED -> options.seen(video.uri.toString(), video.finished)
     }
@@ -160,6 +151,7 @@ internal fun LibraryScreen(
     var browsing by rememberSaveable { mutableStateOf(false) }
     var storage by rememberSaveable { mutableStateOf(false) }
     var downloads by rememberSaveable { mutableStateOf(false) }
+    var preferencePage by rememberSaveable { mutableStateOf<Page?>(null) }
     var reconnecting by rememberSaveable { mutableStateOf(false) }
     val copies = remember(videos) { videos.filter(Video::downloaded) }
     var searching by remember { mutableStateOf(false) }
@@ -187,6 +179,7 @@ internal fun LibraryScreen(
         reconnecting && source.provider != null && !source.offline -> Page.BROWSE
         downloads -> Page.DOWNLOADS
         storage -> Page.STORAGE
+        preferencePage != null -> requireNotNull(preferencePage)
         browsing && source.provider != null -> Page.BROWSE
         detail != null -> Page.DETAIL
         else -> Page.LIBRARY
@@ -242,7 +235,7 @@ internal fun LibraryScreen(
             lastAdded = source.addedServer
             browsing = false
             searching = false
-            if (!downloads && !storage) {
+            if (!downloads && !storage && preferencePage == null) {
                 tab = Tab.HOME
             }
         }
@@ -278,6 +271,7 @@ internal fun LibraryScreen(
         Unit
     }
     BackHandler(enabled = page == Page.STORAGE) { storage = false }
+    BackHandler(enabled = page == Page.GESTURES || page == Page.CAPTIONS) { preferencePage = null }
     BackHandler(enabled = page == Page.DETAIL || (page == Page.LIBRARY && tab != Tab.HOME)) {
         when {
             detail != null -> detailKey = null
@@ -350,6 +344,8 @@ internal fun LibraryScreen(
                             downloads = false
                         }
                         Page.STORAGE -> StorageScreen(source, copies, !opening, openDownloads) { storage = false }
+                        Page.GESTURES -> GesturePreferences { preferencePage = null }
+                        Page.CAPTIONS -> CaptionPreferences { preferencePage = null }
                         Page.BROWSE -> pages.SaveableStateProvider("browser:${destination.detail}") {
                             var last by remember { mutableStateOf(requireNotNull(destination.browser)) }
                             val frame = if (destination === destinationKey) { requireNotNull(base.browser) } else { last }
@@ -371,7 +367,7 @@ internal fun LibraryScreen(
                             val noLocal = videos.isEmpty() && !source.restoring
                             val noNetwork = disconnected && noLocal
                             val unavailable = noLocal && !disconnected && !source.listingServers &&
-                                feeds.isNotEmpty() && feeds.all { it.unavailable && it.sections.isEmpty() }
+                                feeds.isNotEmpty() && feeds.all { it.unavailable && it.sections.isEmpty() && it.playedEpisodes.isEmpty() }
                             if (failed || source.removeFailed) {
                                 val message = if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }
                                 Text(stringResource(message), Modifier.statusBarsPadding().padding(20.dp), MaterialTheme.colorScheme.error)
@@ -389,19 +385,18 @@ internal fun LibraryScreen(
                                         ShelfFrame(title, actions = {
                                             if (section == Tab.LIBRARY && !empty) {
                                                 RoundIcon(R.drawable.ic_tune, R.string.refine) { filtering = true }
-                                                OrderMenu(source.collection)
                                             }
-                                            if (!noNetwork) {
+                                            if (!noNetwork && section != Tab.PROFILE) {
                                                 RoundIcon(R.drawable.ic_plus, R.string.source_add, !opening, addMedia)
                                             }
-                                            if (section != Tab.PROFILE && !empty) {
+                                            if (section == Tab.LIBRARY && !empty) {
                                                 RoundIcon(R.drawable.ic_search, R.string.search) { searching = true }
                                             }
                                         }, filters = chips) { scroll ->
                                             if (section == tab && page == Page.LIBRARY) {
                                                 SideEffect { currentScroll = scroll }
                                             }
-                                            val inset = Modifier.padding(top = scroll.inset)
+                                            val inset = Modifier.padding(top = scroll.inset, bottom = WaveStyle.bottomSpace)
                                             if (empty) {
                                                 if (section == tab && visible && page == Page.LIBRARY) {
                                                     Box(inset) {
@@ -413,7 +408,7 @@ internal fun LibraryScreen(
                                             when (section) {
                                                 Tab.HOME -> {
                                                     if (videos.isNotEmpty() || source.restoring || source.listingServers ||
-                                                        feeds.any { it.loading || it.sections.isNotEmpty() }) {
+                                                        feeds.any { it.loading || it.sections.isNotEmpty() || it.playedEpisodes.isNotEmpty() }) {
                                                         Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle, scroll)
                                                     } else {
                                                         Box(inset) {
@@ -454,17 +449,17 @@ internal fun LibraryScreen(
                                                         }
                                                     }
                                                 }
-                                                Tab.PROFILE -> SettingsScreen(source, scroll, { choosing = true }, openDownloads) { storage = true }
+                                                Tab.PROFILE -> SettingsScreen(
+                                                    source, scroll, browse, { choosing = true }, openDownloads,
+                                                    storage = { storage = true },
+                                                    gestures = { preferencePage = Page.GESTURES },
+                                                    captions = { preferencePage = Page.CAPTIONS },
+                                                )
                                             }
                                         }
                                     }
                                 }
-                                if (opening) {
-                                    CircularProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().size(20.dp), strokeWidth = 2.dp)
-                                }
-                            }
-                            NavigationBar(
-                                modifier = Modifier.pointerInput(noNetwork, unavailable) {
+                                ShelfDock(tab, source.running, Modifier.align(Alignment.BottomCenter).pointerInput(noNetwork, unavailable) {
                                     if (noNetwork || unavailable) { return@pointerInput }
                                     var distance = 0f
                                     detectVerticalDragGestures(
@@ -472,38 +467,14 @@ internal fun LibraryScreen(
                                         onVerticalDrag = { _, change -> distance += change },
                                         onDragEnd = { if (distance < -28.dp.toPx()) { searching = true } },
                                     )
-                                }.padding(horizontal = 20.dp, vertical = 8.dp).height(68.dp)
-                                    .clip(RoundedCornerShape(32.dp)),
-                                windowInsets = WindowInsets(0),
-                                containerColor = Panel,
-                            ) {
-                                for (target in Tab.entries) {
-                                    NavigationBarItem(
-                                        selected = tab == target,
-                                        onClick = {
-                                            if (tab == target) {
-                                                val active = currentScroll
-                                                scope.launch { active?.toTop() }
-                                            } else {
-                                                currentScroll = null
-                                                tab = target
-                                            }
-                                        },
-                                        icon = {
-                                            Box {
-                                                Icon(painterResource(target.icon), null, Modifier.size(22.dp))
-                                                if (target == Tab.PROFILE && source.running) {
-                                                    Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(Orange, CircleShape))
-                                                }
-                                            }
-                                        },
-                                        label = { Text(stringResource(target.label), fontSize = 12.sp, maxLines = 1) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Orange, selectedTextColor = Orange,
-                                            indicatorColor = Orange.copy(alpha = 0.14f),
-                                            unselectedIconColor = Muted, unselectedTextColor = Muted,
-                                        ),
-                                    )
+                                }) { target ->
+                                    if (target == tab) {
+                                        val active = currentScroll
+                                        scope.launch { active?.toTop() }
+                                    } else {
+                                        currentScroll = null
+                                        tab = target
+                                    }
                                 }
                             }
                         }
@@ -532,7 +503,7 @@ internal fun LibraryScreen(
         remoteMenu?.let { title ->
             OnlineActions(source, title, { remoteMenu = null }, openTitle, playTitle)
         }
-        val bottom = if (page == Page.LIBRARY) { 84.dp } else { 0.dp }
+        val bottom = if (page == Page.LIBRARY) { WaveStyle.bottomSpace } else { 0.dp }
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = bottom))
         if (searching && page == Page.LIBRARY) {
             val options = source.collection
@@ -569,10 +540,7 @@ internal fun LibraryScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SearchSheet(query: String, update: (String) -> Unit, close: () -> Unit, submit: () -> Unit, results: @Composable () -> Unit) {
-    ModalBottomSheet(
-        onDismissRequest = close, containerColor = Ink,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
+    WaveModalSheet(stringResource(R.string.search), close) {
         Column(Modifier.fillMaxHeight(0.9f).imePadding()) {
             SearchBar(query, hint = R.string.library_search, focus = true, submit = submit, change = update)
             results()
@@ -584,8 +552,12 @@ private fun SearchSheet(query: String, update: (String) -> Unit, close: () -> Un
 @Composable
 internal fun RoundIcon(@DrawableRes icon: Int, @StringRes label: Int, enabled: Boolean = true, click: () -> Unit) {
     IconButton(onClick = click, enabled = enabled) {
-        Box(Modifier.size(36.dp).background(Panel.copy(alpha = 0.9f), CircleShape), contentAlignment = Alignment.Center) {
-            Icon(painterResource(icon), stringResource(label), Modifier.size(20.dp), Color.White)
+        Box(
+            Modifier.size(36.dp).background(Panel.copy(alpha = 0.92f), CircleShape)
+                .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(painterResource(icon), stringResource(label), Modifier.size(19.dp), if (icon == R.drawable.ic_starred) { Orange } else { Color.White })
         }
     }
 }

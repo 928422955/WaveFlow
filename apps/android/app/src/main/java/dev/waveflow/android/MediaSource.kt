@@ -132,7 +132,7 @@ internal class MediaSource(
         private set
     val posters = PosterCache(downloader.transport, app.cacheDir)
     val titleResources = TitleResources(posters, homeCache)
-    val catalog = HomeCatalog(scope, accounts, posters, homeCache) { offline }
+    val catalog = HomeCatalog(scope, accounts, posters, homeCache, app) { offline }
     val awaitingLibrary get() = restoring || listingServers || catalog.awaitingTitles
     val artworkOwner get() = owner
     var addedServer by mutableLongStateOf(0L)
@@ -196,11 +196,14 @@ internal class MediaSource(
                 if (!app.preferences.sync || offline || restoring) {
                     null
                 } else {
-                    playbackRevision to progressAccounts()
+                    Triple(playbackRevision, app.defaultNetwork, progressAccounts())
                 }
             }.conflate().collect { state ->
-                val available = state?.second ?: return@collect
+                val (_, network, available) = state ?: return@collect
                 for ((identity, connection) in available) {
+                    if (network != app.defaultNetwork) {
+                        return@collect
+                    }
                     try {
                         submitProgress(identity, connection, automatic = true)
                     } catch (_: IOException) {
@@ -384,6 +387,7 @@ internal class MediaSource(
         scope.launch {
             homeCache.replace(server.id, emptyMap())
             homeCache.replace("index:${server.id}", emptyMap())
+            homeCache.replace("episodes:${server.id}", emptyMap())
             homeCache.removeLogos(server.id)
             withContext(Dispatchers.IO) { posters.removeAccount(server.id) }
         }
@@ -764,11 +768,14 @@ internal class MediaSource(
         quickPlayKey = title.key
         request {
             val versions = connection.originals(title.entry.key)
-            val selected = addresses.getString(downloadId(connection.downloadScope(), title.entry.key, "edition"), null)
-            val version = versions.firstOrNull { it.id == selected }
-                ?: versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
-                ?: throw DownloadError(R.string.wrong_version)
-            online(resolveMovie(connection, connection.downloadScope(), title.entry, version, approved))
+            val resumeVersion = title.entry.version?.takeIf { title.entry.position > 0 }
+            val version = if (resumeVersion != null) {
+                versions.firstOrNull { it.id == resumeVersion }
+            } else {
+                val selected = addresses.getString(downloadId(connection.downloadScope(), title.entry.key, "edition"), null)
+                versions.firstOrNull { it.id == selected } ?: versions.firstOrNull { it.resumeAt > 0 } ?: versions.firstOrNull()
+            } ?: throw DownloadError(R.string.wrong_version)
+            online(resolveMovie(connection, connection.downloadScope(), title.entry, version, approved, season = title.season))
         }
     }
 
@@ -777,10 +784,10 @@ internal class MediaSource(
         connection: MediaLibrary, identity: String, item: LibraryEntry, version: Original, approved: Network?,
         fresh: Boolean = true, season: String? = null,
     ): OnlineMovie {
-        val network = downloader.transport.downloadNetwork(approved)
+        val network = downloader.transport.streamNetwork(approved)
         val stream = connection.transfer(item.key, version.id)
         currentCoroutineContext().ensureActive()
-        if (offline || network != downloader.transport.downloadNetwork(approved)) {
+        if (offline || network != downloader.transport.streamNetwork(approved)) {
             throw DownloadError(R.string.network_changed)
         }
         if ("${stream.server}\u0000${stream.account}" != identity) {
@@ -822,7 +829,7 @@ internal class MediaSource(
             return
         }
         request {
-            val network = downloader.transport.currentNetwork()
+            val network = downloader.transport.downloadNetwork()
             var incomplete = false
             val measured = entries.map { entry ->
                 val key = entry.video.key
@@ -831,7 +838,7 @@ internal class MediaSource(
                     if (remaining[version.id] != null || (choices != null && choices[key] != version.id)) {
                         return@versions version
                     }
-                    if (network != downloader.transport.currentNetwork()) {
+                    if (network != downloader.transport.downloadNetwork()) {
                         throw DownloadError(R.string.network_changed)
                     }
                     val source = connection.transfer(key, version.id)
@@ -884,7 +891,7 @@ internal class MediaSource(
         }
     }
 
-    /** 自动与手动共用串行写回。每条重验连接和网络，服务端回读成功才确认对应修订。 */
+    /** 单集缺失或换版只保留该条；账号或网络失效中止整批，回读成功才确认对应修订。 */
     private suspend fun submitProgress(identity: String, connection: MediaLibrary, automatic: Boolean) {
         syncLock.withLock {
             val videos = app.videos
@@ -902,7 +909,12 @@ internal class MediaSource(
                 if (downloader.transport.currentNetwork() != network) {
                     throw DownloadError(R.string.network_changed)
                 }
-                val updated = connection.syncProgress(watch) ?: continue
+                val updated = try {
+                    connection.syncProgress(watch)
+                } catch (_: MediaException.Missing) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                } ?: continue
                 library.acknowledge(pending, updated)
                 changed = true
             }
@@ -1006,16 +1018,16 @@ internal class MediaSource(
     }
 
     /** 入队只改变下载状态，保留详情和原来的返回路径。 */
-    fun select(version: Original, approved: Network? = null): Boolean {
+    fun select(version: Original): Boolean {
         val current = editions ?: return false
         if (loading || version !in current.versions || localVersion(version) != null) {
             return false
         }
-        return enqueue(listOf(current.video to version), approved)
+        return enqueue(listOf(current.video to version))
     }
 
     /** 整批通过校验并成功入队后才收起版本选择。 */
-    fun selectBatch(choices: Map<String, String>, approved: Network? = null): Boolean {
+    fun selectBatch(choices: Map<String, String>): Boolean {
         if (loading) {
             return false
         }
@@ -1023,7 +1035,7 @@ internal class MediaSource(
             val version = entry.versions.singleOrNull { it.id == choices[entry.video.key] } ?: return false
             if (entry.remaining[version.id] == 0L) { null } else { entry.video to version }
         } ?: return false
-        if (!enqueue(chosen.filterNotNull(), approved)) {
+        if (!enqueue(chosen.filterNotNull())) {
             return false
         }
         batch = null
@@ -1031,7 +1043,7 @@ internal class MediaSource(
     }
 
     /** 单集和整季共用版本隔离规则，原片变化的旧任务必须单独确认重下。 */
-    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>, approved: Network?): Boolean {
+    private fun enqueue(entries: List<Pair<LibraryEntry, Original>>): Boolean {
         val identity = owner ?: return false
         val directory = folder ?: return false
         val season = directory.seasons.find { it.key == directory.key }
@@ -1055,7 +1067,7 @@ internal class MediaSource(
             existing?.copy(captions = mediaServer && captions, info = video.info())
                 ?: Download(id, video.key, video.name, version, episode = episode, captions = mediaServer && captions, info = video.info())
         }
-        return start(tasks, restart = false, approved = approved)
+        return start(tasks, restart = false)
     }
 
     /** 在请求原片前核对登录身份，绝不向新来源发送旧任务的影片标识。 */
@@ -1065,13 +1077,13 @@ internal class MediaSource(
     }
 
     /** 仅版本无法校验时提供显式重下，普通重试保留文件。 */
-    fun retry(task: Download, approved: Network? = null) {
-        start(listOf(task), restart = task.error == R.string.changed, approved = approved)
+    fun retry(task: Download) {
+        start(listOf(task), restart = task.error == R.string.changed)
     }
 
     /** 一次仅恢复当前来源下已暂停的任务，版本冲突、其他账号和失败项不自动重试。 */
-    fun resumeAll(approved: Network? = null) {
-        start(downloads.filter { it.error == R.string.download_paused && matches(it) }, restart = false, approved = approved)
+    fun resumeAll() {
+        start(downloads.filter { it.error == R.string.download_paused && matches(it) }, restart = false)
     }
 
     /** 下载页只在任务状态变化后读取分区容量，不跟随每次写入刷新。 */
@@ -1133,7 +1145,7 @@ internal class MediaSource(
         captionStatus = CaptionStatus(video.uri, R.string.fetching_subtitles)
         captionJob = scope.launch {
             val label = try {
-                val network = downloader.transport.currentNetwork()
+                val network = downloader.transport.downloadNetwork()
                 val source = connection.transfer(key.item, key.version)
                 if ("${source.server}\u0000${source.account}" != identity) {
                     throw DownloadError(R.string.wrong_account)
@@ -1142,7 +1154,7 @@ internal class MediaSource(
                     R.string.subtitles_missing
                 } else {
                     val count = withContext(Dispatchers.IO) {
-                        downloader.transport.withClient(network) { client ->
+                        downloader.transport.withDownload(network) { client ->
                             library.captions.fetch(key.id, source, client)
                         }
                     }
@@ -1186,10 +1198,16 @@ internal class MediaSource(
     }
 
     /** 下载前重新解析所选版本；认证请求仅在本次传输调用栈内存活。 */
-    private fun start(tasks: List<Download>, restart: Boolean, approved: Network?): Boolean {
+    private fun start(tasks: List<Download>, restart: Boolean): Boolean {
         val connection = session ?: return false
         val identity = owner ?: return false
         if (offline || removing || tasks.isEmpty() || running || restoring || !tasks.all(::matches)) {
+            return false
+        }
+        val network = try {
+            downloader.transport.downloadNetwork()
+        } catch (failure: DownloadError) {
+            Toast.makeText(app, failure.label, Toast.LENGTH_SHORT).show()
             return false
         }
         val ids = tasks.map { it.id }.toSet()
@@ -1198,8 +1216,10 @@ internal class MediaSource(
         update(current)
         transfer = scope.launch {
             try {
-                val network = downloader.transport.downloadNetwork(approved)
                 downloader.save(tasks, downloads)
+                if (downloader.transport.downloadNetwork() != network) {
+                    throw DownloadError(R.string.network_changed)
+                }
                 val system = TransferSlot(app, network)
                 slot = system
                 system.acquire()
@@ -1207,11 +1227,11 @@ internal class MediaSource(
                     ensureActive()
                     current = task.copy(received = if (restart) { 0 } else { task.received }, error = null)
                     update(current)
-                    if (downloader.transport.currentNetwork() != network) {
+                    if (downloader.transport.downloadNetwork() != network) {
                         throw DownloadError(R.string.network_changed)
                     }
                     val poster = posters.get(connection, identity, task.item, task.info.tag, network)
-                    if (downloader.transport.currentNetwork() != network) {
+                    if (downloader.transport.downloadNetwork() != network) {
                         throw DownloadError(R.string.network_changed)
                     }
                     val source = connection.transfer(task.item, task.version.id)
@@ -1232,7 +1252,9 @@ internal class MediaSource(
                 update(current.copy(error = failure.label()))
             } catch (failure: DownloadError) {
                 ensureActive()
-                update(current.copy(error = failure.label))
+                if (failure.label != R.string.network_changed && failure.label != R.string.download_wifi) {
+                    update(current.copy(error = failure.label))
+                }
             } catch (_: IOException) {
                 ensureActive()
                 update(current.copy(error = R.string.download_failed))

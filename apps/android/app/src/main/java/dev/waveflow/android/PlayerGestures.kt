@@ -18,7 +18,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,8 +44,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.platform.ViewConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -155,23 +153,9 @@ internal class PlayerControls {
     }
 }
 
-/** 双击两侧跳转，中间切换暂停；长按仅临时加速，松手和取消都恢复原速。 */
+/** 双击画面只切换暂停，不改变进度和画幅；长按仅临时加速，松手和取消都恢复原速。 */
 @Composable
 internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, window: Window) {
-    val system = LocalViewConfiguration.current
-    val touch = remember(system) {
-        object : ViewConfiguration by system {
-            override val doubleTapTimeoutMillis = system.doubleTapTimeoutMillis.coerceAtMost(210L)
-        }
-    }
-    CompositionLocalProvider(LocalViewConfiguration provides touch) {
-        GestureSurface(player, controls, window)
-    }
-}
-
-/** 仅在视频触控区使用较短的单击判定窗口，面板和控件沿用系统手势。 */
-@Composable
-private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window: Window) {
     val toggle = stringResource(R.string.toggle_controls)
     val vibration = LocalHapticFeedback.current
     DisposableEffect(player, controls) {
@@ -226,25 +210,9 @@ private fun GestureSurface(player: LocalPlayer, controls: PlayerControls, window
         }.pointerInput(player) {
             detectTapGestures(
                 onTap = { controls.visible = !controls.visible },
-                onDoubleTap = { point ->
-                    if (player.zoom != 1f || player.framing != VideoFrame.ORIGINAL) {
-                        player.frame(temporary = true)
-                        player.scale(1f)
-                        controls.feedback(R.drawable.ic_aspect, "100%")
-                        return@detectTapGestures
-                    }
-                    val fraction = point.x / size.width
-                    val skip = when {
-                        fraction < 0.35f -> -player.gestures.rewind
-                        fraction > 0.65f -> player.gestures.forward
-                        else -> 0
-                    }
-                    if (skip == 0) {
-                        player.toggle()
-                        controls.visible = player.paused
-                        return@detectTapGestures
-                    }
-                    controls.skip(player, skip)
+                onDoubleTap = {
+                    player.toggle()
+                    controls.visible = player.paused
                 },
                 onLongPress = {
                     controls.beginHold(player)
@@ -361,15 +329,16 @@ internal fun GestureHint(controls: PlayerControls, modifier: Modifier) {
             )
             val value = message.ifEmpty { last }
             val meter = controls.symbol == R.drawable.ic_volume || controls.symbol == R.drawable.ic_sun
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(value, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                if (meter) {
-                    val fraction = value.removeSuffix("%").toFloatOrNull()?.div(100f) ?: 0f
-                    Box(Modifier.width(92.dp).height(3.dp).background(Color.White.copy(alpha = 0.2f), CircleShape)) {
-                        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(3.dp).background(Orange, CircleShape))
-                    }
+            if (meter) {
+                val fraction = value.removeSuffix("%").toFloatOrNull()?.div(100f) ?: 0f
+                Box(Modifier.weight(1f, fill = false).width(96.dp).height(4.dp).testTag("level-meter")
+                    .background(Color.White.copy(alpha = 0.2f), CircleShape)) {
+                    Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(4.dp).background(Orange, CircleShape))
                 }
             }
+            Text(value, modifier = if (meter) { Modifier.widthIn(min = 40.dp).testTag("level-value") } else { Modifier },
+                color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = if (meter) { 14.sp } else { 17.sp },
+                maxLines = 1, softWrap = false)
         }
     }
 }

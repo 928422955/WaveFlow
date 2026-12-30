@@ -1,11 +1,13 @@
 package dev.waveflow.android
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import android.graphics.Paint
 import android.text.format.Formatter
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -115,9 +117,16 @@ internal fun EpisodeSheet(
             }
         },
     ) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        Column(Modifier.fillMaxWidth().animateContentSize(tween(190)).padding(bottom = 12.dp)) {
             if (source.loading && source.quickPlayKey == null) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+                var waiting by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    delay(450)
+                    waiting = true
+                }
+                if (waiting) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
             }
             source.error?.let { Text(stringResource(it), Modifier.padding(horizontal = 20.dp), Orange) }
             when {
@@ -125,7 +134,7 @@ internal fun EpisodeSheet(
                     val begin = rememberTransferAction()
                     BatchVersions(source, batch) { choices ->
                         begin {
-                            if (source.selectBatch(choices, it)) {
+                            if (source.selectBatch(choices)) {
                                 close()
                                 queued()
                             }
@@ -135,13 +144,15 @@ internal fun EpisodeSheet(
                 page == SeriesPanel.MORE -> Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
                     if (episode != null) {
                         SettingsRow(R.drawable.ic_info, R.string.media_info, episode.numberLabel()) { push(SeriesPanel.INFO) }
+                        SettingRule()
                         SettingsRow(R.drawable.ic_cc, R.string.tracks, null) { push(SeriesPanel.TRACKS) }
+                        SettingRule()
                     }
                     SettingsRow(R.drawable.ic_download, R.string.manage_copies, null, click = manage)
                     Row(Modifier.fillMaxWidth().clickable(onClick = toggleHidden).padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.series_hide), Modifier.weight(1f), Color.White)
-                        Switch(checked = hidden, onCheckedChange = null)
+                        Switch(checked = hidden, onCheckedChange = null, colors = waveSwitchColors())
                     }
                 }
                 episode == null -> Text(stringResource(R.string.series_no_episodes), Modifier.padding(20.dp), Muted)
@@ -282,7 +293,10 @@ private fun EpisodeNumbers(
                                 .selectable(selected, enabled = active, interactionSource = null, indication = null) { select(index) }
                                 .drawBehind {
                                     val radius = CornerRadius(12.dp.toPx())
-                                    drawRoundRect(if (selected) { Orange } else { Panel }, cornerRadius = radius)
+                                    drawRoundRect(
+                                        if (selected) { Orange } else { Color.White.copy(alpha = 0.05f) },
+                                        cornerRadius = radius,
+                                    )
                                     if (index == current && !selected) {
                                         drawRoundRect(Orange, cornerRadius = radius, style = Stroke(1.dp.toPx()))
                                     }
@@ -350,8 +364,7 @@ private fun EpisodeFacts(source: MediaSource, episode: EpisodeState, tracks: Boo
                             Text(media.title, color = Color.White, fontWeight = FontWeight.SemiBold)
                         }
                         val rows = if (tracks) {
-                            listOf(R.string.subtitles to media.subtitles.joinToString("\n") { it.description() },
-                                R.string.audio to media.audio.joinToString("\n") { it.description() })
+                            media.trackRows()
                         } else {
                             val size = media.bytes?.let { Formatter.formatFileSize(LocalContext.current, it) }.orEmpty()
                             media.fileAndVideoRows() + (R.string.file_size to size)

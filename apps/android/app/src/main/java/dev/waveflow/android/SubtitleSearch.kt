@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import java.io.IOException
 import java.nio.charset.Charset
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -22,6 +23,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -33,9 +35,9 @@ internal data class SubtitleMatch(val name: String, val url: HttpUrl, val format
 /** 与桌面端一样只接受内容编号、格式和下载域名全部匹配的结果，拒绝任意外链。 */
 internal fun subtitleMatch(item: JSONObject): SubtitleMatch? {
     val id = item.optString("cid")
-    val format = item.optString("ext")
+    val format = item.optString("ext").lowercase()
     val name = item.optString("name").trim()
-    if (!id.matches(Regex("[0-9a-fA-F]{40}")) || format !in setOf("srt", "ass", "vtt") ||
+    if (!id.matches(Regex("[0-9a-fA-F]{40}")) || format !in setOf("srt", "ass", "ssa", "vtt") ||
         name.length !in 1..1024 || name.any { it.isISOControl() } || !name.endsWith(".$format", ignoreCase = true)
     ) {
         return null
@@ -54,11 +56,10 @@ internal fun subtitleMatch(item: JSONObject): SubtitleMatch? {
     return SubtitleMatch(name, url.toHttpUrl(), format, language, seconds)
 }
 
-/** 公共字幕请求不复用媒体库授权头，限制解压后的响应大小，不跟随重定向。 */
-internal suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
-    val transfer = WifiTransfer(app)
+/** 搜索结果和字幕文件共用响应上限，不向公共服务发送媒体库授权头。 */
+private suspend fun WifiSession.readSubtitle(url: HttpUrl): ByteArray {
     val limit = 4L * 1024 * 1024
-    return transfer.execute(transfer.currentNetwork(), Request.Builder().url(url).build()) { response ->
+    return read(Request.Builder().url(url).build()) { response ->
         val body = response.body ?: throw IOException()
         if (response.code != 200 || body.contentLength() > limit || body.source().request(limit + 1)) {
             throw IOException()
@@ -67,12 +68,64 @@ internal suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
     }
 }
 
+/** 预览也会获取完整文件，必须和直接应用字幕一样全程检查 Wi-Fi 计费状态。 */
+internal suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
+    val transfer = WifiTransfer(app)
+    return transfer.withDownload(transfer.downloadNetwork()) { it.readSubtitle(url) }
+}
+
+/** 仅识别替换字符覆盖字节序标记、后续仍为双字节文本的损坏副本。 */
+private suspend fun WifiSession.brokenHeader(url: HttpUrl): Boolean {
+    val request = Request.Builder().url(url).header("Range", "bytes=0-17")
+        .header("Accept-Encoding", "identity").build()
+    return read(request) { response ->
+        if (response.code != 200 && response.code != 206) { return@read false }
+        val source = response.body?.source() ?: return@read false
+        if (!source.request(18)) { return@read false }
+        val head = source.readByteArray(18)
+        if (!head.copyOfRange(0, 6).contentEquals("\uFFFD\uFFFD".toByteArray())) { return@read false }
+        (6..7).any { start -> (start..17 step 2).all { head[it] == 0.toByte() } }
+    }
+}
+
+/** 每个连接顺序读取少量文件头；切网、超时或服务异常只保留未确认项。 */
+internal suspend fun brokenSubtitles(app: WaveFlowApp, rows: List<SubtitleMatch>): Set<HttpUrl> = withContext(Dispatchers.IO) {
+    val transfer = WifiTransfer(app)
+    val broken = ConcurrentHashMap.newKeySet<HttpUrl>()
+    val workers = minOf(3, rows.size)
+    withTimeoutOrNull(6500L) {
+        for (worker in 0 until workers) {
+            launch {
+                try {
+                    transfer.withDownload(transfer.downloadNetwork()) { client ->
+                        for (index in worker until rows.size step workers) {
+                            val url = rows[index].url
+                            if (client.brokenHeader(url)) { broken.add(url) }
+                        }
+                    }
+                } catch (_: IOException) {
+                    return@launch
+                } catch (_: SecurityException) {
+                    return@launch
+                }
+            }
+        }
+    }
+    broken
+}
+
 /** 只提交手动关键词或已授权的片名，不传媒体地址、文件内容和观看记录。 */
-private suspend fun searchSubtitles(app: WaveFlowApp, query: String): List<SubtitleMatch> = withContext(Dispatchers.IO) {
+private suspend fun searchSubtitles(app: WaveFlowApp, query: String, automatic: Boolean = false): List<SubtitleMatch> = withContext(Dispatchers.IO) {
     val url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle".toHttpUrl().newBuilder()
         .addQueryParameter("name", query.trim()).build()
+    val bytes = if (automatic) {
+        subtitleBytes(app, url)
+    } else {
+        val transfer = WifiTransfer(app)
+        transfer.withClient(transfer.currentNetwork()) { it.readSubtitle(url) }
+    }
     val json = try {
-        JSONObject(String(subtitleBytes(app, url), Charsets.UTF_8))
+        JSONObject(String(bytes, Charsets.UTF_8))
     } catch (_: JSONException) {
         throw IOException()
     }
@@ -241,8 +294,14 @@ internal class SubtitleSession(
     private val scope: CoroutineScope,
     private val lookup: suspend (String) -> List<SubtitleMatch>,
     private val fetchSample: suspend (SubtitleMatch) -> ByteArray,
+    private val inspect: (suspend (List<SubtitleMatch>) -> Set<HttpUrl>)? = null,
+    private val onInvalid: () -> Unit = {},
     private val apply: suspend SubtitleSession.(SubtitleMatch) -> Unit,
 ) {
+    private val rejected = mutableSetOf<HttpUrl>()
+    private var waiting by mutableStateOf(emptyList<SubtitleMatch>())
+    val checking get() = waiting.isNotEmpty()
+    private var inspection: Job? = null
     var query by mutableStateOf(initial)
         private set
     var browsing by mutableStateOf(false)
@@ -258,7 +317,21 @@ internal class SubtitleSession(
     /** 仅保留当前面板最后一份预览，应用时沿用已经检查过的内容。 */
     suspend fun previewBytes(match: SubtitleMatch): ByteArray {
         sample?.takeIf { it.first == match }?.let { return it.second }
-        val bytes = fetchSample(match)
+        val bytes = try {
+            fetchSample(match)
+        } catch (failure: InvalidSubtitle) {
+            currentCoroutineContext().ensureActive()
+            rejected.add(match.url)
+            results = results?.filterNot { it.url == match.url }
+            val languages = results.orEmpty().mapNotNull { it.languageLabel() }.distinct()
+            if (filter != null && (languages.size < 2 || filter !in languages)) {
+                filterBy(null)
+            }
+            preview = null
+            applying = null
+            onInvalid()
+            throw failure
+        }
         currentCoroutineContext().ensureActive()
         sample = match to bytes
         return bytes
@@ -335,6 +408,8 @@ internal class SubtitleSession(
 
     /** 退回当前影片的轨道，已经返回的结果可再次展开。 */
     fun leave() {
+        inspection?.cancel()
+        inspection = null
         sample = null
         preview = null
         aligning = false
@@ -347,6 +422,20 @@ internal class SubtitleSession(
         editing = false
     }
 
+    /** 时长缺失只影响检查顺序，不作为删除依据；先显示其余结果，预检不阻塞选轨。 */
+    private fun inspectWaiting() {
+        val check = inspect ?: return
+        if (waiting.isEmpty() || inspection?.isActive == true) { return }
+        val batch = waiting
+        inspection = scope.launch {
+            val broken = check(batch)
+            ensureActive()
+            rejected.addAll(broken)
+            results = results.orEmpty() + batch.filterNot { it.url in rejected }
+            waiting = emptyList()
+        }
+    }
+
     /** 同一关键词再次打开时复用命中列表；明确重试才重新发起请求。 */
     fun search(refresh: Boolean = false) {
         if (pending != null) {
@@ -357,18 +446,28 @@ internal class SubtitleSession(
             return
         }
         browsing = true
-        if (!refresh && !results.isNullOrEmpty()) {
+        if (!refresh && (!results.isNullOrEmpty() || waiting.isNotEmpty())) {
+            inspectWaiting()
             return
         }
+        inspection?.cancel()
+        inspection = null
+        waiting = emptyList()
         val term = query.trim()
         sample = null
         results = null
         filter = null
         scroll = LazyListState()
         run(null) {
-            val matches = lookup(term)
+            val matches = lookup(term).filterNot { it.url in rejected }
             ensureActive()
-            results = matches
+            waiting = if (inspect == null) {
+                emptyList()
+            } else {
+                matches.filter { it.seconds == 0 }.sortedBy { it.format !in setOf("ass", "ssa") }.take(24)
+            }
+            results = matches - waiting.toSet()
+            inspectWaiting()
         }
     }
 
@@ -378,6 +477,8 @@ internal class SubtitleSession(
             run(match) {
                 apply(this@SubtitleSession, match)
                 ensureActive()
+                inspection?.cancel()
+                inspection = null
                 preview = null
                 browsing = false
             }
@@ -392,9 +493,11 @@ internal class SubtitleSession(
         pending = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 action()
-            } catch (_: IOException) {
+            } catch (_: InvalidSubtitle) {
                 ensureActive()
-                error = failure
+            } catch (problem: IOException) {
+                ensureActive()
+                error = (problem as? DownloadError)?.label ?: failure
             } catch (_: SecurityException) {
                 ensureActive()
                 error = failure
@@ -408,20 +511,13 @@ internal class SubtitleSession(
     }
 }
 
+internal class InvalidSubtitle : IOException()
+
 /** 手选和自动匹配共用校验与解码；手动介入后废弃在途的自动结果。 */
 private suspend fun loadCaption(app: WaveFlowApp, player: LocalPlayer, match: SubtitleMatch, automatic: Boolean, preview: ByteArray? = null) {
-    val file = withContext(Dispatchers.IO) {
-        val bytes = preview ?: normalized(subtitleBytes(app, match.url))
-        ensureActive()
-        app.library.captions.store(player.uri, match.format, bytes)
-    }
-    if (automatic && !player.canMatchCaption) {
-        return
-    }
+    val bytes = preview ?: withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
     val label = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
-    if (!player.applyCaption(file, label, automatic)) {
-        throw IOException()
-    }
+    app.library.captions.install(player, bytes, label, automatic)
 }
 
 /** 仅在线原片主动授权后补缺；离线副本、手选、已关闭和低置信结果不自动更改。 */
@@ -443,7 +539,7 @@ internal fun MatchStreamingCaption(player: LocalPlayer, title: String, episode: 
         player.captionLookupStarted = true
         try {
             val match = withContext(Dispatchers.IO) {
-                automaticCaption(searchSubtitles(app, term), term, duration, preferred)
+                automaticCaption(searchSubtitles(app, term, automatic = true), term, duration, preferred)
             }
             if (match != null && player.canMatchCaption) {
                 loadCaption(app, player, match, automatic = true)
@@ -468,8 +564,16 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
             withContext(Dispatchers.IO) {
                 rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language)
             }
+        }, inspect = { brokenSubtitles(app, it) }, onInvalid = {
+            Toast.makeText(app, R.string.caption_invalid, Toast.LENGTH_SHORT).show()
         }, fetchSample = { match ->
-            withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
+            withContext(Dispatchers.IO) {
+                val bytes = normalized(subtitleBytes(app, match.url))
+                if (captionFormat(bytes) == null) {
+                    throw InvalidSubtitle()
+                }
+                bytes
+            }
         }, apply = { match ->
             loadCaption(app, player, match, automatic = false, preview = previewBytes(match))
             Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()

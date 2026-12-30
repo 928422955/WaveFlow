@@ -54,7 +54,7 @@ class PlaybackTracksTest {
         screen.onNodeWithContentDescription(app.getString(R.string.tracks)).performClick()
     }
 
-    /** 暂停后双击、横滑都应只改变时钟，不自动恢复播放；切换倍速不丢失选轨入口。 */
+    /** 双击仅控制播放，横滑仅定位；切换倍速不丢失选轨入口。 */
     private fun verifyGestures(id: String) {
         screen.onNodeWithContentDescription(app.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
         screen.onNodeWithContentDescription(app.getString(R.string.lock_controls)).performClick()
@@ -69,10 +69,13 @@ class PlaybackTracksTest {
         val surface = screen.onNodeWithContentDescription(app.getString(R.string.toggle_controls))
         val timeline = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
         val initial = timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
-        surface.performTouchInput { doubleClick(Offset(width * 0.8f, centerY)) }
-        screen.waitUntil(5000) {
-            timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= initial + 9f
-        }
+        surface.performTouchInput { doubleClick(Offset(width * 0.8f, height * 0.32f)) }
+        screen.waitForIdle()
+        surface.performTouchInput { doubleClick(Offset(width * 0.8f, height * 0.32f)) }
+        screen.waitForIdle()
+        screen.onNodeWithContentDescription(app.getString(R.string.play)).assertExists()
+        assertTrue(timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current < initial + 5f)
+        screen.onNodeWithContentDescription(app.getString(R.string.forward, 10)).performClick()
         screen.waitUntil(5000) {
             app.library.videos().single { it.uri.lastPathSegment == id }.position >= initial + 9f
         }
@@ -80,8 +83,10 @@ class PlaybackTracksTest {
         val label = app.getString(R.string.seek_frame)
         for (area in listOf(surface, timeline)) {
             area.performTouchInput {
-                down(Offset(width * 0.4f, centerY))
-                moveTo(Offset(width * 0.7f, centerY), 250)
+                val row = if (area === surface) { height * 0.32f } else { centerY }
+                down(Offset(width * 0.4f, row))
+                moveTo(Offset(width * 0.6f, row), 180)
+                moveTo(Offset(width * 0.7f, row), 70)
             }
             screen.waitUntil(5000) {
                 screen.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty()
@@ -92,7 +97,7 @@ class PlaybackTracksTest {
             assertTrue(timeline.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current == before.toFloat())
             assertTrue(app.library.videos().single { it.uri.lastPathSegment == id }.position == before)
         }
-        surface.performTouchInput { swipe(Offset(width * 0.4f, centerY), Offset(width * 0.65f, centerY), 350) }
+        surface.performTouchInput { swipe(Offset(width * 0.4f, height * 0.32f), Offset(width * 0.65f, height * 0.32f), 350) }
         screen.waitUntil(5000) {
             app.library.videos().single { it.uri.lastPathSegment == id }.position >= initial + 20f
         }
@@ -115,7 +120,9 @@ class PlaybackTracksTest {
         }
         screen.onNodeWithContentDescription(app.getString(R.string.play)).assertExists()
         screen.onNodeWithContentDescription(app.getString(R.string.player_speed)).performClick()
+        screen.onNodeWithTag("rate-menu").assertExists()
         screen.onNodeWithText("1.5×").performClick()
+        screen.onNodeWithTag("rate-menu").assertDoesNotExist()
         screen.onNodeWithText("1.5×").assertExists()
         screen.onNodeWithContentDescription(app.getString(R.string.tracks)).performClick()
     }

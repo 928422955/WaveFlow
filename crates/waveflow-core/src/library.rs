@@ -477,6 +477,15 @@ pub(crate) fn database(path: PathBuf) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS directory_snapshots (
             source TEXT NOT NULL, parent TEXT NOT NULL, items BLOB NOT NULL, PRIMARY KEY (source,parent)
         );
+        CREATE TABLE IF NOT EXISTS directory_heads (
+            source TEXT NOT NULL, parent TEXT NOT NULL, revision TEXT NOT NULL, total INTEGER NOT NULL,
+            PRIMARY KEY (source,parent)
+        );
+        CREATE TABLE IF NOT EXISTS directory_order (
+            source TEXT NOT NULL, parent TEXT NOT NULL, ordinal INTEGER NOT NULL, media TEXT NOT NULL,
+            title TEXT NOT NULL, year INTEGER NOT NULL, rating REAL NOT NULL, extra TEXT NOT NULL,
+            PRIMARY KEY (source,parent,ordinal)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS discovered (
             source TEXT NOT NULL, parent TEXT NOT NULL, media TEXT NOT NULL,
             name TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (source,parent,media)
@@ -690,6 +699,8 @@ impl Catalog {
             "DELETE FROM shelf WHERE source=?1",
             "DELETE FROM discovered WHERE source=?1",
             "DELETE FROM directory_snapshots WHERE source=?1",
+            "DELETE FROM directory_heads WHERE source=?1",
+            "DELETE FROM directory_order WHERE source=?1",
             "DELETE FROM artwork_cache WHERE source=?1",
             "DELETE FROM custom_artwork WHERE source=?1",
         ] {

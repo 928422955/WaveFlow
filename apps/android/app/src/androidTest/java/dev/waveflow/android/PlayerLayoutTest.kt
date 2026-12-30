@@ -17,6 +17,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onNodeWithText
@@ -65,7 +68,7 @@ class PlayerLayoutTest {
         }
     }
 
-    /** 在暂停的本地视频上交替双击与按钮定位，再检查长按取消和中途暂停时的速度恢复。 */
+    /** 在本地视频上核对双击不跳转、音量亮度同排与按钮定位，再检查长按取消和中途暂停时的速度恢复。 */
     @Test
     fun gestureShortcuts() {
         assumeTrue(args.getString("isolated") == "true" && !external)
@@ -93,9 +96,29 @@ class PlayerLayoutTest {
             }
             screen.waitUntil(5000) { player.seconds == 8 }
             val surface = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
-            surface.performTouchInput { doubleClick(Offset(width * 0.85f, height * 0.32f)) }
-            screen.waitUntil(5000) { player.seconds == 23 }
-            surface.performTouchInput { doubleClick(Offset(width * 0.15f, height * 0.32f)) }
+            for (position in listOf(0.85f, 0.15f, 0.5f)) {
+                surface.performTouchInput { doubleClick(Offset(width * position, height * 0.32f)) }
+                screen.waitUntil(3000) { !player.paused }
+                surface.performTouchInput { doubleClick(Offset(width * position, height * 0.32f)) }
+                screen.waitUntil(3000) { player.paused }
+                assertTrue(player.seconds in 8..12)
+            }
+            for (position in listOf(0.18f, 0.82f)) {
+                surface.performTouchInput {
+                    down(Offset(width * position, height * 0.38f))
+                    moveTo(Offset(width * position, height * 0.62f), 250)
+                    moveTo(Offset(width * position, height * 0.68f), 80)
+                }
+                try {
+                    screen.waitUntil(3000) { screen.onNodeWithTag("level-meter").isDisplayed() }
+                    val bar = screen.onNodeWithTag("level-meter").fetchSemanticsNode().boundsInRoot
+                    val value = screen.onNodeWithTag("level-value").fetchSemanticsNode().boundsInRoot
+                    assertTrue(bar.width > 0 && bar.right <= value.left && abs(bar.center.y - value.center.y) <= 2f)
+                } finally {
+                    surface.performTouchInput { up() }
+                }
+            }
+            screen.runOnIdle { player.seek(18) }
             screen.waitUntil(5000) { player.seconds == 18 }
             screen.onNodeWithContentDescription(host.getString(R.string.forward, 15)).performTouchInput { doubleClick() }
             screen.onNodeWithText("+00:30").assertExists()
@@ -151,21 +174,75 @@ class PlayerLayoutTest {
                 buttons
             }
             screen.waitUntil(5000) { host.miniature }
+            screen.waitForIdle()
+            assertEquals(host.getString(R.string.pause), actions[1].title)
             actions[1].actionIntent.send()
             screen.waitUntil(3000) { player.paused }
             val start = screen.runOnIdle { player.seconds }
+            actions[1].actionIntent.send()
             actions.last().actionIntent.send()
             screen.waitUntil(5000) { player.seconds == start + 15 }
+            assertTrue(player.paused)
             actions.first().actionIntent.send()
             screen.waitUntil(5000) { player.seconds == start + 10 }
             val transport = screen.runOnIdle { requireNotNull(host.mediaController).transportControls }
             transport.rewind()
             screen.waitUntil(5000) { player.seconds == start + 5 }
             assertTrue(player.paused)
+            val play = screen.runOnIdle { host.playbackActions(player, false)[1] }
+            assertEquals(host.getString(R.string.play), play.title)
+            play.actionIntent.send()
+            screen.waitUntil(3000) { !player.paused }
         } finally {
             screen.runOnUiThread {
                 preferences.changeGestures(previous)
                 player.close()
+                host.finish()
+            }
+            clip.delete()
+        }
+    }
+
+    /** 以双字幕样片回读默认字号和关闭状态，再验证仍可手动选轨。 */
+    @Test
+    fun captionDefaults() {
+        assumeTrue(args.getString("isolated") == "true" && !external)
+        val host = activity()
+        val preferences = (host.application as WaveFlowApp).preferences
+        val originalLanguage = preferences.language
+        val originalSize = preferences.captionSize
+        val clip = File.createTempFile("caption-defaults-", ".mkv", host.cacheDir)
+        var active: LocalPlayer? = null
+        try {
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            val fixture = automation.executeShellCommand("cat /sdcard/Download/WaveFlow-Letterbox.mkv")
+            ParcelFileDescriptor.AutoCloseInputStream(fixture).use { stream ->
+                clip.outputStream().use { stream.copyTo(it) }
+            }
+            val player = screen.runOnUiThread {
+                preferences.resizeCaptions(CaptionSize.LARGE)
+                preferences.prefer(CaptionLanguage.OFF)
+                val file = ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY)
+                LocalPlayer(host, Uri.fromFile(clip), file, emptyList())
+            }
+            active = player
+            screen.runOnUiThread {
+                host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false) }
+            }
+            screen.waitUntil(15_000) { player.ready && player.subtitles.size == 2 }
+            screen.runOnIdle {
+                player.pause()
+                val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
+                assertEquals(1.2, requireNotNull(engine.getPropertyDouble("sub-scale")), 0.001)
+                assertTrue(!player.subtitlesEnabled && !player.canMatchCaption)
+                player.selectTrack(false, player.subtitles.first().id)
+                assertTrue(player.subtitlesEnabled)
+            }
+        } finally {
+            screen.runOnUiThread {
+                active?.close()
+                preferences.resizeCaptions(originalSize)
+                preferences.prefer(originalLanguage)
                 host.finish()
             }
             clip.delete()
@@ -268,8 +345,13 @@ class PlayerLayoutTest {
             screen.onNodeWithText(host.getString(R.string.smart_frame)).performClick()
             screen.waitUntil(6000) { player.zoom > 1.1f }
             val surface = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
+            val originalZoom = player.zoom
             surface.performTouchInput { doubleClick(Offset(width * 0.25f, height * 0.4f)) }
-            screen.waitUntil(3000) { player.zoom == 1f && !player.smartFrame }
+            screen.waitUntil(3000) { !player.paused }
+            surface.performTouchInput { doubleClick(Offset(width * 0.25f, height * 0.4f)) }
+            screen.waitUntil(3000) { player.paused }
+            assertTrue(player.zoom == originalZoom && player.smartFrame)
+            screen.runOnIdle { player.frame(temporary = true); player.scale(1f) }
             surface.performTouchInput {
                 pinch(Offset(width * 0.4f, height * 0.4f), Offset(width * 0.6f, height * 0.4f),
                     Offset(width * 0.3f, height * 0.4f), Offset(width * 0.7f, height * 0.4f))
@@ -425,6 +507,96 @@ class PlayerLayoutTest {
         screen.waitForIdle()
     }
 
+    /** 横竖屏均以实际触点打开倍速，检查控件位置、选中态及取消时的手势隔离。 */
+    @Test
+    fun rateMenu() {
+        assumeTrue(args.getString("isolated") == "true" && !external)
+        val host = activity()
+        val orientation = host.requestedOrientation
+        val clip = File.createTempFile("rates-", ".mp4", host.cacheDir)
+        val fixture = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        ParcelFileDescriptor.AutoCloseInputStream(fixture).use { input ->
+            clip.outputStream().use { input.copyTo(it) }
+        }
+        val player = screen.runOnUiThread {
+            LocalPlayer(host, Uri.fromFile(clip), ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY), emptyList())
+        }
+        var returned = false
+        try {
+            screen.runOnUiThread {
+                host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                host.setContent { Playback(player, host.window, "Fixture", { returned = true }, null, null, {}, false) }
+            }
+            screen.waitUntil(12000) { player.ready && player.duration > 50 }
+            screen.runOnIdle {
+                player.pause()
+                player.seek(8)
+            }
+            screen.waitUntil(5000) { player.seconds == 8 }
+            val speed = screen.onNodeWithContentDescription(host.getString(R.string.player_speed))
+            val captions = screen.onNodeWithContentDescription(host.getString(R.string.tracks))
+            val menu = screen.onNodeWithTag("rate-menu")
+            val choice = hasAnyAncestor(hasTestTag("rate-menu"))
+            val density = host.resources.displayMetrics.density
+            for (direction in listOf(R.string.player_landscape, R.string.player_portrait)) {
+                val rotate = screen.onNodeWithContentDescription(host.getString(direction))
+                screen.waitUntil(8000) { rotate.isDisplayed() }
+                screen.waitForIdle()
+                val button = speed.fetchSemanticsNode().boundsInRoot
+                val cc = captions.fetchSemanticsNode().boundsInRoot
+                val footer = screen.onNodeWithTag("player-footer").fetchSemanticsNode().boundsInRoot
+                val original = player.speed
+                speed.performTouchInput { click() }
+                screen.waitUntil(3000) { menu.isDisplayed() }
+                screen.waitForIdle()
+                val bounds = menu.fetchSemanticsNode().boundsInRoot
+                screen.onNodeWithTag("player-transport").assertDoesNotExist()
+                assertEquals(button, speed.fetchSemanticsNode().boundsInRoot)
+                assertEquals(cc, captions.fetchSemanticsNode().boundsInRoot)
+                assertEquals(button.center.x, bounds.center.x, 2f)
+                assertTrue("Menu outside footer bounds: $bounds $footer", bounds.left >= footer.left &&
+                    bounds.right <= footer.right && bounds.bottom <= footer.top && bounds.top > 0f)
+                screen.onNode(choice and isSelected() and hasText(rateLabel(original))).assertExists()
+                for (rate in listOf("0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×")) {
+                    val target = screen.onNode(choice and hasText(rate)).fetchSemanticsNode().boundsInRoot
+                    assertTrue("Clipped $rate: $target", target.width >= 48 * density - 1 && target.height >= 48 * density - 1)
+                }
+                screen.onNodeWithTag("rate-dismiss").performTouchInput { click(center) }
+                menu.assertDoesNotExist()
+                assertTrue(screen.onNodeWithTag("player-transport").isDisplayed())
+                assertTrue(player.paused && player.seconds == 8 && player.speed == original)
+                speed.performTouchInput { click() }
+                menu.assertExists()
+                screen.runOnIdle { host.onBackPressedDispatcher.onBackPressed() }
+                menu.assertDoesNotExist()
+                assertTrue(!returned && player.paused && player.speed == original)
+                speed.performTouchInput { click() }
+                val chosen = if (original == 1.25) { 0.75 } else { 1.25 }
+                screen.onNode(choice and hasText(rateLabel(chosen))).performTouchInput { click() }
+                menu.assertDoesNotExist()
+                assertTrue(player.paused && player.seconds == 8 && player.speed == chosen)
+                assertEquals(cc, captions.fetchSemanticsNode().boundsInRoot)
+                if (direction == R.string.player_landscape) {
+                    rotate.performTouchInput { click() }
+                }
+            }
+            speed.performTouchInput { click() }
+            screen.runOnIdle { player.toggle() }
+            screen.mainClock.advanceTimeBy(4200)
+            assertTrue(menu.isDisplayed() && speed.isDisplayed() && !player.paused)
+            screen.onNode(choice and hasText("1×")).performTouchInput { click() }
+            menu.assertDoesNotExist()
+            assertTrue(!player.paused && player.speed == 1.0)
+        } finally {
+            screen.runOnUiThread {
+                player.close()
+                host.requestedOrientation = orientation
+            }
+            clip.delete()
+        }
+    }
+
     /** 只使用本地样片，核验全幅遮罩、底栏边距、旋转、暂停保持及退出。 */
     @Test
     fun rotateAndReturn() {
@@ -504,6 +676,15 @@ class PlayerLayoutTest {
                 screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).performClick()
                 screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-action").isDisplayed() }
                 screen.onNodeWithTag("subtitle-toggle").assertDoesNotExist()
+                screen.waitForIdle()
+                val panel = screen.onNodeWithTag("gesture-sheet")
+                val before = panel.fetchSemanticsNode().boundsInRoot
+                screen.onNodeWithText(activity.getString(R.string.audio)).performClick()
+                screen.waitForIdle()
+                val after = panel.fetchSemanticsNode().boundsInRoot
+                assertEquals(before.top, after.top, 1f)
+                assertEquals(before.height, after.height, 1f)
+                screen.onNodeWithText(activity.getString(R.string.subtitles)).performClick()
                 screen.onNodeWithTag("subtitle-edit").performClick()
                 screen.waitUntil(5_000) { screen.onNodeWithTag("subtitle-query").isDisplayed() }
                 screen.waitUntil(5_000) {

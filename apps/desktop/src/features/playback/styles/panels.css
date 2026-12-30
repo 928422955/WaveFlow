@@ -1,0 +1,109 @@
+.track-panel {
+  position: relative;
+  grid-area: 1 / 1;
+  margin-right: var(--gutter);
+  box-sizing: border-box;
+  width: min(312px,calc(100% - 2 * var(--edge)));
+  max-height: min(440px,100%);
+  padding: 12px;
+  overflow: clip;
+  background: var(--menu);
+  border-radius: 21px;
+  box-shadow: var(--lift);
+  font-size: 14px;
+}
+.track-panel,.track-root,.track-entries:not([hidden]),.style-pane { display: flex; flex-direction: column }
+.track-root,.track-entries { min-height: 0 }
+.track-root,.contents,.picture-panel { gap: 7px }
+.panel-head { display: flex; align-items: center; gap: 8px; flex: none }
+.panel-head>strong:first-child { padding-left: 10px }
+.player .panel-head>button { padding: 7px; border-radius: 50% }
+.track-scroll,.sub-results,.panel-scroll {
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  margin-right: -8px;
+  padding-right: 8px;
+}
+:is(.track-scroll,.sub-results,.panel-scroll) button:focus-visible { outline-offset: -2px }
+.contents { align-self: start; margin-right: var(--edge); animation: step-in .2s var(--ease) }
+.contents>input,.style-pane>* { flex-shrink: 0 }
+.contents .playback-switch { margin-top: 6px; padding-inline: 10px }
+.bookmark-time { margin-left: auto; font-size: 12px; color: var(--muted) }
+.bookmark-list { display: flex; flex-wrap: wrap; gap: 6px; padding: 3px 10px 9px }
+.bookmark { gap: 0; border-radius: 10px; background: #ffffff0c }
+.player .bookmark button { padding: 6px; font-size: 12px; font-variant-numeric: tabular-nums }
+.bookmark button:first-child { color: var(--accent) }
+.player .bookmark svg { width: 14px; height: 14px }
+.night-mode { padding: 9px 10px; scroll-snap-align: end }
+.queue-item { gap: 0; scroll-snap-align: start }
+.queue-pages { flex: none; justify-content: space-between; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums }
+.player .queue-pages button { padding: 4px 10px }
+.player .panel-head>.queue-undo { border-radius: 10px; color: var(--accent); font-size: 12px }
+.contents :is(.queue-pages,.queue-undo) svg { width: 15px; height: 15px }
+.queue-item>button { min-width: 0 }
+.queue-item>button,.playback-tool>button.spacer { justify-content: flex-start; min-height: 38px }
+.queue-actions { gap: 0; opacity: 0; transition: opacity .16s var(--ease) }
+.queue-item:is(:hover,:focus-within) .queue-actions { opacity: 1 }
+.player .queue-actions button { padding: 6px }
+.contents :is(.queue-actions,.playback-tool) svg { width: 16px; height: 16px }
+.playback-tool:has(>.choice-trigger) { padding-left: 9px }
+.playback-tool :is(kbd,time) { margin-left: auto; color: var(--muted); font-size: 12px }
+.style-pane { padding-left: 5px; padding-bottom: 3px; gap: 12px }
+.style-pane input[type=range] { flex: 1; min-width: 0; appearance: none; height: 4px; background: linear-gradient(to right,#fff var(--fill),#ffffff36 var(--fill)); border-radius: 4px; cursor: pointer; margin-block: 12px }
+.style-pane input[type=range]::-webkit-slider-thumb { appearance: none; background: #fff; border-radius: 50%; width: 13px; height: 13px; box-shadow: 0 2px 4px #0004 }
+.style-pane input[type=number] { flex: none; width: 45px; margin: 0; padding: 5px; border: 0; text-align: center; font-variant-numeric: tabular-nums; border-radius: 12px; background: #ffffff0c }
+.style-pane input::-webkit-inner-spin-button { appearance: none }
+.style-pane label { font-size: 13px; font-variant-numeric: tabular-nums }
+.subtitle-style { gap: 6px; padding: 6px 13px 0 5px }
+.sub-samples { display: grid; grid-template-columns: repeat(4,1fr); gap: 8px; margin-bottom: 6px }
+.player .sub-samples button { flex-direction: column; gap: 1px; height: 54px; padding: 0; font-size: 11px; color: var(--muted); border-radius: 10px; background: #121214; box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .16s,scale .2s var(--settle) }
+.player .sub-samples button:hover { background: #1b1b1e }
+.player .sub-samples button[aria-pressed=true] { color: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent) }
+.sub-samples span { font-size: 21px; line-height: 25px; color: white; text-shadow: 0 1px 2px #000 }
+.sub-samples .warm span { color: #ffe2a6 }
+.sub-samples .serif span { font: 24px/25px Georgia,serif }
+.sub-samples .contrast span { font-weight: 800; -webkit-text-stroke: 3px black; paint-order: stroke fill }
+.sub-slider { display: grid; grid-template-columns: 4em 1fr 3em; align-items: center; gap: 8px }
+.sub-slider span { text-align: right; color: var(--muted) }
+.sub-timing,.line-jump { display: flex; align-items: center; justify-content: space-between }
+.sub-timing,.second-track { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 6px }
+.player :is(.sub-timing,.line-jump) button { gap: 6px; padding: 7px 8px; font-size: 13px; border-radius: 8px }
+:is(.sub-timing,.line-jump) svg { width: 15px; height: 15px }
+.sub-timing label { display: flex; align-items: center; padding: 0 10px 0 4px; border-radius: 8px; background: #ffffff0c; color: var(--muted) }
+.sub-timing input[type=number] { background: transparent; color: white }
+.line-jump { color: var(--muted) }
+.track-tabs { display: flex; position: relative; flex: 1; gap: 16px; padding-left: 6px }
+.player .track-tabs [role=tab] { padding: 8px 4px; color: var(--muted); font-weight: 500 }
+.player .track-tabs [role=tab]:is(:hover,[data-state=active]) { color: white; background: transparent }
+.track-tabs>.indicator { position: absolute; bottom: 0; left: 0; height: 2px; width: var(--reka-tabs-indicator-size); transform: translateX(var(--reka-tabs-indicator-position)); border-radius: 2px; background: var(--accent); transition: transform .23s var(--ease),width .23s var(--ease) }
+.track-entries { animation: fade .16s var(--ease) }
+.track-actions,.track-scroll:not(:empty)+.row { border-top: 1px solid #ffffff1c; padding-top: 6px; margin-top: 6px }
+.track-entries>:not(.track-scroll) { flex: none }
+.track-actions { display: flex; align-items: center; gap: 3px }
+.player .track-actions button { height: 34px; padding: 0 9px; gap: 7px; border-radius: 9px; color: #fffc }
+.player .track-actions button:first-child { margin-right: auto; font-size: 13px; color: white }
+.player .track-actions button:hover { color: var(--accent) }
+.player .track-scroll>button { width: 100%; justify-content: flex-start; text-align: left; border-radius: 11px; padding: 8px 10px; min-height: 38px }
+.track-entries .track-scroll { scroll-snap-type: y proximity; scroll-padding-block: 1px }
+.track-entries .track-scroll>button { scroll-snap-align: start }
+.track-scroll>small { display: block; padding: 6px 10px }
+.track-entries>.row { padding-inline: 8px }
+.track-entries>.row .choice-trigger,.style-pane .choice-trigger { max-width: 60% }
+.track-entries button svg { width: 17px; height: 17px }
+.player .track-scroll>button { transition-property: color,scale }
+.player .track-scroll>button[aria-pressed=true]:not(:hover) { background: transparent }
+.track-scroll button small { max-width: 46%; overflow: hidden; text-overflow: ellipsis }
+.track-entries .track-scroll button small { font-size: 11px; color: var(--muted) }
+.track-entries .track-scroll>button[aria-pressed=true] { color: white }
+.track-entries .track-scroll>button svg { color: var(--accent); width: 15px; height: 15px }
+.track-panel small { color: #fffb; font-size: 12px }
+.sheet-enter-active,.sheet-leave-active { transition: transform .26s var(--settle),opacity .16s; transform-origin: bottom right }
+.sheet-enter-from,.sheet-leave-to { transform: translateY(10px) scale(.97); opacity: 0 }
+.sheet-leave-active { pointer-events: none; transition-duration: .12s }
+.stage:has(>.track-panel:not(.sheet-leave-active))>.track-panel.sheet-leave-active { display: none }
+.contents time { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums }
+.contents:has(>input) { padding-block: 8px; gap: 4px }
+.contents>input { border-radius: 10px; background: var(--surface); border: 1px solid var(--line); padding: 6px 9px }
+.track-dialog { height: min(440px,100%) }
+.track-dialog :is(.track-root,.track-entries,.track-scroll,.search-page,.sub-results) { flex: 1 }

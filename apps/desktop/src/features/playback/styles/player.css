@@ -1,0 +1,133 @@
+.player {
+  height: 100vh;
+  position: relative;
+  display: grid;
+  grid-template: minmax(0,1fr) auto / minmax(0,1fr);
+  color-scheme: dark;
+  --edge: clamp(16px,2vw,32px);
+  --gutter: clamp(24px,3.2vw,68px);
+}
+.player::before {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: clamp(168px,30vh,320px);
+  pointer-events: none;
+  background: linear-gradient(to top,#000c,rgba(0,0,0,.55) 38%,rgba(0,0,0,.14) 78%,transparent);
+  transition: opacity .24s var(--ease);
+}
+.player[data-immersive=true]::before { opacity: 0 }
+.player[data-loaded=false] { background: #09090a }
+.player[data-immersive=true] { cursor: none }
+.player header { position: absolute; z-index: 1; inset: 0 0 auto; padding: 16px var(--edge); gap: 10px; pointer-events: none }
+.player header>* { pointer-events: auto }
+.drag-space { height: 38px }
+.player header strong { font-size: 14px; font-weight: 500; padding-right: 16px }
+.player button:where(:not(.accent)) { background: transparent; padding: 9px; border-radius: 18px }
+.player button:where(:not(.accent,:disabled)):hover { background: #ffffff17 }
+.player button[aria-pressed=true] { color: var(--accent) }
+.player header :is(.now-playing,.player-tools,.frame-buttons) { gap: 0; border-radius: 22px; background: var(--glass); box-shadow: var(--rim),0 4px 14px #0003; backdrop-filter: var(--frost) }
+.now-playing { min-width: 0; max-width: 52% }
+.player header .row>button { width: 38px; height: 38px; border-radius: 50% }
+.controls-enter-active, .controls-leave-active { transition: opacity .18s var(--ease),transform .28s var(--settle) }
+.controls-enter-from, .controls-leave-to { opacity: 0; transform: translateY(-5px) }
+footer.controls-enter-from, footer.controls-leave-to { transform: translateY(7px) }
+.controls-leave-active { pointer-events: none }
+.stage { display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items: end; padding-block: 68px 14px }
+.viewport { position: absolute; inset: 0 }
+.player footer {
+  position: relative;
+  margin: 0 var(--gutter) clamp(14px,2.7vh,38px);
+  gap: clamp(4px,1vh,12px);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 4px #0009;
+}
+footer>small { padding-top: 6px; color: #ddd }
+.prompt { padding-top: 6px; gap: 15px }
+.prompt>svg { color: var(--accent) }
+.player .prompt button { border-radius: 26px; padding: 12px 22px }
+.player .prompt button.restart { background: #ffffff17; padding-inline: 21px }
+.timeline { font-size: 12px }
+.timecode { display: flex; align-items: baseline; font-size: 14px; font-weight: 500; color: white; margin-right: 12px }
+.timecode time+time { color: #fffa; font-weight: 400 }
+.timecode time+time::before { content: "/"; margin-inline: 8px; color: #fff6 }
+.player footer.reserved { visibility: hidden }
+.up-next { position: relative; margin: 0 var(--edge) 2px; gap: 0; padding: 3px; border-radius: 22px; background: var(--glass); box-shadow: var(--lift); backdrop-filter: var(--frost) }
+.player .up-next button { gap: 7px; height: 32px; padding: 0 10px 0 4px; font-size: 13px; font-weight: 500 }
+.player .up-next button:last-child { width: 32px; padding: 0; color: #fffc }
+.up-next button:last-child svg { width: 15px; height: 15px }
+.countdown { display: grid; place-items: center; position: relative; width: 23px; height: 23px; font-size: 11px; font-variant-numeric: tabular-nums }
+.countdown svg { position: absolute; width: 100%; height: 100%; transform: rotate(-90deg); stroke: #fff3; stroke-width: 1.6 }
+.countdown circle:last-child { stroke: var(--accent); stroke-linecap: round; stroke-dasharray: 1; animation: countdown var(--countdown) linear forwards }
+@keyframes countdown { to { stroke-dashoffset: 1 } }
+.player button.skip-segment { position: relative; margin: 0 var(--edge) 16px; padding: 10px 17px; border-radius: 24px; background: var(--glass); box-shadow: var(--lift); backdrop-filter: var(--frost); font-size: 14px }
+.player button.skip-segment:hover { color: var(--accent); background: var(--menu) }
+.playback-switch { border-top: 1px solid var(--line); padding-top: 10px; cursor: pointer }
+.playback-switch small { display: block; margin-top: 3px; line-height: 1.45 }
+.playback-switch input { flex: none }
+.chapter-mark { position: absolute; top: 10px; width: 1px; height: 4px; background: #0009; pointer-events: none; opacity: .55; transition: opacity .18s }
+.seek-track:has(input:is(:hover,:focus-visible,:active)) .chapter-mark { opacity: 1 }
+.seek-track { position: relative; flex: 1; display: flex }
+.bookmark-mark { position: absolute; top: 1px; width: 4px; height: 4px; translate: -50% 0; border-radius: 50%; background: var(--accent); pointer-events: none }
+.timeline input { width: 100%; margin: 0; height: 24px; appearance: none; background: transparent; cursor: pointer; touch-action: none }
+.timeline input::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: linear-gradient(to right,var(--accent) var(--filled),#ffffff91 var(--filled) var(--buffered),#ffffff4d var(--buffered)); box-shadow: 0 1px 3px #0004 }
+.timeline input::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%; background: var(--accent); box-shadow: 0 1px 4px #0005; transform: scale(.65); transition: transform .18s var(--ease) }
+.timeline input:is(:hover,:focus-visible,:active)::-webkit-slider-thumb { transform: scale(1) }
+.timeline output {
+  --half-preview: 100px;
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: clamp(var(--half-preview),var(--position),100% - var(--half-preview) - var(--avoid,0px));
+  translate: -50% 0;
+  pointer-events: none;
+  width: max-content;
+  max-width: calc(2 * var(--half-preview));
+  border-radius: 13px;
+  background: var(--glass);
+  box-shadow: var(--lift);
+  animation: preview-in .14s var(--ease) .1s backwards;
+}
+.player:has(.track-panel) .timeline output { --avoid: 380px }
+.player:has(.skip-segment,.up-next) .timeline output { --avoid: 180px }
+.seek-track:has(.drag-origin) output { animation: none }
+@keyframes preview-in { from { opacity: 0; transform: translateY(4px) } }
+.preview-picture { display: block; position: relative; width: 192px; height: 108px; margin: 5px 4px 0; background: #09090a }
+.preview-picture img { display: block; width: 100%; height: 100%; object-fit: contain }
+.preview-picture[aria-busy=true]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -2px;
+  height: 2px;
+  background: var(--accent);
+  animation: preview-pulse .75s ease-in-out infinite alternate;
+}
+@keyframes preview-pulse { from { opacity: .18 } to { opacity: .8 } }
+.preview-caption { display: flex; justify-content: center; gap: 9px; padding: 7px 12px; white-space: nowrap }
+.preview-caption strong { color: white; font-weight: 600 }
+.drag-origin { position: absolute; top: 5px; width: 2px; height: 14px; border-radius: 1px; background: white; pointer-events: none }
+.drag-origin~input::-webkit-slider-thumb { transform: scale(1.12) }
+.delta { color: var(--accent) }
+.playback { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center }
+.playback :is(.options,.sound) { gap: 2px; color: #fffd }
+.playback .options { justify-self: end; gap: clamp(3px,.6vw,12px) }
+.playback .transport { gap: clamp(10px,1.4vw,24px); color: white }
+.player .playback button { border-radius: 50%; height: 40px }
+.player .playback button[aria-pressed=true] { background: transparent }
+.player .playback button:hover:not(:disabled) { background: #ffffff18 }
+.player .playback button:active:not(:disabled) { scale: .92 }
+.playback input { width: clamp(54px,6vw,100px); height: 24px; appearance: none; background: transparent; cursor: pointer }
+.playback input::-webkit-slider-runnable-track { height: 3px; border-radius: 4px; background: linear-gradient(to right,#fffe var(--volume),#ffffff52 var(--volume)) }
+.playback input::-webkit-slider-thumb { appearance: none; width: 11px; height: 11px; margin-top: -4px; border-radius: 50%; background: white; box-shadow: 0 1px 3px #0005; scale: 0; transition: scale .18s var(--ease) }
+.playback input:is(:hover,:active,:focus-visible)::-webkit-slider-thumb { scale: 1 }
+.playback svg { width: 21px; height: 21px; stroke-width: 1.85 }
+.player .transport button { width: 40px; padding: 0 }
+.transport button:not(.skip,.toggle) svg { fill: currentColor; opacity: .8 }
+.player .transport .toggle { width: 56px; height: 52px; margin-inline: 4px }
+.player .transport .toggle:hover:not(:disabled) { background: transparent }
+.player .toggle:hover:not(:disabled,:active) { scale: 1.09 }
+.toggle svg { width: 40px; height: 40px; filter: drop-shadow(0 2px 5px #0005) }
+.toggle svg>* { animation: transport-swap .2s var(--settle); transform-origin: center }
+@keyframes transport-swap { from { opacity: .5; transform: scale(.78) } }
+.playback .skip { position: relative }
+.skip svg { width: 27px; height: 27px; stroke-width: 1.7 }
+.skip span { position: absolute; font-size: 10px; font-weight: 700 }

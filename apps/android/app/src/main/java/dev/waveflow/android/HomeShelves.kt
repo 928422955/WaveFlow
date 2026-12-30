@@ -1,5 +1,8 @@
 package dev.waveflow.android
 
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -37,9 +40,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -76,7 +79,7 @@ internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeT
 
 /** 首页只拉取可见条目的图片，图片按服务器账号隔离。 */
 @Composable
-private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = false) {
+internal fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = false) {
     val poster by key(title.feed, title.entry.key, wide) {
         val initial = remember(title.feed.owner, title.entry.coverTag, title.entry.backdropTag) {
             title.feed.thumbnail(title.entry, wide)?.asImageBitmap()
@@ -88,12 +91,15 @@ private fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = fals
     val bitmap = poster
     Box(modifier.background(Panel), contentAlignment = Alignment.Center) {
         if (bitmap != null) {
-            Image(bitmap, null, Modifier.fillMaxSize().testTag("home-cover"), contentScale = ContentScale.Crop)
+            Image(bitmap, null, Modifier.fillMaxSize().testTag("home-cover"), contentScale = ContentScale.Crop,
+                alignment = if (wide) { BiasAlignment(0f, -0.32f) } else { Alignment.Center })
+        } else {
+            Icon(painterResource(R.drawable.wave_mark), null, Modifier.size(26.dp).testTag("home-cover-loading"), Muted.copy(alpha = 0.38f))
         }
     }
 }
 
-/** 没有本机续播时用跨来源续播或新入库作品作首屏，保留海报上部主体。 */
+/** 首页优先展示新入库作品，没有可用新片时显示跨来源续播。 */
 @Composable
 internal fun FeaturedTitles(
     titles: List<HomeTitle>, source: MediaSource, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
@@ -113,7 +119,7 @@ internal fun FeaturedTitles(
         }
     }
     HorizontalPager(
-        state = pager, contentPadding = PaddingValues(horizontal = 18.dp), pageSpacing = 12.dp,
+        state = pager, pageSpacing = 0.dp,
         key = { titles[it].key },
     ) { index ->
         val title = titles[index]
@@ -122,7 +128,7 @@ internal fun FeaturedTitles(
         val progress = title.item.progress
         val action = stringResource(if (progress > 0) { R.string.resume } else { R.string.play })
         Box(
-            Modifier.fillMaxWidth().aspectRatio(1.12f).clip(RoundedCornerShape(24.dp))
+            Modifier.heroFrame()
                 .testTag("home-feature").combinedClickable(onLongClick = { motion?.menu?.invoke(title) }) {
                     motion?.selection?.origin = anchor.takeUnless { title.entry.folder }
                     open(title)
@@ -130,50 +136,61 @@ internal fun FeaturedTitles(
         ) {
             val art = Modifier.fillMaxSize()
             HomeImage(title, if (title.entry.folder) { art } else { art.posterBounds(anchor) }, wide = true)
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f)))))
-            Row(
-                Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(20.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
+            Box(Modifier.matchParentSize().background(WaveStyle.heroShade).background(WaveStyle.titleShade))
+            Column(
+                Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    .padding(horizontal = WaveStyle.gutter, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    val label = when {
-                        progress > 0 -> R.string.resume
-                        title.entry.folder -> R.string.home_shows
-                        else -> R.string.home_movies
-                    }
-                    Text(stringResource(label), color = Orange, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    val logo = if (title.item.work?.startsWith("Episode:") != true) {
-                        titleArtwork(source, title.entry, null, title.feed)
-                    } else {
-                        TitleLogo.Absent
-                    }
-                    TitleHeading(title.entry.name, logo, "featured-logo", Modifier.fillMaxWidth(), featured = true)
-                    val detail = title.entry.info().summary
-                    if (detail.isNotBlank()) {
-                        Text(detail, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                val logo = if (title.item.work?.startsWith("Episode:") != true) {
+                    titleArtwork(source, title.entry, null, title.feed)
+                } else {
+                    TitleLogo.Absent
                 }
-                if (!title.entry.folder) {
-                    Box(
-                        Modifier.size(50.dp).clip(RoundedCornerShape(25.dp)).background(Color.White)
-                            .semantics { contentDescription = action }
-                            .clickable(enabled = !source.loading) { play(title) },
-                        contentAlignment = Alignment.Center,
+                TitleHeading(title.entry.name, logo, "featured-logo", Modifier.fillMaxWidth(), featured = true)
+                val duration = if (title.entry.minutes > 0) { movieTime(title.entry.minutes * 60) } else { "" }
+                val detail = listOf(title.entry.detail, title.entry.genres.firstOrNull().orEmpty(), duration, title.item.library)
+                    .filter(String::isNotBlank).joinToString("   ")
+                if (detail.isNotBlank()) {
+                    Text(detail, color = Color.White.copy(alpha = 0.84f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (progress > 0) {
+                    LinearProgressIndicator(
+                        progress = { progress / 100f }, modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = Orange, trackColor = Color.White.copy(alpha = 0.25f), drawStopIndicator = {},
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    val label = if (title.entry.folder) { stringResource(R.string.series_choose) } else { action }
+                    Row(
+                        Modifier.clip(CircleShape).background(Color.White)
+                            .semantics { contentDescription = label }
+                            .clickable(enabled = !source.loading) {
+                                if (title.entry.folder) {
+                                    motion?.selection?.origin = null
+                                    open(title)
+                                } else {
+                                    play(title)
+                                }
+                            }.heightIn(min = 48.dp).padding(horizontal = 23.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         if (source.quickPlayKey == title.key) {
-                            CircularProgressIndicator(Modifier.size(24.dp), color = Ink, strokeWidth = 2.dp)
+                            CircularProgressIndicator(Modifier.size(16.dp), color = Ink, strokeWidth = 2.dp)
                         } else {
-                            Icon(painterResource(R.drawable.ic_play), null, Modifier.size(25.dp), Ink)
+                            Icon(painterResource(if (title.entry.folder) { R.drawable.ic_library } else { R.drawable.ic_play }),
+                                null, Modifier.size(16.dp), Ink)
                         }
+                        Text(label, color = Ink, fontSize = WaveStyle.body, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
+                    val saved = source.favoriteTitle(title.entry.key, title.feed.id)
+                    MovieFavorite(saved) {
+                        source.toggleTitle(title.entry.key, title.feed.id)
+                    }
+                    FeatureDots(pager.currentPage, titles.size, Modifier.weight(1f))
                 }
-            }
-            if (progress > 0) {
-                LinearProgressIndicator(
-                    progress = { progress / 100f },
-                    modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
-                    color = Orange, trackColor = Color.White.copy(alpha = 0.25f), drawStopIndicator = {},
-                )
             }
         }
     }
@@ -194,17 +211,24 @@ internal fun HomePoster(title: HomeTitle, modifier: Modifier, open: (HomeTitle) 
             open(title)
         }, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Box {
-            val art = Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(RoundedCornerShape(13.dp))
+            val art = Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(WaveStyle.poster)
             HomeImage(title, if (title.entry.folder) { art } else { art.posterBounds(anchor) })
             if (title.item.progress > 0) {
                 LinearProgressIndicator(
-                    progress = { title.item.progress / 100f }, modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth(),
+                    progress = { title.item.progress / 100f }, modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp),
                     color = Orange, trackColor = Color.White.copy(alpha = 0.25f), drawStopIndicator = {},
                 )
             }
         }
-        Text(title.entry.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title.entry.name, color = Color.White, fontSize = WaveStyle.body, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val label = listOf(title.entry.detail, title.entry.genres.firstOrNull().orEmpty())
+                .filter(String::isNotBlank).joinToString(" · ")
+            if (label.isNotBlank()) {
+                Text(label, color = Muted, fontSize = WaveStyle.note, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -215,7 +239,7 @@ internal fun LazyListScope.onlineShelf(shelf: Shelf, titles: List<HomeTitle>, op
     }
     item(shelf.name) {
         Text(stringResource(shelf.label), Modifier.padding(start = 20.dp, bottom = 12.dp), color = Color.White,
-            fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold)
         LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(titles, key = { it.key }) { title ->
                 HomePoster(title, Modifier.fillParentMaxWidth(0.31f).animateItem(), open, shelf.name)
@@ -248,6 +272,7 @@ internal fun OnlineActions(
                 }
                 RoundIcon(R.drawable.ic_info, R.string.detail) { close(); open(title) }
             }
+            SheetDivider()
             val watched = source.collection.seen(title.key, title.entry.finished)
             TextButton(onClick = { source.collection.mark(title.key, !watched); close() }) {
                 Text(stringResource(if (watched) { R.string.mark_unseen } else { R.string.mark_seen }))

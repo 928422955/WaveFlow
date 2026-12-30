@@ -54,7 +54,7 @@ internal class TitleResources(private val posters: PosterCache, private val cach
             return memory.tag
         }
         var fallback = memory?.tag
-        cache.readLogo(scope, item)?.let { saved ->
+        account?.let { cache.readLogo(it, item) }?.let { saved ->
             val savedAt = System.currentTimeMillis()
             if (CachedTag(saved.updated, saved.tag).fresh(savedAt)) {
                 tags.put(key, CachedTag(saved.updated, saved.tag))
@@ -89,7 +89,9 @@ internal class TitleResources(private val posters: PosterCache, private val cach
                 tags.put(key, CachedTag(System.currentTimeMillis(), fallback, retry = true))
                 return@withLock fallback
             }
-            cache.saveLogo(scope, item, tag)
+            if (account != null) {
+                cache.saveLogo(account, item, tag)
+            }
             tags.put(key, CachedTag(System.currentTimeMillis(), tag))
             tag
         }
@@ -106,7 +108,9 @@ internal class TitleResources(private val posters: PosterCache, private val cach
             val key = cacheKey(scope, item)
             if (tags.get(key)?.tag != tag) {
                 tags.put(key, CachedTag(System.currentTimeMillis(), tag))
-                cache.saveLogo(scope, item, tag)
+                if (account != null) {
+                    cache.saveLogo(account, item, tag)
+                }
             }
         }
         val diskAccount = account.takeUnless { version == "~" }

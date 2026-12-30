@@ -173,11 +173,6 @@ internal fun MovieFormat(
         if (media != null) {
             if (media.subtitles.isNotEmpty()) {
                 TrackSummary(media.subtitles, false, busy, playWithTracks)
-            } else {
-                if (media.video.isNotBlank()) {
-                    Text(stringResource(R.string.no_subtitle_tracks), color = Color.White, fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp, lineHeight = 17.sp)
-                }
             }
             if (media.audio.isNotEmpty()) {
                 TrackSummary(media.audio, true, busy, playWithTracks)

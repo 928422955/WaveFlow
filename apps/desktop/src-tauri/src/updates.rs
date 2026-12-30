@@ -76,6 +76,16 @@ fn read(dir: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
     fs::read(path).map_err(|_| "storage".into())
 }
 
+/// 内存里有待安装版本时仍要核对磁盘上的清单与文件，返回的内容必须再验签。
+fn cached_package(dir: &Path, manifest: &serde_json::Value) -> Result<Vec<u8>> {
+    let bytes = read(dir, MANIFEST, 256 * 1024)?;
+    let stored: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "storage")?;
+    if &stored != manifest {
+        return Err("storage".into());
+    }
+    read(dir, PACKAGE, MAX_SIZE)
+}
+
 /// 安装后、清单过期或签名失败时只清理更新专用缓存。
 fn discard(dir: &Path) {
     for name in [MANIFEST, PACKAGE] {
@@ -180,9 +190,7 @@ pub async fn restore_update(
     pending: State<'_, Pending>,
 ) -> Result<Option<Release>> {
     let mut guard = pending.0.lock().await;
-    if let Some(update) = guard.as_ref() {
-        return Ok(Some(summary(update)));
-    }
+    *guard = None;
     let dir = directory(&app)?;
     let update = read(&dir, MANIFEST, 256 * 1024)
         .ok()
@@ -242,7 +250,15 @@ pub async fn check_update(
         && saved.signature == update.signature
         && saved.version == update.version
     {
-        return Ok(Some(summary(saved)));
+        let dir = directory(&app)?;
+        if let Ok(bytes) = cached_package(&dir, &saved.raw_json)
+            && update.verify(&bytes).is_ok()
+        {
+            return Ok(Some(summary(saved)));
+        }
+        failure("cache", "invalid", None, 0, None);
+        *guard = None;
+        discard(&dir);
     }
     let bytes = transfer::fetch(&update.download_url, |received, total| {
         let _ = progress.send((received, total, false));
@@ -305,4 +321,33 @@ pub async fn install_update(
         return Err("install".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 模拟写入中断、缓存损坏和手动清理，只触及隔离的临时目录。
+    #[test]
+    fn cached_pair_requires_matching_manifest_and_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let manifest = serde_json::json!({"version":"2.0.0"});
+        let metadata = serde_json::to_vec(&manifest).unwrap();
+        publish(dir, PACKAGE, b"fixture").unwrap();
+        assert!(cached_package(dir, &manifest).is_err());
+        publish(dir, MANIFEST, b"{").unwrap();
+        assert!(cached_package(dir, &manifest).is_err());
+        publish(dir, MANIFEST, &metadata).unwrap();
+        assert_eq!(cached_package(dir, &manifest).unwrap(), b"fixture");
+        assert!(cached_package(dir, &serde_json::json!({"version":"3.0.0"})).is_err());
+        assert!(read(dir, PACKAGE, 6).is_err());
+        publish(dir, PACKAGE, b"").unwrap();
+        assert!(cached_package(dir, &manifest).is_err());
+        fs::write(dir.join("unrelated"), b"keep").unwrap();
+        discard(dir);
+        assert!(!dir.join(PACKAGE).exists());
+        assert!(!dir.join(MANIFEST).exists());
+        assert!(dir.join("unrelated").exists());
+    }
 }

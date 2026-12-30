@@ -4,13 +4,34 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import uniffi.waveflow_mobile.TransferRequest
 
 private const val TRACK_LIMIT = 4L * 1024 * 1024
 private val languageCode = Regex("[a-zA-Z0-9_-]{1,24}")
 private val trackFile = Regex("[0-9]+\\.[a-zA-Z0-9_-]{1,24}\\.(srt|vtt|ass)")
-private val timestamp = Regex("""\d{1,2}:\d{2}[.,]\d{3}\s+-->""")
+private val timestamp = Regex("""(?m)^\s*(?:\d{1,3}:)?\d{2}:\d{2}[.,]\d{2,3}\s*-->\s*(?:\d{1,3}:)?\d{2}:\d{2}[.,]\d{2,3}""")
+private val dialogue = Regex("""(?im)^\s*Dialogue:\s*[^,]*,\s*\d{1,3}:\d{2}:\d{2}[.,]\d{2,3},""")
+
+/** 按实际文本识别格式，预览、应用和离线保存使用相同校验，不信任扩展名。 */
+internal fun captionFormat(bytes: ByteArray): String? {
+    if (bytes.size.toLong() !in 1..TRACK_LIMIT) {
+        return null
+    }
+    val text = bytes.decodeToString().trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+    if (text.startsWith('<') || '\u0000' in text) {
+        return null
+    }
+    val format = when {
+        text.startsWith("WEBVTT") && timestamp.containsMatchIn(text) -> "vtt"
+        text.contains("[Events]", ignoreCase = true) && dialogue.containsMatchIn(text) -> "ass"
+        timestamp.containsMatchIn(text) -> "srt"
+        else -> return null
+    }
+    return format.takeIf { captionLines(text, limit = 1).isNotEmpty() }
+}
 
 internal class LocalCaptions(context: Context) {
     private val root = File(context.filesDir, "captions")
@@ -27,31 +48,26 @@ internal class LocalCaptions(context: Context) {
         return File(root, id)
     }
 
-    /** 用户选择的字幕独立于服务器提供的轨道，校验后原子替换上一次选择。 */
-    fun store(uri: Uri, format: String, bytes: ByteArray): File {
-        if (format !in listOf("srt", "ass", "vtt") || bytes.size.toLong() !in 1..TRACK_LIMIT ||
-            !valid(format, String(bytes, 0, minOf(8192, bytes.size), Charsets.UTF_8))
-        ) {
-            throw IOException()
-        }
-        val directory = folder(uri)
+    /** 先写候选文件，过期或未选中的字幕不能覆盖上次可用的离线副本。 */
+    suspend fun install(player: LocalPlayer, bytes: ByteArray, label: String, automatic: Boolean = false) = withContext(Dispatchers.IO) {
+        val format = captionFormat(bytes) ?: throw IOException()
+        val directory = folder(player.uri)
         directory.mkdirs()
         val target = File(directory, "9.online.$format")
-        val part = File.createTempFile("subtitle", ".part", directory)
+        val part = File.createTempFile("subtitle", ".$format", directory)
         try {
             part.writeBytes(bytes)
-            if (!part.renameTo(target)) {
-                throw IOException()
-            }
-            for (file in tracks(directory)) {
-                if (file != target && file.name.startsWith("9.online.")) {
-                    file.delete()
+            withContext(Dispatchers.Main.immediate) apply@{
+                if (automatic && !player.canMatchCaption) {
+                    return@apply
+                }
+                if (!player.applyCaption(part, target, label, automatic)) {
+                    throw IOException()
                 }
             }
         } finally {
             part.delete()
         }
-        return target
     }
 
     /** 只加载当前片子的有效文本，不扫描外部文档或相邻影片。 */
@@ -68,11 +84,11 @@ internal class LocalCaptions(context: Context) {
             .filter { it.isFile && trackFile.matches(it.name) && it.length() in 1..TRACK_LIMIT }
             .sortedBy { it.name }
 
-    /** 移除副本时一并清理其字幕；只处理当前应用创建的直接子文件。 */
-    fun remove(id: String) {
+    /** 取消下载只清理随片字幕，不删除用户手选的外挂；移除副本才清空整个目录。 */
+    fun remove(id: String, keepSelection: Boolean = false) {
         val folder = File(root, id)
         for (file in folder.listFiles().orEmpty()) {
-            if (file.isFile) {
+            if (file.isFile && (!keepSelection || trackFile.matches(file.name) && !file.name.startsWith("9.online."))) {
                 file.delete()
             }
         }
@@ -80,34 +96,35 @@ internal class LocalCaptions(context: Context) {
     }
 
     /** 先校验候选再逐轨原子替换，失败的轨道继续使用旧文件，累计不超过八轨、八兆。 */
-    suspend fun fetch(id: String, source: TransferRequest, client: WifiSession): Int {
+    suspend fun fetch(id: String, source: TransferRequest, client: WifiSession, only: Int? = null): Int {
         val folder = File(root, id)
-        val sizes = tracks(folder).associateWith { it.length() }.toMutableMap()
+        val existing = tracks(folder)
+        var capacity = TRACK_LIMIT * 2 - existing.sumOf { it.length() }
+        var slots = 8 - existing.size
         val pending = mutableMapOf<File, ByteArray>()
         var remaining = TRACK_LIMIT * 2
         for ((index, caption) in source.captions.take(8).withIndex()) {
+            if (only != null && index != only) {
+                continue
+            }
             if (remaining <= 0) {
                 break
             }
             val language = caption.language.takeIf(languageCode::matches) ?: "und"
+            val previous = existing.filter { it.name.startsWith("$index.") }
+            if (previous.isEmpty() && slots <= 0) {
+                continue
+            }
+            val reserved = previous.sumOf { it.length() }
+            val limit = minOf(remaining, TRACK_LIMIT, capacity + reserved)
+            if (limit <= 0) {
+                continue
+            }
             for (address in caption.candidates) {
-                val format = address.substringAfterLast('.')
-                if (format !in listOf("srt", "vtt", "ass")) {
-                    continue
-                }
-                val file = File(folder, "$index.$language.$format")
-                if (file !in sizes && sizes.size >= 8) {
-                    continue
-                }
                 try {
                     val request = Request.Builder().url(address).header("Accept-Encoding", "identity")
                     for ((key, value) in source.headers) {
                         request.header(key, value)
-                    }
-                    val capacity = TRACK_LIMIT * 2 - sizes.values.sum() + (sizes[file] ?: 0L)
-                    val limit = minOf(remaining, TRACK_LIMIT, capacity)
-                    if (limit <= 0) {
-                        continue
                     }
                     val bytes = client.read(request.build()) { response ->
                         val body = response.body ?: return@read null
@@ -119,12 +136,16 @@ internal class LocalCaptions(context: Context) {
                         body.bytes()
                     } ?: continue
                     remaining -= bytes.size
-                    val prefix = String(bytes, 0, minOf(bytes.size, 8192), Charsets.UTF_8)
-                    if (!valid(format, prefix)) {
+                    val text = normalized(bytes)
+                    if (text.size > capacity + reserved) {
                         continue
                     }
-                    pending[file] = bytes
-                    sizes[file] = bytes.size.toLong()
+                    val format = captionFormat(text) ?: continue
+                    pending[File(folder, "$index.$language.$format")] = text
+                    capacity -= (text.size - reserved).coerceAtLeast(0L)
+                    if (previous.isEmpty()) {
+                        slots--
+                    }
                     break
                 } catch (_: IOException) {
                     client.checkNetwork()
@@ -133,12 +154,22 @@ internal class LocalCaptions(context: Context) {
         }
         var saved = 0
         for ((file, bytes) in pending) {
-            val part = File(folder, "${file.name}.part")
+            folder.mkdirs()
+            val part = try {
+                File.createTempFile("subtitle", ".part", folder)
+            } catch (_: IOException) {
+                continue
+            }
             try {
-                folder.mkdirs()
                 part.writeBytes(bytes)
                 client.checkNetwork()
                 if (part.renameTo(file)) {
+                    val prefix = file.name.substringBefore('.') + "."
+                    for (old in existing) {
+                        if (old != file && old.name.startsWith(prefix)) {
+                            old.delete()
+                        }
+                    }
                     saved++
                 }
             } catch (_: IOException) {
@@ -148,19 +179,5 @@ internal class LocalCaptions(context: Context) {
             }
         }
         return saved
-    }
-
-    /** 拒绝登录页面、空文件和伪装成字幕的非文本内容。 */
-    private fun valid(format: String, prefix: String): Boolean {
-        val text = prefix.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
-        if (text.startsWith('<') || '\u0000' in text) {
-            return false
-        }
-        return when (format) {
-            "srt" -> timestamp.containsMatchIn(text)
-            "vtt" -> text.startsWith("WEBVTT")
-            "ass" -> text.startsWith("[Script Info]", ignoreCase = true)
-            else -> false
-        }
     }
 }

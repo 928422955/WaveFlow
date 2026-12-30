@@ -20,7 +20,7 @@ private const val DISK_LIMIT = 64L * 1024 * 1024
 private const val MAX_POSTER_BYTES = 4L * 1024 * 1024
 
 internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) {
-    val unmeteredRoute get() = runCatching { transport.downloadNetwork() }.getOrNull()
+    val unmeteredRoute get() = runCatching { transport.streamNetwork() }.getOrNull()
     private val directory = File(cacheDir, "shelf-art")
     private val diskLock = Any()
     private var storedBytes: Long? = null

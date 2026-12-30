@@ -2,12 +2,16 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { build as buildRenderer } from 'vite'
 
 const root=new URL('../../../',import.meta.url)
 const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.toUpperCase().startsWith('WAVEFLOW_')))
 env.CARGO_TARGET_DIR=resolve(fileURLToPath(root),process.env.WAVEFLOW_TEST_TARGET_DIR || 'target/isolated')
 env.WAVEFLOW_TEST_PORT='1431'
-env.TAURI_CONFIG=JSON.stringify({build:{devUrl:'http://127.0.0.1:'+env.WAVEFLOW_TEST_PORT}})
+env.WAVEFLOW_TEST_SUBTITLE_PORT='0'
+const {app}=JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json',import.meta.url),'utf8'))
+const windows=app.windows.map(entry=>({...entry,center:false,focus:false,x:-16000,y:-16000}))
+env.TAURI_CONFIG=JSON.stringify({build:{devUrl:'http://127.0.0.1:'+env.WAVEFLOW_TEST_PORT},app:{windows}})
 const smokeP0=[
   ['dual-ass',{WAVEFLOW_DUAL_ASS:'1'}],
   ['bitmap-subs',{WAVEFLOW_SUB_BITMAP:'1'}],
@@ -15,6 +19,7 @@ const smokeP0=[
   ['progress',{WAVEFLOW_SHELF_SYNC:'1'}],
   ['replay',{WAVEFLOW_SHELF_SYNC:'replay'}],
   ['offline',{WAVEFLOW_OFFLINE:'1'}],
+  ['local-first',{WAVEFLOW_LOCAL_FIRST:'1'}],
   ['full',{}]
 ]
 const smokeP1=[
@@ -40,10 +45,13 @@ const p0=[
   ['long-pause',{WAVEFLOW_NETWORK_ROUNDS:'6',WAVEFLOW_LONG_PAUSE:'1'}],
   ['network-cuts',{WAVEFLOW_NETWORK_ROUNDS:'12',WAVEFLOW_NETWORK_CUTS:'3'}],
   ['progress-batch',{WAVEFLOW_SHELF_SYNC:'long'}],
-  ['subtitle-layout',{WAVEFLOW_SUB_LAYOUT:'1'}]
+  ['subtitle-layout',{WAVEFLOW_SUB_LAYOUT:'1'}],
+  ['subtitle-filtering',{WAVEFLOW_SUB_FILTER:'1'}]
 ]
 const p1=[
   ...smokeP1,
+  ['large-home',{WAVEFLOW_LOCAL_FIRST:'large'}],
+  ['cold-home',{WAVEFLOW_LOCAL_FIRST:'cold'}],
   ['audio-editions',{WAVEFLOW_AUDIO_EDITIONS:'1'}],
   ['ecosystem',{WAVEFLOW_ECOSYSTEM:'1'}],
   ['dlna',{WAVEFLOW_DLNA:'1'}],
@@ -59,17 +67,94 @@ const p1=[
   ['next-recovery',{WAVEFLOW_BENCH_NEXT:'recovery'}],
   ['tools',{WAVEFLOW_TOOLS:'1'}]
 ]
+const fourSources={WAVEFLOW_BENCH_LIBRARY:'1',WAVEFLOW_BENCH_POSTERS:'1',WAVEFLOW_BENCH_SOURCES:'4'}
 const batches=new Map([
+  ['--performance',[
+    ['four-source',fourSources],
+    ['lifecycle',{WAVEFLOW_BENCH_SWITCH:'1',WAVEFLOW_BENCH_LIFECYCLE:'1'}]
+  ]],
   ['smoke',[...smokeP0,...smokeP1]],['--p0',p0],['--p1',p1],['--all',[...p0,...p1]]
 ])
 const batch=process.argv[2]??'smoke'
 const directory=new URL('.local/regression/',root)
-const suites=batch==='--retry'?retryCases():batches.get(batch)
+const suites=await selectCases(batch,process.argv.slice(3))
 if (!suites) {
-  throw new Error('Expected --p0, --p1, --all or --retry')
+  throw new Error('Expected --p0, --p1, --all, --retry, --only, --compare, --compare-build or --performance')
 }
 const report=new URL(batch.replace(/^--/,'')+'.json',directory)
 const results={started:new Date().toISOString(),pending:suites.map(([name])=>name),completed:[]}
+
+/** 两侧分别构建到实验目录，保留片库计时点，隔离配置在应用启动前关闭自动更新。 */
+async function buildSample(source,experiment,series) {
+  const outDir=fileURLToPath(new URL('.local/'+experiment+'/'+series+'/',root))
+  await buildRenderer({
+    root:source,
+    configFile:fileURLToPath(new URL('../vite.config.ts',import.meta.url)),
+    resolve:{alias:{'@':resolve(source,'src')}},
+    build:{outDir,emptyOutDir:false},
+    logLevel:'error',
+    plugins:[{
+      name:'library-benchmark',
+      enforce:'pre',
+      /** 只保留两版已有的统一片库计时，不改变 Vue 及其他模块的生产标志。 */
+      transform(code,id) {
+        if (id.startsWith(source.replaceAll('\\','/')) && id.endsWith('.ts') && code.includes("'waveflow:library'")) {
+          return code.replace('if (import.meta.env.DEV)', 'if (true)')
+        }
+      },
+      /** 计时点被裁剪时先中止，避免无效的多轮采样。 */
+      generateBundle(_,bundle) {
+        if (!Object.values(bundle).some(entry=>entry.type==='chunk' && entry.code.includes('waveflow:library'))) {
+          throw new Error('Missing library timing mark in '+series+' build')
+        }
+      },
+      /** 只影响隔离的测试 WebView，不写入正式用户配置。 */
+      transformIndexHtml() {
+        return [{tag:'script',injectTo:'head-prepend',children:"localStorage.setItem('automaticUpdates','off')"}]
+      }
+    }]
+  })
+  return outDir
+}
+
+/** 对照组与当前版本共用原生程序和采样驱动，每轮交替顺序，避免把预热差异归因于源码。 */
+async function selectCases(mode,args) {
+  if (mode==='--retry') {
+    return retryCases()
+  }
+  if (mode==='--only') {
+    const cases=new Map([...p0,...p1,...batches.get('--performance')])
+    if (!args.length || args.some(name=>!cases.has(name))) {
+      throw new Error('Specify known desktop regression names')
+    }
+    return [...new Set(args)].map(name=>[name,cases.get(name)])
+  }
+  const built=mode==='--compare-build'
+  if (!built && mode!=='--compare') {
+    return batches.get(mode)
+  }
+  const [baseline,rounds='3']=args
+  if (!baseline || !/^(?:[1-9]|10)$/.test(rounds)) {
+    throw new Error('Expected '+mode+' <baseline desktop directory> [1-10]')
+  }
+  const previous=resolve(baseline)
+  const experiment='comparison-'+Date.now()
+  const options={...fourSources,WAVEFLOW_BENCH_RUN:experiment}
+  const current=fileURLToPath(new URL('../',import.meta.url))
+  const beforeRoot=built?await buildSample(previous,experiment,'before'):previous
+  const afterRoot=built?await buildSample(current,experiment,'after'):current
+  if (built) {
+    options.WAVEFLOW_BENCH_BUILT='1'
+  }
+  const pairs=[]
+  for (let round=1;round<=Number(rounds);round++) {
+    const before=['before-'+round,{...options,WAVEFLOW_TEST_ROOT:beforeRoot,WAVEFLOW_BENCH_SERIES:'before'}]
+    const after=['after-'+round,{...options,WAVEFLOW_TEST_ROOT:afterRoot,WAVEFLOW_BENCH_SERIES:'after'}]
+    pairs.push(...(round%2?[before,after]:[after,before]))
+  }
+  console.log(JSON.stringify({experiment,rounds:Number(rounds)}))
+  return pairs
+}
 
 /** 只复测上次整批中未通过、未运行及新加入的本地场景，保留原报告。 */
 function retryCases() {

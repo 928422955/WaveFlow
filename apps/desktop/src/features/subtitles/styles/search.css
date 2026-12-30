@@ -1,0 +1,21 @@
+.search-page { min-height: 0; display: flex; flex-direction: column; gap: 7px }
+.search-page>:not(.sub-results,.track-root) { flex: none }
+.online-panel .panel-head,.sub-filter { padding-left: 8px }
+.online-panel .sub-search { height: 38px; padding-inline: 11px 5px; background: #0003; box-shadow: inset 0 0 0 1px #ffffff1a,inset 0 2px 5px #0002; border-radius: 13px; gap: 7px; margin-block: 1px 3px }
+.sub-search>svg { color: #fffb; width: 16px }
+.online-panel .sub-search:focus-within { box-shadow: inset 0 0 0 1px var(--accent) }
+.sub-search input { min-width: 0; flex: 1; background: transparent; outline: none; border: none }
+.player .sub-search button,.player .sub-more { color: var(--accent); padding: 5px 8px; font-size: 13px }
+.player .sub-filter .choice-trigger { max-width: 56%; padding: 5px 12px; font-size: 13px; background: var(--glint),#ffffff0b; box-shadow: var(--rim) }
+.player .sub-filter .choice-trigger:is(:hover,[data-state=open]) { background-color: #ffffff20 }
+.player .sub-more { border-radius: 11px; background: #ffffff0b }
+.sub-status { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 30px; color: #fffb; font-size: 13px }
+.search-page>.sub-status:last-child { flex: 1 }
+.sub-status svg { animation: spin .9s linear infinite }
+.sub-results { border-top: 1px solid var(--line); padding-top: 4px }
+.sub-hit { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center }
+.player .cue-preview { color:var(--muted); padding:8px }
+.cue-preview svg { width:16px; height:16px }
+.online-panel .candidate { width: 100%; text-align: left; align-items: stretch; flex-direction: column; border-radius: 11px; gap: 2px; padding: 8px 9px; font-size: 13px }
+.online-panel .candidate small { font-size: 11px; color: #ffffffa6 }
+.online-panel .candidate .sub-format { font-size: 10px; font-weight: 600; letter-spacing: .04em; padding: 2px 5px; border-radius: 4px; background: #ffffff10 }

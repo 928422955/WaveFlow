@@ -1,0 +1,117 @@
+.cinema { flex: 1; container-type: inline-size; --gap: clamp(14px,2vw,30px); overflow-y: auto; scrollbar-gutter: stable; padding-bottom: 60px }
+.path { padding: 0 var(--gutter) 10px; gap: 2px; color: #bccee0 }
+.path button { max-width: 32vw }
+.path svg { height: 15px }
+.cinema .path { padding-top: 8px; color: var(--muted); font-size: 14px }
+.artwork { display: block; inset: 0; position: absolute; overflow: hidden; background: hsl(var(--hue) 24% 20%) }
+.artwork.fallback { background: linear-gradient(151deg,hsl(var(--hue) 31% 45%),hsl(var(--hue) 42% 14%)) }
+.artwork img { width: 100%; height: 100%; object-fit: cover; -webkit-user-drag: none }
+.contour { position: absolute; width: 134%; height: 126%; left: 21%; top: -39%; transform: rotate(-27deg); border-radius: 45% 55% 62% 38%; box-shadow: 0 0 0 1px #fffc, 0 16px 0 #ffffff0e, 0 60px 0 #ffffff0a, 0 61px 0 #fff3,0 108px 0 #ffffff08; background: radial-gradient(ellipse at bottom left,#ffefbc66,transparent 63%) }
+.landscape .contour { width: 66%; height: 187%; top: -113%; left: 44% }
+.poster-name { position: absolute; inset: auto 9% 11%; font-size: clamp(16px,1.5vw,27px); line-height: 1.25; font-weight: 650; text-align: left; text-wrap: balance; overflow-wrap: anywhere; white-space: normal; max-height: 3.75em; overflow: hidden }
+.shelf { position: relative; padding: 0 var(--gutter) }
+.shelf+.shelf { margin-top: clamp(19px,2.1vw,36px) }
+.shelf-heading { justify-content: space-between; margin-bottom: 8px }
+.shelf h2,.cast h2 { font-size: 19px; font-weight: 600; letter-spacing: -.02em }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+.shelf .see-all { color: var(--orange); font-size: 13px; padding: 5px 10px; background: transparent }
+.shelf-heading>.see-all { margin-right: -10px }
+.shelf .see-all:hover:not(:disabled) { color: #ffc48b; background: #ffb87814 }
+.slide { position: absolute; top: 48%; border-radius: 50%; padding: 8px; opacity: 0; background: var(--glass); backdrop-filter: var(--frost); box-shadow: var(--lift); transition: opacity .16s,translate .16s var(--ease) }
+.slide.prev { left: 6px; translate: -6px }
+.slide.next { right: 6px; translate: 6px }
+.shelf:is(:hover,:has(.cover-card:focus-visible)) .slide { opacity: 1; translate: 0 }
+.covers { display: grid; grid-template-columns: repeat(auto-fill,minmax(210px,1fr)); gap: 20px 18px }
+.covers.poster:not(.rail) { grid-template-columns: repeat(5,minmax(0,1fr)); margin: 21px .7cqw; gap: 18px 2.3cqw }
+@container (max-width: 760px) {
+  .covers.poster:not(.rail) { grid-template-columns: repeat(4,minmax(0,1fr)) }
+}
+@container (min-width: 1240px) {
+  .covers.poster:not(.rail) { grid-template-columns: repeat(auto-fill,minmax(175px,1fr)) }
+}
+.covers.rail { display: flex; overflow-x: auto; gap: var(--gap); scroll-snap-type: x proximity; scrollbar-width: none; margin: 0 calc(-1 * var(--gutter)); padding: 6px var(--gutter) 7px; scroll-padding-inline: var(--gutter) }
+.rail .tile,.rail.shortcuts button { flex: 0 0 clamp(164px,19.9%,260px); scroll-snap-align: start }
+.rail.resume .tile { flex-basis: clamp(260px,41.5%,520px) }
+.rail.wide { gap: clamp(12px,1.45vw,24px) }
+.rail.wide .tile { flex-basis: clamp(148px,18.6%,265px) }
+.rail.poster .tile:first-child { margin-inline-start: var(--rail-before,0) }
+.rail.poster .tile:last-child { margin-inline-end: var(--rail-after,0) }
+.rail.poster .tile { flex-basis: clamp(108px,13.9%,202px) }
+[data-poster-size=compact] .rail.poster .tile { flex-basis: clamp(90px,11%,158px) }
+[data-poster-size=large] .rail.poster .tile { flex-basis: clamp(140px,18%,248px) }
+[data-poster-size=compact] .covers.poster:not(.rail) { grid-template-columns: repeat(auto-fill,minmax(clamp(98px,13cqw,136px),1fr)) }
+[data-poster-size=large] .covers.poster:not(.rail) { grid-template-columns: repeat(auto-fill,minmax(clamp(166px,22cqw,224px),1fr)) }
+.load-more { min-height: 100px; align-self: stretch }
+.tile { position: relative; min-width: 0 }
+.watched { position: absolute; inset: auto 8% 8px; height: 3px; border-radius: 3px; background: #ffffff52; box-shadow: 0 1px 4px #0005 }
+.watched::before { content: ''; display: block; width: var(--watched); height: 100%; border-radius: inherit; background: var(--orange) }
+.new-corner { position: absolute; top: 0; right: 0; width: 21%; aspect-ratio: 1; background: #ff940e; clip-path: polygon(0 0,100% 0,100% 100%) }
+.cover-card { width: 100%; padding: 0; background: transparent; flex-direction: column; align-items: stretch; text-align: left; gap: 1px; font-size: 13px; line-height: 1.3 }
+.cover-card:hover:not(:disabled) { background: transparent }
+.cover-card small,.caption { overflow: hidden; text-overflow: ellipsis }
+.cover-card small { font-size: 12px }
+.caption { font-weight: 500 }
+.cover { display: block; position: relative; aspect-ratio: 16/9; border-radius: 11px; overflow: hidden; margin-bottom: 7px; transition: transform .22s var(--ease),box-shadow .22s var(--ease) }
+.resume .cover { border-radius: 14px }
+.resume .watched { inset: auto 4% 10px; height: 4px }
+.poster .cover { aspect-ratio: 2/3; border-radius: 8px }
+.rail.poster { padding-top: 17px; margin-top: -11px }
+.poster .cover:has(.poster-backs) { overflow: visible; isolation: isolate }
+.poster-backs { position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none }
+.poster-backs ~ :is(.artwork,.poster-preview) { border-radius: inherit }
+.poster-backs ~ .new-corner { border-top-right-radius: inherit }
+.poster-back {
+  position: absolute; inset: 0; border-radius: inherit; overflow: hidden;
+  background: linear-gradient(155deg,hsl(var(--hue) 23% 44%),hsl(var(--hue) 20% 21%));
+  box-shadow: 0 0 0 1px #ffffff26,0 2px 7px #0006;
+  transform-origin: 50% 12%;
+  transform: translateY(-6px) scale(.94);
+  transition: transform .34s var(--settle),filter .28s var(--ease);
+}
+.poster-back img { width: 100%; height: 100%; object-fit: cover; opacity: .67 }
+.poster-back:first-child:not(:only-child) { transform: translateY(-12px) scale(.875); filter: brightness(.76) }
+@media (prefers-reduced-motion: no-preference) {
+  .poster .tile:has(.poster-backs):is(:hover,:has(.cover-card:focus-visible)) { z-index: 1 }
+  .tile:is(:hover,:has(.cover-card:focus-visible)) .poster-back:last-child { transform: translate(3%,-6px) rotate(-5deg) scale(.95); transition-delay: 35ms }
+  .tile:is(:hover,:has(.cover-card:focus-visible)) .poster-back:first-child:not(:only-child) { transform: translate(-3%,-7px) rotate(5deg) scale(.94); filter: brightness(.94) }
+  .tile:is(:hover,:has(.cover-card:focus-visible)) .cover:has(.poster-backs) { transform: translateY(-2px) scale(.975); box-shadow: 0 5px 16px #0008,0 0 0 1px #ffffff3b }
+}
+.poster-title { display: flex; align-items: baseline; justify-content: space-between; gap: 5px }
+.poster-title .caption { font-weight: 600 }
+.poster-score { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: #e7e5e1; font-variant-numeric: tabular-nums }
+.poster-score svg { width: 11px; height: 11px; color: var(--accent) }
+.poster-facts { padding-top: 2px; line-height: 1.45 }
+.poster-facts:empty { display: none }
+.poster-preview { position: absolute; inset: auto 0 0; display: grid; gap: 4px; padding: 35px 9% 17px; background: linear-gradient(transparent,#0c0c10de 38%,#0c0c10f2); font-size: 12px; line-height: 1.5; opacity: 0; translate: 0 5px; transition: opacity .16s,translate .22s var(--ease) }
+.poster-preview .cut { color: var(--accent); font-weight: 600 }
+.poster-preview span:last-child { white-space: normal; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere }
+.tile:is(:hover,:has(.cover-card:focus-visible)) .poster-preview { opacity: 1; translate: 0; transition-delay: .18s }
+.poster .tile:has(.poster-preview) .quick-play { top: 8px; left: 8px; right: auto; bottom: auto; padding: 7px }
+.tile:has(.poster-preview):is(:hover,:has(.cover-card:focus-visible)) .new-corner { opacity: 0 }
+.cover-action { position: absolute; inset: 0; background: #040a1266; display: grid; place-items: center; opacity: 0; transition: opacity .18s }
+.cover-action svg { width: 30px; height: 30px }
+.tile-info,.quick-play { opacity: 0; position: absolute; right: 8px; padding: 7px; background: var(--glint),#101012b8; box-shadow: var(--rim),0 2px 8px #0003; border-radius: 50%; transition: opacity .15s,scale .18s var(--ease),background-color .16s }
+.tile-info { top: 8px }
+.quick-play { bottom: 50px; padding: 10px; scale: .86 }
+.tile:is(:hover,:has(.cover-card:focus-visible)) .cover,.shortcuts button:is(:hover,:focus-visible) .cover { transform: translateY(-2px); box-shadow: 0 0 0 1px #ffffff66,0 6px 14px #0004 }
+.tile:is(:hover,:has(.cover-card:focus-visible)) :is(.cover-action,.tile-info,.quick-play) { opacity: 1; scale: 1 }
+.tile .quick-play:hover { background: var(--accent); color: var(--canvas) }
+.folder-symbol { position: absolute; top: 12px; left: 12px }
+.current-episode .cover,.tile .current-episode:focus .cover { outline: 2px solid var(--orange); outline-offset: 3px }
+.current-episode .caption { color: var(--orange) }
+.shortcuts .cover { display: grid; place-items: center; aspect-ratio: 1.88; background: linear-gradient(125deg,#fa4700,#ff9600) }
+.shortcuts svg { width: 48%; height: 51%; stroke-width: 2.15; color: #ffffffbc }
+.shortcuts button:nth-child(2) .cover { background: linear-gradient(125deg,#074aff,#00dcf7) }
+.shortcuts button:nth-child(3) .cover { background: linear-gradient(125deg,#ff183d,#e556ff) }
+.shortcuts button:nth-child(4) .cover { background: linear-gradient(125deg,#0ca606,#96f440) }
+.shortcuts button:nth-child(5) .cover { background: linear-gradient(125deg,#ff3018,#ff9056) }
+.shortcuts button:nth-child(6) .cover { background: linear-gradient(125deg,#6934ec,#e57cff) }
+.genres { padding: 16px; display: grid; gap: 10px }
+.genres button { position: relative; isolation: isolate; border-radius: 16px; overflow: hidden; aspect-ratio: 3.94; text-align: center; font-size: clamp(19px,2.5cqw,36px); text-shadow: 0 1px 6px #0003; --wash: linear-gradient(115deg,#3223b8,#da4279 62%,#ff9b32) }
+.genres button:nth-child(4n+2) { --wash: linear-gradient(115deg,#042146,#5384ad,#143b57) }
+.genres button:nth-child(4n+3) { --wash: linear-gradient(115deg,#004560,#0c996d,#a8ee31) }
+.genres button:nth-child(4n+4) { --wash: linear-gradient(115deg,#6777c8,#e193a3) }
+.genres .artwork { z-index: -2; filter: grayscale(1); transition: scale .35s var(--ease) }
+.genres button::before { content: ''; position: absolute; inset: 0; background: var(--wash); z-index: -1; opacity: .7; transition: opacity .25s }
+.genres button:hover::before { opacity: .55 }
+.genres button:hover .artwork { scale: 1.035 }

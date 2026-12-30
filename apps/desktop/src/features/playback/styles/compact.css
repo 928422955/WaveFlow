@@ -1,0 +1,26 @@
+@media (max-width: 1060px) {
+  .player { --edge: 16px }
+  .playback .transport { gap: 4px }
+  .player .playback :is(.sound,.options) button { width: 36px; height: 36px; padding: 0 }
+  .playback .timecode { font-size: 12px; margin-right: 2px }
+  .playback input { width: 56px }
+  .playback .options { gap: 2px }
+}
+.player.mini { --edge: 10px; --gutter: 14px }
+.player.mini::before { height: 110px }
+.mini header { padding-block: 8px }
+.mini .now-playing { max-width: 68% }
+.mini .now-playing strong { font-size: 12px }
+.mini .stage { padding-block: 48px 6px }
+.mini footer { margin-bottom: 8px; gap: 0 }
+.mini .timeline { gap: 6px; font-size: 11px }
+.mini .timeline time { min-width: 42px; text-align: center }
+.mini .playback { display: flex; justify-content: center }
+.mini .transport { gap: 12px }
+.player.mini .transport button { height: 32px; width: 32px }
+.player.mini .transport .toggle { width: 36px; height: 36px }
+.mini .transport button svg { width: 20px; height: 20px }
+.mini .transport .toggle svg { width: 28px; height: 28px }
+.player.mini .prompt { font-size: 12px; gap: 6px }
+.player.mini .prompt button { padding: 6px 9px }
+.mini .prompt>svg { display: none }

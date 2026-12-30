@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "tauri dev",
     "web": "vite",
-    "check": "vue-tsc --noEmit && cargo check --workspace --manifest-path src-tauri/Cargo.toml",
+    "check": "pnpm run check:renderer && cargo check --workspace --manifest-path src-tauri/Cargo.toml",
+    "check:renderer": "node scripts/check-renderer.mjs && vue-tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "test": "vitest run --exclude \"src-tauri/**\" && cargo test --workspace --manifest-path src-tauri/Cargo.toml",
     "build": "vite build",
     "e2e": "node scripts/e2e.mjs"
@@ -15,9 +16,11 @@
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
     "vue": "^3.5.0",
+    "vue-router": "^4.6.4",
     "vue-i18n": "^11.1.0",
     "lucide-vue-next": "^0.552.0",
     "motion-v": "^2.15.0",
+    "pinia": "^3.0.3",
     "reka-ui": "^2.13.1"
   },
   "devDependencies": {

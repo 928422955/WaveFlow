@@ -71,7 +71,11 @@ internal fun captionLines(text: String, limit: Int = 12000): List<CaptionLine> {
     var pending: Double? = null
     for (line in text.lineSequence()) {
         if (rows.size >= limit) { break }
-        val ass = line.startsWith("Dialogue:", true)
+        if (line.isBlank()) {
+            pending = null
+            continue
+        }
+        val ass = line.trimStart().startsWith("Dialogue:", true)
         if (ass || "-->" in line) {
             val match = cueTime.find(line) ?: continue
             val (_, hour, minute, second, fraction) = match.groupValues
@@ -97,7 +101,7 @@ private suspend fun readDocument(app: WaveFlowApp, uri: Uri): Pair<String, ByteA
         if (it.moveToFirst()) { it.getString(0) } else { null }
     } ?: throw IOException()
     val format = name.substringAfterLast('.').lowercase()
-    if (format !in listOf("srt", "ass", "vtt")) { throw IOException() }
+    if (format !in listOf("srt", "ass", "ssa", "vtt")) { throw IOException() }
     val data = ByteArrayOutputStream()
     val stream = resolver.openInputStream(uri) ?: throw IOException()
     stream.use {
@@ -123,10 +127,7 @@ internal fun CaptionFile(player: LocalPlayer) {
             scope.launch {
                 try {
                     val (name, bytes) = readDocument(app, uri)
-                    val file = withContext(Dispatchers.IO) {
-                        app.library.captions.store(player.uri, name.substringAfterLast('.').lowercase(), bytes)
-                    }
-                    if (!player.applyCaption(file, name)) { throw IOException() }
+                    app.library.captions.install(player, bytes, name)
                     Toast.makeText(app, R.string.caption_applied, Toast.LENGTH_SHORT).show()
                 } catch (_: IOException) {
                     Toast.makeText(app, R.string.caption_error, Toast.LENGTH_SHORT).show()
@@ -168,13 +169,17 @@ internal fun CaptionTimeline(player: LocalPlayer, back: () -> Unit) {
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }) { Text(stringResource(if (player.anchor == null) { R.string.align_line } else { R.string.align_second })) }
     }
+    SheetDivider()
     if (rows.isEmpty()) {
         if (lines != null) { Text(stringResource(R.string.no_lines), Modifier.padding(14.dp), color = Muted) }
         return
     }
     val state = rememberLazyListState((rows.indexOf(selected) - 2).coerceAtLeast(0))
     LazyColumn(Modifier.heightIn(max = 302.dp).testTag("subtitle-timeline"), state = state) {
-        itemsIndexed(rows) { _, line ->
+        itemsIndexed(rows) { index, line ->
+            if (index > 0) {
+                SheetDivider(inset = true)
+            }
             Row(Modifier.fillMaxWidth().clickable { selected = line }.padding(vertical = 12.dp, horizontal = 8.dp)) {
                 Text(clock(line.time.toInt()), color = Muted, fontSize = 13.sp)
                 Text(line.text, Modifier.weight(1f).padding(start = 12.dp), color = if (line == selected) { Orange } else { Color.White },

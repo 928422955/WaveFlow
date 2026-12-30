@@ -16,7 +16,6 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -177,7 +176,9 @@ internal fun MovieScreen(
         if (section < 2) {
             return@MoviePage
         }
-        val fields = remember(media) { media?.fileAndVideoRows().orEmpty() }
+        val fields = remember(media) {
+            media?.let { it.fileAndVideoRows() + it.trackRows() }.orEmpty()
+        }
         val size = version?.bytes ?: media?.bytes ?: copy?.bytes?.takeIf { it > 0 }
         val querySize: (() -> Unit)? = if (size == null && version != null && !source.offline &&
             !source.running && source.batch == null && editions?.remaining?.get(version.id) == null
@@ -206,13 +207,16 @@ internal fun MovieScreen(
                 items(versions, key = { it.id }) { option ->
                     val facts = details?.media?.get(option.id)
                     val active = option.id == version.id
+                    if (option != versions.first()) {
+                        SheetDivider(inset = true)
+                    }
                     Row(Modifier.fillMaxWidth().selectable(active) {
                         chosen = option.id
                         source.chooseVersion(entry.key, option.id)
                         hide()
                     }.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(option.title, color = if (active) { Orange } else { Color.White })
+                            Text(option.title, color = if (active) { Orange } else { Color.White }, fontSize = WaveStyle.body)
                             val description = listOfNotNull(facts?.video, facts?.audio?.firstOrNull()?.description(),
                                 (option.bytes ?: facts?.bytes)?.let { Formatter.formatFileSize(context, it) })
                                 .filter(String::isNotBlank).joinToString(" · ")
@@ -232,7 +236,7 @@ internal fun MovieScreen(
         val begin = rememberTransferAction()
         DownloadOptions(source, editions, { options = false }) { option ->
             begin {
-                if (source.select(option, it)) {
+                if (source.select(option)) {
                     options = false
                     queued()
                 }

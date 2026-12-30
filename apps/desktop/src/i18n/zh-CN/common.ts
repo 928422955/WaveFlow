@@ -1,0 +1,30 @@
+export default {
+  goBack:'后退',
+  goForward:'前进',
+  remaining:'剩余 {time}',
+  home:'首页',
+  noOverview:'片库暂未提供简介',
+  noFavorites:'还没有收藏',
+  quickPlay:'直接播放',
+  minimize:'最小化',
+  maximize:'最大化或还原',
+  closeWindow:'关闭窗口',
+  subStyle:'样式与同步',
+  findSubs:'搜索字幕',
+  subHint:'输入片名或 IMDb 编号',
+  noLanguage:'没有匹配当前语言的字幕，可切换语言。',
+  subNotice:'在线搜索会查询媒体服务器，并将片名或编号、季集号提交至公网字幕服务。',
+  subFile:'载入字幕文件',
+  episodeNo:'第 {number} 集',
+  subLanguage:'字幕语言',
+  noTracks:'没有内嵌字幕',
+  error:{
+      differentAccount:'请使用原账号登录。其他账号请另加媒体源。',
+      quota:'字幕服务请求较多，请稍后再试。',
+      invalid:'请检查地址或文件格式。',auth:'登录失败或会话失效，请核对账号后重新连接。',network:'无法连接，请检查网络和服务地址。',
+      missing:'文件或目录不可用，请检查路径和访问权限。',server:'服务未接受请求，请检查地址及协议。',protocol:'服务返回的数据无法识别。',
+      storage:'无法读写本地配置。',credentials:'系统凭据不可用，请重新添加来源。',engineMissing:'未找到 libmpv，请先安装开发依赖。',
+      engineInit:'播放器初始化失败。',engineAbi:'libmpv 接口版本不兼容。',playback:'无法播放此资源，请检查文件、格式或网络连接。',
+      surface:'无法创建视频画面。',tooLarge:'目录响应过大，请缩小目录范围。',other:'操作失败，请重试。'
+    }
+} as const

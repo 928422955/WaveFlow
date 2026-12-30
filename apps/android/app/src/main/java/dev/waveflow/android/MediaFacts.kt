@@ -43,11 +43,17 @@ internal fun EpisodeMedia.fileAndVideoRows(): List<Pair<Int, String>> = buildLis
     }
 }
 
+/** 只列出当前版本确实返回的音轨及字幕，保留原始轨道顺序。 */
+internal fun EpisodeMedia.trackRows(): List<Pair<Int, String>> = listOf(
+    R.string.audio to audio.joinToString("\n") { it.description() },
+    R.string.subtitles to subtitles.joinToString("\n") { it.description() },
+)
+
 /** 分类顺序在详情页和播放面板保持一致，不把实时丢帧等同于片源属性。 */
 private fun mediaSection(label: Int): Int = when (label) {
     R.string.file_format, R.string.file_size, R.string.media_duration,
     R.string.media_filename, R.string.media_added -> R.string.file_info
-    R.string.audio, R.string.subtitles, R.string.audio_codec, R.string.audio_track,
+    R.string.audio, R.string.subtitles, R.string.audio_codec, R.string.audio_output, R.string.audio_track,
     R.string.subtitle_track -> R.string.tracks
     R.string.decode_type, R.string.stream_ahead, R.string.frame_drops -> R.string.playback_status
     else -> R.string.video_info
@@ -55,7 +61,7 @@ private fun mediaSection(label: Int): Int = when (label) {
 
 /** 参数均为上下排版，长文件名和多轨内容独占整行，不挤压相邻数值。 */
 @Composable
-private fun MediaField(label: Int, value: String, modifier: Modifier, selectable: Boolean = false) {
+internal fun MediaField(label: Int, value: String, modifier: Modifier, selectable: Boolean = false) {
     Column(modifier.padding(end = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(stringResource(label), color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
         if (selectable) {
@@ -82,12 +88,15 @@ internal fun MediaFacts(
         if (fields.isEmpty() && sizeAction == null) {
             continue
         }
-        Text(stringResource(section), Modifier.padding(top = if (compact) { 12.dp } else { 18.dp }, bottom = 8.dp)
+        if (!compact) {
+            HorizontalDivider(Modifier.padding(top = 16.dp), color = PanelLine)
+        }
+        Text(stringResource(section), Modifier.padding(top = 12.dp, bottom = 8.dp)
             .semantics { heading() }, color = Color.White, fontWeight = FontWeight.SemiBold,
             fontSize = if (compact) { 13.sp } else { 15.sp }, lineHeight = 20.sp)
-        val surface = if (compact) { Color.White.copy(alpha = 0.055f) } else { Panel }
+        val surface = if (compact) { Color.White.copy(alpha = 0.055f) } else { Color.Transparent }
         Column(Modifier.fillMaxWidth().background(surface, RoundedCornerShape(13.dp))
-            .padding(13.dp).testTag("media-section-$section"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            .padding(if (compact) { 13.dp } else { 0.dp }).testTag("media-section-$section"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             val (wide, short) = fields.partition { (label, value) ->
                 label == R.string.media_filename || value.contains('\n') || value.length > 20
             }

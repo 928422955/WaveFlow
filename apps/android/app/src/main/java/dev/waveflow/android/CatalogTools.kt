@@ -5,9 +5,18 @@ import android.util.LruCache
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.layout.Box
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -15,10 +24,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 private val aliases = LruCache<String, String>(8192)
 private val latin = ThreadLocal.withInitial { Transliterator.getInstance("Han-Latin; Latin-ASCII; Lower") }
@@ -114,15 +128,33 @@ internal fun List<HomeTitle>.remoteOrder(mode: CatalogSort): List<HomeTitle> = w
 
 /** 排序菜单不改变当前分类或筛选条件。 */
 @Composable
-internal fun OrderMenu(options: CollectionOptions) {
+internal fun OrderMenu(options: CollectionOptions, group: LibraryGroup) {
     var expanded by remember { mutableStateOf(false) }
-    Box {
-        RoundIcon(R.drawable.ic_arrow_down_up, R.string.order_by) { expanded = true }
-        DropdownMenu(expanded, { expanded = false }, containerColor = Panel) {
+    val history = group == LibraryGroup.HISTORY
+    val active = options.sort
+    val title = if (history && active == CatalogSort.ADDED) { R.string.history_row } else { active.label }
+    TextButton(onClick = { expanded = true }) {
+        Text(stringResource(title), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(painterResource(R.drawable.ic_arrow_down_up), stringResource(R.string.order_by),
+            Modifier.padding(start = 6.dp).size(16.dp), Muted)
+    }
+    if (!expanded) {
+        return
+    }
+    WaveModalSheet(stringResource(R.string.order_by), dismiss = { expanded = false }) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
             for (choice in CatalogSort.entries) {
-                DropdownMenuItem(text = {
-                    Text(stringResource(choice.label), color = if (choice == options.sort) { Orange } else { Color.White })
-                }, onClick = { options.sortBy(choice); expanded = false })
+                val label = if (history && choice == CatalogSort.ADDED) { R.string.history_row } else { choice.label }
+                if (choice.ordinal > 0) {
+                    SheetDivider()
+                }
+                Row(Modifier.fillMaxWidth().selectable(choice == active) {
+                    options.sortBy(choice)
+                    expanded = false
+                }.heightIn(min = 52.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(label), color = if (choice == active) { Orange } else { Color.White }, fontSize = 15.sp)
+                }
             }
         }
     }

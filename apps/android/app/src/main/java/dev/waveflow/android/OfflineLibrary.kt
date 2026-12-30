@@ -56,7 +56,7 @@ internal fun OfflineLibrary(disconnected: Boolean, opening: Boolean, openLocal: 
         val actions = @Composable {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 16.dp)) {
                 val title = if (disconnected) { R.string.offline_title } else { R.string.home_unavailable }
-                Text(stringResource(title), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 23.sp,
+                Text(stringResource(title), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp,
                     textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp, bottom = 20.dp))
                 Button(onClick = if (disconnected) { openLocal } else { retry },
                     enabled = !opening, modifier = Modifier.height(50.dp).testTag("library-primary")) {
@@ -88,7 +88,7 @@ internal fun OfflineLibrary(disconnected: Boolean, opening: Boolean, openLocal: 
                 actions()
             }
         } else {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 26.dp),
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 illustration()
                 actions()

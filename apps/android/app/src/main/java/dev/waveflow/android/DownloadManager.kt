@@ -1,5 +1,10 @@
 package dev.waveflow.android
 
+import androidx.compose.runtime.key
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.HorizontalDivider
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
@@ -49,7 +54,11 @@ import androidx.compose.ui.unit.sp
 /** 根据入库索引展示原片大小；没有记录长度的旧副本不按零字节统计。 */
 @Composable
 internal fun videoSize(copies: List<Video>): String {
-    val size = Formatter.formatShortFileSize(LocalContext.current, copies.sumOf { it.bytes })
+    val known = copies.sumOf { it.bytes.coerceAtLeast(0L) }
+    if (known == 0L && copies.isNotEmpty()) {
+        return "—"
+    }
+    val size = Formatter.formatShortFileSize(LocalContext.current, known)
     if (copies.any { it.bytes <= 0 }) {
         return "≥ $size"
     }
@@ -58,7 +67,10 @@ internal fun videoSize(copies: List<Video>): String {
 
 /** 我的只显示入口和任务数量，不在设置列表中展开队列。 */
 @Composable
-internal fun SettingsScreen(source: MediaSource, scroll: ShelfScroll, connect: () -> Unit, downloads: () -> Unit, storage: () -> Unit) {
+internal fun SettingsScreen(
+    source: MediaSource, scroll: ShelfScroll, browse: (LibraryGroup) -> Unit, connect: () -> Unit,
+    downloads: () -> Unit, storage: () -> Unit, gestures: () -> Unit, captions: () -> Unit,
+) {
     var shelves by remember { mutableStateOf(false) }
     if (shelves) {
         ShelfSettings(source.collection) { shelves = false }
@@ -67,30 +79,46 @@ internal fun SettingsScreen(source: MediaSource, scroll: ShelfScroll, connect: (
     scroll.Track(state)
     LazyColumn(
         state = state,
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 10.dp, bottom = 10.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 10.dp, bottom = WaveStyle.bottomSpace),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
+            Column(Modifier.clip(WaveStyle.group).background(Panel)) {
+                SettingsRow(R.drawable.ic_heart, R.string.favorites, null) { browse(LibraryGroup.FAVORITES) }
+                SettingRule()
+                SettingsRow(R.drawable.ic_history, R.string.history_row, null) { browse(LibraryGroup.HISTORY) }
+                SettingRule()
+                val count = source.downloads.size.takeIf { it > 0 }
+                SettingsRow(R.drawable.ic_download, R.string.manage_copies, count?.toString(), click = downloads)
+            }
+        }
+        item {
+            Text(stringResource(R.string.settings_library), Modifier.padding(top = 8.dp, bottom = 8.dp), Muted, fontSize = 13.sp)
+            Column(Modifier.clip(WaveStyle.group).background(Panel)) {
                 if (!source.offline) {
                     val provider = source.provider?.takeIf { source.folder != null }
                     SettingsRow(
                         icon = provider?.icon ?: R.drawable.ic_server,
                         label = R.string.sources,
                         value = provider?.let { stringResource(it.label) },
-                        tint = provider?.tint ?: Color(0xFF75B6FF), click = connect,
+                        click = connect,
                     )
+                    SettingRule()
                 }
-                val count = source.downloads.size.takeIf { it > 0 }
-                SettingsRow(R.drawable.ic_download, R.string.manage_copies, count?.toString(), click = downloads)
                 SettingsRow(R.drawable.ic_storage, R.string.storage_title, null, click = storage)
+                SettingRule()
                 SettingsRow(R.drawable.ic_house, R.string.shelves, null) { shelves = true }
+                SettingRule()
+                SyncPreference()
             }
         }
-        item { PlaybackSettings() }
+        item {
+            Text(stringResource(R.string.settings_playback), Modifier.padding(top = 8.dp, bottom = 8.dp), Muted, fontSize = 13.sp)
+            PlaybackSettings(gestures, captions)
+        }
         if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
             item {
-                Column(Modifier.clip(RoundedCornerShape(22.dp)).background(Panel)) {
+                Column(Modifier.clip(WaveStyle.group).background(Panel)) {
                     UpdateRow(source)
                 }
             }
@@ -107,6 +135,8 @@ internal fun DownloadsScreen(
     val editable = copies.isNotEmpty() && !opening && !source.running && !source.restoring &&
         !source.removing && !source.fetchingCaptions
     var editing by remember(editable) { mutableStateOf(false) }
+    var showQueue by rememberSaveable { mutableStateOf(source.downloads.isNotEmpty()) }
+    val queue = source.downloads.isNotEmpty() && (showQueue || copies.isEmpty())
     val close = {
         if (editing) {
             editing = false
@@ -119,9 +149,9 @@ internal fun DownloadsScreen(
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = close)
             Text(stringResource(R.string.manage_copies), Modifier.weight(1f).padding(start = 10.dp), Color.White,
-                fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (editable) {
-                TextButton(onClick = { editing = !editing }) {
+                TextButton(onClick = { showQueue = false; editing = !editing }) {
                     Text(stringResource(if (editing) { R.string.cancel } else { R.string.edit_downloads }))
                 }
             }
@@ -129,6 +159,13 @@ internal fun DownloadsScreen(
         if (failed || source.removeFailed) {
             Text(stringResource(if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }),
                 Modifier.padding(horizontal = 20.dp), Orange)
+        }
+        if (!editing && copies.isNotEmpty() && source.downloads.isNotEmpty()) {
+            SheetSegmented(
+                listOf(SheetSegment(stringResource(R.string.active_tasks)), SheetSegment(stringResource(R.string.downloaded))),
+                if (queue) { 0 } else { 1 }, Modifier.padding(horizontal = WaveStyle.gutter, vertical = 6.dp),
+                role = Role.Tab, height = 54.dp, subtle = true,
+            ) { selected -> showQueue = selected == 0 }
         }
         when {
             editing -> ManageCopies(copies, source) { editing = false }
@@ -146,34 +183,44 @@ internal fun DownloadsScreen(
                 }
             }
             else -> LazyColumn(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                state = key(queue) { rememberLazyListState() },
+                contentPadding = PaddingValues(horizontal = WaveStyle.gutter, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (source.downloads.isNotEmpty()) {
-                    item { Text(stringResource(R.string.active_tasks), color = Muted, fontSize = 14.sp) }
-                    items(source.downloads, key = { it.id }) { task ->
-                        Column(Modifier.animateItem()) { DownloadCard(task, source, connect) }
+                if (queue) {
+                    if (copies.isEmpty()) {
+                        item { Text(stringResource(R.string.active_tasks), color = Muted, fontSize = WaveStyle.body) }
                     }
-                }
-                if (copies.isNotEmpty()) {
+                    itemsIndexed(source.downloads, key = { _, task -> task.id }) { index, task ->
+                        Column(Modifier.animateItem()) {
+                            if (index != 0) { HorizontalDivider(color = PanelLine) }
+                            DownloadCard(task, source, connect)
+                        }
+                    }
+                } else {
                     item {
-                        Row(Modifier.padding(top = 6.dp)) {
-                            Text(stringResource(R.string.downloaded), Modifier.weight(1f), Muted, fontSize = 14.sp)
-                            Text(videoSize(copies), color = Muted, fontSize = 14.sp)
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            if (source.downloads.isEmpty()) {
+                                Text(stringResource(R.string.downloaded), color = Muted, fontSize = WaveStyle.body)
+                            }
+                            Text(videoSize(copies), color = Muted, fontSize = WaveStyle.note)
                         }
                     }
                     items(copies, key = { it.uri.toString() }) { video ->
                         Row(
-                            Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            Modifier.animateItem().fillMaxWidth().clip(WaveStyle.poster)
                                 .clickable(enabled = !opening && !source.removing) { play(video) },
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Artwork(video, Modifier.size(96.dp, 60.dp).clip(RoundedCornerShape(10.dp)))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                val info = listOfNotNull(video.episode?.label, videoSize(listOf(video)))
-                                Text(info.joinToString(" · "), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(video.title, color = Color.White, fontSize = WaveStyle.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val size = if (video.bytes > 0) { videoSize(listOf(video)) } else { null }
+                                val info = listOfNotNull(video.episode?.label, size)
+                                if (info.isNotEmpty()) {
+                                    Text(info.joinToString(" · "), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                             Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play), Modifier.size(20.dp), Muted)
                         }
@@ -184,31 +231,28 @@ internal fun DownloadsScreen(
     }
 }
 
-/** 图标色块区分设置类别，保持统一的点击行高。 */
+/** 只保留图标本身，避免在同一设置组里重复嵌套色块。 */
 @Composable
 internal fun SettingIcon(icon: Int, tint: Color) {
-    Icon(
-        painterResource(icon), null,
-        Modifier.size(34.dp).background(tint.copy(alpha = 0.14f), RoundedCornerShape(11.dp)).padding(7.dp),
-        tint,
-    )
+    Icon(painterResource(icon), null, Modifier.size(22.dp), tint)
 }
 
 /** 整行可点，优先给设置名称留出空间，次要信息过长时省略。 */
 @Composable
 internal fun SettingsRow(
-    icon: Int, label: Int, value: String?, enabled: Boolean = true, tint: Color = Orange,
+    icon: Int, label: Int, value: String?, enabled: Boolean = true, tint: Color = Color.White.copy(alpha = 0.85f),
     busy: Boolean = false, click: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = click).padding(14.dp),
+        Modifier.fillMaxWidth().heightIn(min = WaveStyle.settingRowHeight).clickable(enabled = enabled, onClick = click)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingIcon(icon, tint)
-        Text(stringResource(label), Modifier.weight(1f), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(stringResource(label), Modifier.weight(1f), Color.White, fontSize = WaveStyle.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (value != null) {
-            Text(value, color = Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (busy) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)

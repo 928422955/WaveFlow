@@ -103,9 +103,11 @@ internal class VideoLibrary(context: Context) {
                 if (version.baseline == null || uri != copyUri(downloadId(stream.owner, stream.entry.key, version.id))) {
                     return@edit
                 }
-                if (revision == 0L && !history.contains("baseline:$uri")) {
+                if (!history.contains("item:$uri")) {
                     putString("item:$uri", stream.entry.key)
                     putString("version:$uri", version.id)
+                }
+                if (revision == 0L && !history.contains("baseline:$uri")) {
                     putString("baseline:$uri", version.baseline)
                 }
                 val streams = history.getStringSet("stream-queue", null).orEmpty()
@@ -282,7 +284,7 @@ internal class VideoLibrary(context: Context) {
                 if (task != null) {
                     putString("item:$key", task.item)
                     putString("version:$key", task.version.id)
-                    if (!history.contains("baseline:$key")) {
+                    if (history.getLong("revision:$key", 0) == 0L && !history.contains("baseline:$key")) {
                         putString("baseline:$key", task.version.baseline)
                     }
                     if (!history.contains(key) && task.version.resumeAt > 0) {
@@ -438,7 +440,7 @@ internal class VideoLibrary(context: Context) {
         }
     }
 
-    /** 和导入共用同一把锁，避免删除期间覆盖另一条刚完成的下载。 */
+    /** 移除副本和同步入口，保留已观看版本的断点与原基线，重下时不能用新快照覆盖离线冲突。 */
     @Synchronized
     private fun removeIndex(key: String, downloaded: Boolean) {
         val keys = history.getStringSet("videos", emptySet()).orEmpty()
@@ -450,10 +452,15 @@ internal class VideoLibrary(context: Context) {
             if (!downloaded) {
                 remove(key)
             }
-            for (field in listOf("name", "added", "played", "duration", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
+            if (!downloaded || !history.contains(key)) {
+                for (field in listOf("played", "duration", "finished", "baseline", "revision", "synced")) {
+                    remove("$field:$key")
+                }
+            }
+            for (field in listOf("name", "added", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
                 remove("$field:$key")
             }
-            for (field in listOf("item", "version", "baseline", "revision", "synced", "chapters", "finished", "online-label", "last-sid", "second", "framing")) {
+            for (field in listOf("item", "version", "chapters", "online-label", "last-sid", "second", "framing")) {
                 remove("$field:$key")
             }
             if (history.getString("uri", null) == key) {

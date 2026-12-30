@@ -1,5 +1,7 @@
 package dev.waveflow.android
 
+import androidx.compose.foundation.layout.Spacer
+import kotlinx.coroutines.delay
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,7 +45,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -111,7 +112,7 @@ internal fun EpisodePlay(episode: EpisodeState, source: MediaSource, modifier: M
     }
     Button(
         onClick = play, enabled = !source.loading, modifier = modifier.heightIn(min = 48.dp),
-        shape = RoundedCornerShape(15.dp),
+        shape = CircleShape,
         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Ink),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
     ) {
@@ -286,6 +287,8 @@ internal fun SeriesScreen(
             if (overview.isNotBlank()) {
                 item("overview") {
                     Column(Modifier.padding(horizontal = 20.dp).animateContentSize().clickable { expanded = !expanded }) {
+                        SheetDivider()
+                        Spacer(Modifier.height(9.dp))
                         var overflow by remember(overview) { mutableStateOf(false) }
                         Text(overview, color = Color(0xFFD1D2D8), fontSize = 13.sp, lineHeight = 20.sp,
                             maxLines = if (expanded) { Int.MAX_VALUE } else { 2 }, overflow = TextOverflow.Ellipsis,
@@ -303,7 +306,7 @@ internal fun SeriesScreen(
             item("season") {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.series_choose), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.series_choose), color = Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.Bold)
                     if (folder.seasons.size > 1 && season != null) {
                         SeasonMenu(source, folder, season)
                     }
@@ -344,8 +347,8 @@ internal fun SeriesScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         itemsIndexed(selection, key = { _, row -> row.value.entry.key }) { _, row ->
                             val (index, episode) = row
-                            Column(Modifier.width(176.dp)) {
-                                EpisodeImage(source, episode, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            Column(Modifier.width(166.dp)) {
+                                EpisodeImage(source, episode, Modifier.fillMaxWidth().clip(WaveStyle.poster)
                                     .clickable(enabled = !source.loading) { start(episode, false) }, playIcon = true)
                                 Column(Modifier.fillMaxWidth().clickable { open(SeriesPanel.EPISODE, index) }.padding(top = 8.dp)) {
                                     Text(episode.numberLabel(), color = if (index == current) { Orange } else { Color.White },
@@ -383,7 +386,15 @@ internal fun SeriesScreen(
             }
         }
         if (source.loading && pending == null && source.quickPlayKey == null && panel == null) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().statusBarsPadding())
+            var delayed by remember { mutableStateOf(false) }
+            LaunchedEffect(folder) {
+                delay(450)
+                delayed = true
+            }
+            if (delayed) {
+                CircularProgressIndicator(Modifier.align(Alignment.BottomCenter).padding(20.dp)
+                    .size(24.dp), strokeWidth = 2.dp)
+            }
         }
         source.error?.takeIf { panel == null }?.let {
             Text(stringResource(it), Modifier.align(Alignment.BottomCenter).background(Panel).padding(12.dp), Orange)
@@ -422,16 +433,13 @@ private fun SeriesHero(
 ) {
     val image = heroImage(source, artwork, pending)
     val alpha = animateFloatAsState(if (image == null) { 0f } else { 1f }, tween(250), label = "series-art")
-    val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heightIn(max = 360.dp).aspectRatio(1.25f) }
+    val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heroFrame(detail = true) }
     Box(Modifier.fillMaxWidth().then(size).background(Panel)) {
         image?.let {
             Image(it, null, Modifier.matchParentSize().graphicsLayer { this.alpha = alpha.value }.testTag("series-art"),
                 contentScale = ContentScale.Crop)
         }
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-            0f to Color.Black.copy(alpha = 0.45f), 0.36f to Color.Transparent,
-            0.65f to Ink.copy(alpha = 0.35f), 1f to Ink,
-        )))
+        Box(Modifier.matchParentSize().background(WaveStyle.heroShade))
         TitleHeading(title, logo, "series-logo", Modifier.align(Alignment.BottomStart)
             .padding(horizontal = 20.dp, vertical = 7.dp))
     }
@@ -510,8 +518,8 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
     var focused by remember(actors) { mutableStateOf<Int?>(null) }
     if (actors.isNotEmpty()) {
         Text(stringResource(R.string.series_cast), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 14.dp),
-            Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold)
+        LazyRow(contentPadding = PaddingValues(horizontal = WaveStyle.gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             itemsIndexed(actors) { index, actor ->
                 val image by produceState<ImageBitmap?>(null, actor) {
                     val id = actor.id
@@ -522,7 +530,7 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
                 }
                 Column(Modifier.width(78.dp).clip(RoundedCornerShape(14.dp)).clickable { focused = index },
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(62.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(70.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
                         val photo = image
                         if (photo != null) {
                             Image(photo, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
@@ -541,7 +549,7 @@ internal fun TitlePeople(source: MediaSource, people: List<SeriesCast>) {
         }
     }
     focused?.let { index ->
-        ModalBottomSheet(onDismissRequest = { focused = null }, containerColor = Panel) {
+        WaveModalSheet(stringResource(R.string.series_cast), { focused = null }) {
             val pager = rememberPagerState(initialPage = index) { actors.size }
             HorizontalPager(pager, contentPadding = PaddingValues(horizontal = 28.dp), pageSpacing = 14.dp) { page ->
                 val actor = actors[page]

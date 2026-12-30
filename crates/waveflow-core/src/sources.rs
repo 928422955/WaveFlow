@@ -228,6 +228,7 @@ fn item_detail(item: &Value, kind: &str) -> String {
 }
 
 /// 同一集在媒体服务器上可能对应多条文件记录，按集号合并并优先保留进度与详情完整的条目。
+#[cfg(not(feature = "desktop"))]
 fn merge_episodes(items: Vec<Item>) -> Vec<Item> {
     let mut merged: Vec<Item> = Vec::with_capacity(items.len());
     for item in items {
@@ -247,6 +248,7 @@ fn merge_episodes(items: Vec<Item>) -> Vec<Item> {
 }
 
 /// 仅用于合并同集重复项：有远端进度优先，其次保留带时长和简介的记录。
+#[cfg(not(feature = "desktop"))]
 fn episode_score(item: &Item) -> u32 {
     let Some(feature) = item.feature.as_ref() else {
         return 0;
@@ -291,6 +293,37 @@ impl RemoteProgress {
             updated: data["LastPlayedDate"].as_str().map(str::to_owned),
             version: version.map(str::to_owned),
         })
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Default)]
+struct DirectoryMetadata {
+    pending: Option<tokio::task::JoinHandle<Vec<Feature>>>,
+}
+
+#[cfg(feature = "desktop")]
+impl DirectoryMetadata {
+    /// 仅后台解析当前大页中已验证且去重的行，下一页网络请求仍然串行。
+    fn start(&mut self, body: Value, rows: Vec<usize>) {
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            let entries = &body["Items"];
+            rows.into_iter()
+                .map(|index| Feature::from_item(&entries[index]))
+                .collect()
+        }));
+    }
+
+    /// 写入下一批条目前按原始顺序补齐上一页，失败时不发布残缺目录。
+    async fn finish(&mut self, items: &mut [Item]) -> Result<()> {
+        if let Some(task) = self.pending.take() {
+            let features = task.await.map_err(|_| "cancelled")?;
+            let start = items.len().checked_sub(features.len()).ok_or("protocol")?;
+            for (entry, feature) in items[start..].iter_mut().zip(features) {
+                entry.feature = Some(feature);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -961,8 +994,33 @@ impl Source {
             .await
     }
 
-    /// 仅大目录在首批满页后扩容。服务器拒绝大页时从相同偏移恢复小页，季和人物查询保持原策略。
+    /// 非首屏请求不推送中间结果，目录交给调用方一次性发布。
     async fn media_items(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
+        self.collect_media(secret, key, None).await
+    }
+
+    /// 首次打开文件夹时回传已校验的首批，完整目录仍须所有分页成功。
+    #[cfg(feature = "desktop")]
+    pub async fn preview_folder(
+        &self,
+        secret: &str,
+        key: &str,
+        preview: impl FnOnce(&[Item]) + Send,
+    ) -> Result<Vec<Item>> {
+        if !self.kind.is_media_server() || !key.starts_with("folder:") {
+            return Err("invalid".into());
+        }
+        self.collect_media(secret, key, Some(Box::new(preview)))
+            .await
+    }
+
+    /// 服务器拒绝大页时从相同偏移恢复小页，季和人物查询保持原策略。
+    async fn collect_media(
+        &self,
+        secret: &str,
+        key: &str,
+        mut preview: Option<Box<dyn FnOnce(&[Item]) + Send + '_>>,
+    ) -> Result<Vec<Item>> {
         let user = &self.account;
         let parts: Vec<_> = key.split(':').collect();
         let route = match parts.as_slice() {
@@ -1006,6 +1064,8 @@ impl Source {
         let mut limit = 200;
         let mut seen = std::collections::HashSet::new();
         let mut items = Vec::new();
+        #[cfg(feature = "desktop")]
+        let mut metadata = DirectoryMetadata::default();
         loop {
             let mut request = http.get(format!("{}{route}", self.endpoint));
             if parts[0] == "folder" {
@@ -1032,6 +1092,8 @@ impl Source {
                 continue;
             }
             let list = body["Items"].as_array().ok_or("protocol")?;
+            #[cfg(feature = "desktop")]
+            metadata.finish(&mut items).await?;
             if parts[0] == "folder"
                 && offset == 0
                 && list.len() == 200
@@ -1048,7 +1110,9 @@ impl Source {
                 return Err("protocol".into());
             }
             let before = seen.len();
-            for item in list {
+            #[cfg(feature = "desktop")]
+            let mut rows = Vec::with_capacity(if limit > 200 { list.len() } else { 0 });
+            for (_index, item) in list.iter().enumerate() {
                 if parts[0] == "person"
                     && !matches!(item["Type"].as_str(), Some("Movie" | "Series"))
                 {
@@ -1078,8 +1142,17 @@ impl Source {
                     _ => continue,
                 };
                 let detail = item_detail(item, kind);
+                #[cfg(feature = "desktop")]
+                let feature = if limit > 200 {
+                    rows.push(_index);
+                    None
+                } else {
+                    Some(Feature::from_item(item))
+                };
+                #[cfg(not(feature = "desktop"))]
+                let feature = Some(Feature::from_item(item));
                 items.push(Item {
-                    feature: Some(Feature::from_item(item)),
+                    feature,
                     folder: !key.starts_with("video:"),
                     key,
                     name,
@@ -1100,19 +1173,38 @@ impl Source {
                     return Err("protocol".into());
                 }
             }
-            if !matches!(parts[0], "folder" | "person" | "season")
+            let complete = !matches!(parts[0], "folder" | "person" | "season")
                 || list.is_empty()
-                || offset >= body["TotalRecordCount"].as_u64().unwrap_or(offset)
-            {
+                || offset >= body["TotalRecordCount"].as_u64().unwrap_or(offset);
+            #[cfg(feature = "desktop")]
+            if !rows.is_empty() {
+                metadata.start(body, rows);
+            }
+            if complete {
                 break;
+            }
+            if let Some(send) = preview.take()
+                && !items.is_empty()
+            {
+                #[cfg(feature = "desktop")]
+                metadata.finish(&mut items).await?;
+                send(&items[..items.len().min(128)]);
             }
             if parts[0] == "person" && offset >= 1000 {
                 break;
             }
-            if seen.len() == before || offset >= 50_000 {
+            let max_rows = if cfg!(feature = "desktop") && parts[0] == "folder" {
+                100_000
+            } else {
+                50_000
+            };
+            if seen.len() == before || offset >= max_rows {
                 return Err("tooLarge".into());
             }
         }
+        #[cfg(feature = "desktop")]
+        metadata.finish(&mut items).await?;
+        #[cfg(not(feature = "desktop"))]
         if parts[0] == "season" {
             return Ok(merge_episodes(items));
         }
@@ -1771,6 +1863,84 @@ fn dav_items(base: &Url, xml: &[u8]) -> Result<Vec<Item>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "desktop")]
+    use axum::{Json, Router, routing::get};
+    #[cfg(feature = "desktop")]
+    use tokio::net::TcpListener;
+
+    /// 第二页含重复和不展示的条目，末页不足一页，海报必须与保留下来的影片逐一对应。
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn directory_metadata_survives_page_filtering() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = Source {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            account: "test".into(),
+            endpoint: format!("http://{}/", listener.local_addr().unwrap()),
+            secured: false,
+            kind: Kind::Jellyfin,
+        };
+        let router = Router::new().route(
+            "/Items",
+            get(|query: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                let start = query.get("StartIndex").map_or(0, |value| value.parse::<usize>().unwrap());
+                let limit = query["Limit"].parse::<usize>().unwrap();
+                let rows = (start..(start + limit).min(1003))
+                    .map(|index| json!({
+                        "Type": if index == 235 { "Audio" } else { "Movie" },
+                        "Id": if index == 200 { "199".to_string() } else { index.to_string() },
+                        "Name": format!("电影 {index}"),
+                        "ImageTags": {"Primary": format!("tag{index}")}
+                    }))
+                    .collect::<Vec<_>>();
+                Json(json!({"TotalRecordCount":1003,"Items":rows}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let items = source.media_items("", "folder:films").await.unwrap();
+        server.abort();
+        assert_eq!(items.len(), 1001);
+        let expected = (0..1003).filter(|index| !matches!(index, 200 | 235));
+        for (item, index) in items.iter().zip(expected) {
+            assert_eq!(item.key, format!("video:{index}"));
+            let feature = item.feature.as_ref().unwrap();
+            assert_eq!(feature.tags[0], format!("tag{index}"));
+        }
+    }
+
+    /// 从真实的目录解析入口验证，不能在连播判重之前丢掉同集的其他剪辑或番外。
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn episode_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/Shows/show/Episodes",
+            get(|| async {
+                Json(json!({"TotalRecordCount":3,"Items":[
+                    {"Type":"Episode","Id":"one","IndexNumber":2,"Name":"海风"},
+                    {"Type":"Episode","Id":"two","IndexNumber":2,"Name":"海风"},
+                    {"Type":"Episode","Id":"extra","IndexNumber":2,"Name":"番外：海风"}
+                ]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for kind in [Kind::Jellyfin, Kind::Emby, Kind::Fn] {
+            let source = Source {
+                id: "fixture".into(),
+                name: "fixture".into(),
+                account: "test".into(),
+                endpoint: endpoint.clone(),
+                secured: false,
+                kind,
+            };
+            let rows = source.media_items("", "season:show:s1").await.unwrap();
+            let keys: Vec<_> = rows.iter().map(|item| item.key.as_str()).collect();
+            assert_eq!(keys, ["video:one", "video:two", "video:extra"]);
+        }
+        server.abort();
+    }
 
     /// 只传播已校验的电影编号，不将剧集、损坏数据或其他服务字段送入归组逻辑。
     #[test]

@@ -13,13 +13,18 @@ import android.system.OsConstants
 import dev.waveflow.offline.PartialResponse
 import dev.waveflow.offline.playbackRange
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Response
 import uniffi.waveflow_mobile.LibraryEntry
 import uniffi.waveflow_mobile.Original
 import uniffi.waveflow_mobile.TransferRequest
 
 internal data class PlaybackOrigin(val owner: String, val entry: LibraryEntry, val version: Original, val season: String? = null)
+
+internal data class ServerCaption(val index: Int, val name: String)
 
 internal class OnlineMovie(
     val uri: Uri,
@@ -42,6 +47,28 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     private var cursor = 0L
     private var limit = 0L
     val origin get() = movie.origin
+    val serverCaptions = movie.request.captions.take(8).mapIndexed { index, caption ->
+        val title = caption.title.filterNot(Char::isISOControl).trim().take(100)
+        val language = caption.language.take(24)
+        ServerCaption(index, title.takeUnless { it.lowercase() in setOf("", "ass", "srt", "vtt") } ?: language)
+    }
+
+    /** 只下载当前播放版本点选的字幕，独立连接不打断视频，断网或计费时不改用其他网络。 */
+    suspend fun fetchCaption(app: WaveFlowApp, track: ServerCaption): File = withContext(Dispatchers.IO) {
+        val transfer = WifiTransfer(app)
+        if (transfer.downloadNetwork() != movie.network || interrupted || track !in serverCaptions) {
+            throw DownloadError(R.string.network_changed)
+        }
+        val id = movie.uri.lastPathSegment ?: throw IOException()
+        val captions = app.library.captions
+        val saved = transfer.withDownload(movie.network) { client ->
+            captions.fetch(id, movie.request, client, only = track.index)
+        }
+        if (saved != 1) {
+            throw IOException()
+        }
+        captions.files(movie.uri).singleOrNull { it.name.startsWith("${track.index}.") } ?: throw IOException()
+    }
     @Volatile var interrupted = false
         private set
 
@@ -53,7 +80,7 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     /** 预览独立读指针，只复用已认可的网络和原版本；不占播放器缓存，不追加蜂窝请求。 */
     fun previewFile(app: WaveFlowApp): OnlineFile? {
         val transfer = WifiTransfer(app)
-        if (interrupted || transfer.downloadNetwork() != movie.network) {
+        if (interrupted || transfer.streamNetwork() != movie.network) {
             return null
         }
         return OnlineFile(movie, transfer.openSession(movie.network), preview = true)

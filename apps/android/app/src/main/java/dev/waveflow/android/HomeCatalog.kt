@@ -9,6 +9,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import java.io.Closeable
 import java.io.IOException
+import java.time.Instant
+import java.time.format.DateTimeParseException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,10 +29,19 @@ import uniffi.waveflow_mobile.MediaLibrary
 
 private const val HOME_FRESH_MS = 120_000L
 
-internal data class HomeTitle(val feed: ServerFeed, val item: HomeItem) {
+internal data class HomeTitle(val feed: ServerFeed, val item: HomeItem, val season: String? = null) {
     val entry get() = item.entry
     val key = feed.id + ":" + entry.key
     val workKey = item.work?.takeUnless { it.startsWith("Episode:") } ?: key
+    val playedAt: Long by lazy {
+        try {
+            Instant.parse(item.date).toEpochMilli()
+        } catch (_: DateTimeParseException) {
+            0L
+        } catch (_: ArithmeticException) {
+            0L
+        }
+    }
 }
 
 /** 每个账号持有独立的只读片架，目录切换不会挤掉其他来源。临时账号只借用当前会话。 */
@@ -164,6 +175,44 @@ internal class ServerFeed(
         private set
     var unavailable by mutableStateOf(false)
         private set
+    var playedEpisodes by mutableStateOf(emptyList<HomeTitle>())
+        private set
+    private var saveEpisodes: Job? = null
+
+    /** 仅记录实际进入播放的分集。持久账号可恢复展示信息，进度始终从原片断点读取。 */
+    fun noteEpisode(scope: CoroutineScope, origin: PlaybackOrigin) {
+        if (origin.owner != owner || expired || origin.entry.folder) {
+            return
+        }
+        val season = origin.season
+        if (season == null && !origin.entry.detail.startsWith("#")) {
+            return
+        }
+        val entry = origin.entry.copy(version = origin.version.id)
+        val item = HomeItem(entry, null, "", Instant.now().toString(), 0, emptyList(), null, "")
+        val title = HomeTitle(this, item, season)
+        playedEpisodes = (listOf(title) + playedEpisodes.filterNot { it.key == title.key }).take(48)
+        if (server != null) {
+            val rows = playedEpisodes.groupBy({ it.season.orEmpty() }, HomeTitle::item)
+            saveEpisodes?.cancel()
+            saveEpisodes = scope.launch { cache.replace("episodes:$id", rows) }
+        }
+    }
+
+    /** 按账号和季标识恢复最近播过的集，不把它们并入常规电影或剧集目录。 */
+    private suspend fun restoreEpisodes() {
+        val account = server ?: return
+        if (playedEpisodes.isNotEmpty()) {
+            return
+        }
+        val saved = cache.read("episodes:$id") ?: return
+        if (saved.timestamp < account.savedAt || playedEpisodes.isNotEmpty()) {
+            return
+        }
+        playedEpisodes = saved.sections.flatMap { (season, entries) ->
+            entries.map { HomeTitle(this, it, season.ifEmpty { null }) }
+        }.sortedByDescending { it.playedAt }
+    }
 
     /** 首屏先恢复本机快照；短时间重启复用缓存，到期或网络切换才拉取。 */
     fun refresh(scope: CoroutineScope, force: Boolean = false) {
@@ -188,6 +237,7 @@ internal class ServerFeed(
                     publish(snapshot.sections)
                     loading = false
                 }
+                restoreEpisodes()
                 indexLibrary(scope, library)
                 if (!force && snapshot != null && sections.isNotEmpty()) {
                     val age = System.currentTimeMillis() - snapshot.timestamp
@@ -216,6 +266,8 @@ internal class ServerFeed(
                 if (isActive) {
                     if (expired) {
                         indexJob?.cancel()
+                        saveEpisodes?.cancel()
+                        playedEpisodes = emptyList()
                         index = emptyList()
                         indexing = false
                         sections = emptyMap()
@@ -226,6 +278,7 @@ internal class ServerFeed(
             if (expired && server != null) {
                 cache.replace(id, emptyMap())
                 cache.replace("index:$id", emptyMap())
+                cache.replace("episodes:$id", emptyMap())
             }
         }
     }
@@ -237,33 +290,37 @@ internal class ServerFeed(
         }
     }
 
-    /** 各栏目并行请求；接口出错的栏目沿用快照，飞牛按资料库读取并重新推导续播。 */
+    /** 飞牛也单独读取用户续播，资料库只补电影断点，不遍历整剧或请求播放地址。 */
     private suspend fun fetch(library: MediaLibrary): Map<String, List<HomeItem>> = coroutineScope {
         val fresh = mutableMapOf<String, List<HomeItem>>()
-        if (type != Provider.FN) {
-            coroutineScope {
-                for (section in listOf("Movie", "Series", "Resume")) {
-                    launch {
-                        try {
-                            fresh[section] = library.homeItems(section)
-                        } catch (failure: MediaException) {
-                            if (failure is MediaException.Auth) {
-                                throw failure
-                            }
+        val requests = if (type == Provider.FN) { listOf("Library", "Resume") } else { listOf("Movie", "Series", "Resume") }
+        coroutineScope {
+            for (section in requests) {
+                launch {
+                    try {
+                        fresh[section] = library.homeItems(section)
+                    } catch (failure: MediaException) {
+                        if (failure is MediaException.Auth && !(type == Provider.FN && section == "Resume")) {
+                            throw failure
                         }
                     }
                 }
             }
-            if (fresh["Movie"]?.isEmpty() != true || fresh["Series"]?.isEmpty() != true) {
-                return@coroutineScope fresh
-            }
         }
-        val all = library.homeItems("Library")
+        val all = when {
+            type == Provider.FN -> fresh.remove("Library")
+                ?: return@coroutineScope fresh.filterValues { it.isNotEmpty() }
+            fresh["Movie"]?.isEmpty() == true && fresh["Series"]?.isEmpty() == true -> library.homeItems("Library")
+            else -> return@coroutineScope fresh
+        }
         fresh["Movie"] = all.filterNot { it.entry.folder }
         fresh["Series"] = all.filter { it.entry.folder }
-        if (fresh["Resume"].isNullOrEmpty()) {
-            fresh["Resume"] = all.filter { !it.entry.folder && it.progress > 0 }
+        val continued = fresh["Resume"] ?: sections["Resume"].orEmpty()
+            .filter { it.entry.detail.startsWith("#") }.map(HomeTitle::item)
+        val movies = all.filter { !it.entry.folder && it.progress > 0 }.map { item ->
+            item.copy(date = item.entry.updated.ifBlank { item.date })
         }
+        fresh["Resume"] = (continued + movies).distinctBy { it.entry.key }
         fresh
     }
 
@@ -292,6 +349,7 @@ internal class ServerFeed(
     override fun close() {
         job?.cancel()
         indexJob?.cancel()
+        saveEpisodes?.cancel()
         if (temporary == null) {
             connection?.close()
         }
@@ -340,6 +398,7 @@ internal class HomeCatalog(
     private val accounts: SavedServers,
     private val posters: PosterCache,
     private val cache: HomeCache,
+    private val app: WaveFlowApp,
     private val offline: () -> Boolean,
 ) : Closeable {
     var feeds by mutableStateOf(emptyList<ServerFeed>())
@@ -367,10 +426,24 @@ internal class HomeCatalog(
         }
     }
 
+    /** 本机断点按账号、分集和版本读取；已完播和主动退回片头的记录也要遮住旧服务器快照。 */
+    private var localEpisodes by mutableStateOf(emptyList<HomeTitle>())
+
+    /** 保存分集上下文，不会触发进度上传或刷新资料库。 */
+    fun noteEpisode(origin: PlaybackOrigin) {
+        feeds.firstOrNull { it.owner == origin.owner }?.noteEpisode(scope, origin)
+    }
+
     private val sections = listOf("Movie", "Series", "Resume").associateWith { type ->
         derivedStateOf {
-            feeds.flatMap { it.sections[type].orEmpty() }.sortedByDescending { it.item.date }
-                .distinctBy { if (type == "Resume") { it.key } else { it.item.work ?: it.key } }
+            val rows = feeds.flatMap { it.sections[type].orEmpty() }
+            if (type == "Resume") {
+                (localEpisodes.filter { it.feed in feeds && !it.feed.expired } + rows)
+                    .distinctBy { it.key }.filter { !it.entry.finished && it.entry.position > 0 }
+                    .sortedByDescending { it.playedAt }
+            } else {
+                rows.sortedByDescending { it.item.date }.distinctBy { it.item.work ?: it.key }
+            }
         }
     }
     private var index by mutableStateOf(LibraryIndex())
@@ -385,6 +458,25 @@ internal class HomeCatalog(
     val collections get() = if (offline()) { emptyMap() } else { index.collections }
 
     init {
+        scope.launch {
+            snapshotFlow { app.playbackRevision to feeds.flatMap { it.playedEpisodes } }.collectLatest { (_, episodes) ->
+                localEpisodes = withContext(Dispatchers.Default) {
+                    episodes.mapNotNull { title ->
+                        val owner = title.feed.owner ?: return@mapNotNull null
+                        val state = app.library.episodeState(owner, title.entry, null, title.entry.version)
+                        if (state.played <= 0L) {
+                            return@mapNotNull null
+                        }
+                        val entry = title.entry.copy(position = state.position, finished = state.finished)
+                        val progress = if (state.duration > 0 && state.position > 0) {
+                            (100L * state.position / state.duration).toInt().coerceIn(1, 100)
+                        } else { 0 }
+                        title.copy(item = title.item.copy(entry = entry, progress = progress,
+                            date = Instant.ofEpochMilli(state.played).toString()))
+                    }
+                }
+            }
+        }
         scope.launch {
             snapshotFlow { feeds.map { it.sections to it.index } }.collectLatest { parts ->
                 val updated = withContext(Dispatchers.Default) { buildIndex(parts) }

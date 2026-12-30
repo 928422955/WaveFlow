@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.media.session.PlaybackState
 import android.os.ParcelFileDescriptor
 import androidx.activity.compose.setContent
 import androidx.compose.ui.Modifier
@@ -9,6 +10,7 @@ import uniffi.waveflow_mobile.connectSource
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -20,6 +22,9 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.platform.app.InstrumentationRegistry
 import java.net.InetAddress
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -34,6 +39,224 @@ import org.junit.Test
 class StreamRecoveryTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
+
+    /** 飞牛首页直接播放具体分集，服务端不再列出时仍按该版本的本机断点续播。 */
+    @Test
+    fun resumeEpisodeOnHome() = checkEpisodeResume(fromSeries = false)
+
+    /** 续播接口不可用时，从剧集页观看也能在首页留下具体分集的断点。 */
+    @Test
+    fun resumeFromSeries() = checkEpisodeResume(fromSeries = true)
+
+    /** 首次从指定入口播放并修改断点，第二次必须经首页打开原版本。 */
+    private fun checkEpisodeResume(fromSeries: Boolean) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("fixture") == "true")
+        val host = screen.activity
+        val app = host.application as WaveFlowApp
+        val source = app.source
+        screen.waitUntil(12_000) { !source.restoring && !source.listingServers }
+        check(source.servers.isEmpty() && source.catalog.feeds.isEmpty() && !app.preferences.sync)
+        val input = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
+        check(bytes.isNotEmpty())
+        val listed = AtomicBoolean(true)
+        val requests = CopyOnWriteArrayList<String>()
+        val episode = """{"Id":"third","Type":"Episode","ParentIndexNumber":3,"IndexNumber":3,
+            "SeriesName":"Harbor","Name":"Chapter","SeriesId":"show","SeasonId":"season3",
+            "RunTimeTicks":600000000,"PlaySessionId":"fixture",
+            "MediaSources":[{"Id":"other","Name":"Alternate"},{"Id":"main","Name":"Original"}],
+            "UserData":{"PlaybackPositionTicks":180000000,"MediaSourceId":"main","LastPlayedDate":"${Instant.now()}"}}"""
+        val title = "Harbor · S03E03 · Chapter"
+        MockWebServer().use { service ->
+            service.dispatcher = object : Dispatcher() {
+                /** 目录仅有整剧和电影，只有续播接口会列出单集；拒绝上传和其他原片。 */
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val url = requireNotNull(request.requestUrl)
+                    val path = url.encodedPath
+                    requests.add(path)
+                    return when (path) {
+                        "/Users/AuthenticateByName" -> MockResponse().setBody(
+                            """{"User":{"Id":"tester"},"AccessToken":"fixture"}""",
+                        )
+                        "/Users/tester/Views" -> MockResponse().setBody(
+                            """{"Items":[{"Id":"shelf","Type":"CollectionFolder","Name":"Cinema"}]}""",
+                        )
+                        "/Users/tester/Items" -> MockResponse().setBody(
+                            """{"Items":[{"Id":"show","Type":"Series","Name":"Harbor","IsFolder":true},
+                                {"Id":"film","Type":"Movie","Name":"Another movie","RunTimeTicks":600000000,
+                                "UserData":{"PlaybackPositionTicks":80000000}}]}""",
+                        )
+                        "/Shows/show/Seasons" -> MockResponse().setBody(
+                            """{"Items":[{"Id":"season3","Type":"Season","Name":"Season Three","IndexNumber":3}]}""",
+                        )
+                        "/Shows/show/Episodes" -> MockResponse().setBody("""{"Items":[$episode]}""")
+                        "/Users/tester/Items/Resume" -> when {
+                            fromSeries -> MockResponse().setResponseCode(404)
+                            listed.get() -> MockResponse().setBody("""{"Items":[$episode]}""")
+                            else -> MockResponse().setBody("""{"Items":[]}""")
+                        }
+                        "/Users/tester/Items/third", "/Items/third/PlaybackInfo" -> MockResponse().setBody(episode)
+                        "/Videos/third/stream" -> {
+                            if (url.queryParameter("MediaSourceId") != "main") {
+                                return MockResponse().setResponseCode(404)
+                            }
+                            val range = requireNotNull(request.getHeader("Range"))
+                            val start = range.substringAfter('=').substringBefore('-').toInt()
+                            val end = minOf(bytes.lastIndex, range.substringAfter('-').toInt())
+                            MockResponse().setResponseCode(206)
+                                .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
+                                .setHeader("Content-Type", "video/mp4")
+                                .setBody(Buffer().write(bytes, start, end - start + 1))
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            service.start(InetAddress.getByName("127.0.0.1"), 0)
+            try {
+                screen.runOnIdle {
+                    source.choose(Provider.FN)
+                    source.connect("http://127.0.0.1:${service.port}", "tester", "fixture")
+                }
+                screen.waitUntil(12_000) { source.folder != null && !source.loading }
+                screen.runOnIdle { source.refreshHome() }
+                screen.waitUntil(15_000) { source.catalog.section("Series").isNotEmpty() }
+                val initial = source.catalog.section("Resume").map { it.entry.key }.toSet()
+                val expected = if (fromSeries) { setOf("video:film") } else { setOf("video:third", "video:film") }
+                assertTrue(initial == expected)
+                for (second in listOf(18, 32)) {
+                    val chooseEpisode = fromSeries && listed.get()
+                    if (chooseEpisode) {
+                        screen.onNodeWithTag("home-feature").performSemanticsAction(SemanticsActions.OnClick)
+                        screen.waitUntil(12_000) { !source.loading && source.folder?.episodes?.size == 1 }
+                        screen.onNodeWithTag("series-play").performSemanticsAction(SemanticsActions.OnClick)
+                    } else {
+                        val latest = source.catalog.section("Resume").first()
+                        assertTrue(latest.entry.name, latest.entry.name == title)
+                        screen.waitUntil(12_000) { screen.onAllNodesWithText(title).fetchSemanticsNodes().isNotEmpty() }
+                        screen.onNodeWithText(title).performSemanticsAction(SemanticsActions.OnClick)
+                    }
+                    screen.waitUntil(18_000) { host.mediaController?.playbackState?.state == PlaybackState.STATE_PLAYING }
+                    val controller = requireNotNull(host.mediaController)
+                    controller.transportControls.pause()
+                    screen.waitUntil(6000) { controller.playbackState?.state == PlaybackState.STATE_PAUSED }
+                    val actual = requireNotNull(controller.playbackState).position / 1000
+                    assertTrue("Expected $second seconds, got $actual", actual in second.toLong()..second + 5L)
+                    if (listed.getAndSet(false)) {
+                        controller.transportControls.seekTo(32_000L)
+                        screen.waitUntil(6000) { controller.playbackState?.position == 32_000L }
+                    }
+                    screen.runOnUiThread { host.onBackPressedDispatcher.onBackPressed() }
+                    screen.waitUntil(12_000) { host.mediaController == null }
+                    if (chooseEpisode) {
+                        screen.waitUntil(12_000) { screen.onNodeWithTag("series-detail").isDisplayed() }
+                        screen.onNodeWithContentDescription(app.getString(R.string.back)).performClick()
+                        screen.waitUntil(12_000) { screen.onNodeWithTag("home-feature").isDisplayed() }
+                    }
+                    screen.runOnIdle { source.refreshHome(reload = true) }
+                    screen.waitUntil(12_000) {
+                        source.catalog.feeds.single().sections["Resume"]?.none { it.entry.key == "video:third" } == true &&
+                            (source.catalog.section("Resume").singleOrNull { it.entry.key == "video:third" }?.entry?.position ?: 0) in 32..37
+                    }
+                }
+                assertTrue(requests.count { it == "/Videos/third/stream" } >= 2)
+                assertTrue(requests.count { it == "/Shows/show/Episodes" } == if (fromSeries) { 1 } else { 0 })
+                assertTrue(requests.none { it.startsWith("/Sessions/") })
+            } finally {
+                screen.runOnIdle {
+                    val owner = source.artworkOwner
+                    if (owner != null) {
+                        for (pending in app.library.pending(emptyList(), owner)) {
+                            app.library.acknowledge(pending, "fixture")
+                        }
+                    }
+                    source.disconnect()
+                }
+            }
+        }
+    }
+
+    /** 真实飞牛协议回环：只取点选的外挂，首个地址无效时尝试备用地址，并由内核确认。 */
+    @Test
+    fun chooseServerCaption() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("fixture") == "true")
+        val host = screen.activity
+        val app = host.application as WaveFlowApp
+        val input = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
+        val requested = CopyOnWriteArrayList<String>()
+        MockWebServer().use { service ->
+            service.dispatcher = object : Dispatcher() {
+                /** 模拟带两条外挂的原片，第二条为带 BOM 的中文文本。 */
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl?.encodedPath.orEmpty()
+                    if (path == "/Users/AuthenticateByName") {
+                        return MockResponse().setBody("""{"User":{"Id":"tester"},"AccessToken":"fixture"}""")
+                    }
+                    if (request.getHeader("X-Emby-Token") != "fixture") {
+                        return MockResponse().setResponseCode(401)
+                    }
+                    if (path == "/Items/sample/PlaybackInfo") {
+                        return MockResponse().setBody("""{"MediaSources":[{"Id":"hd","MediaStreams":[
+                            {"Type":"Subtitle","IsExternal":true,"Index":3,"Language":"eng","Codec":"srt"},
+                            {"Type":"Subtitle","IsExternal":true,"Index":6,"Language":"chi","Codec":"srt","DisplayTitle":"Simplified"}
+                        ]}]}""")
+                    }
+                    if (path.contains("/Subtitles/")) {
+                        requested.add(path)
+                        if (path == "/Videos/sample/hd/Subtitles/6/Stream.srt") {
+                            val text = "WEBVTT\n\n00:00:00.000 --> 00:00:59.000\n外挂测试\n"
+                            return MockResponse().setBody(Buffer().write(text.toByteArray(Charsets.UTF_16)))
+                        }
+                        return MockResponse().setBody("<html>error</html>")
+                    }
+                    val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(404)
+                    val start = range.substringAfter('=').substringBefore('-').toInt()
+                    val end = minOf(bytes.lastIndex, range.substringAfter('-').toInt())
+                    return MockResponse().setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
+                        .setHeader("Content-Type", "video/mp4")
+                        .setBody(Buffer().write(bytes, start, end - start + 1))
+                }
+            }
+            service.start(InetAddress.getByName("127.0.0.1"), 0)
+            val transfer = WifiTransfer(app)
+            val network = transfer.downloadNetwork()
+            val id = UUID.randomUUID().toString()
+            val uri = app.library.copyUri(id)
+            val request = runBlocking {
+                val connection = connectSource("fn", "http://127.0.0.1:${service.port}", "tester", "sample")
+                try {
+                    connection.transfer("video:sample", "hd")
+                } finally {
+                    connection.close()
+                }
+            }
+            val stream = OnlineFile(OnlineMovie(uri, "Sample", 0, network, request), transfer.openSession(network))
+            val player = LocalPlayer(app, uri, stream.open(app), emptyList(), stream)
+            try {
+                screen.runOnUiThread {
+                    host.setContent { Playback(player, host.window, "Sample", {}, null, null, {}, true) }
+                }
+                val choice = screen.onNodeWithTag("server-caption-1")
+                screen.waitUntil(12_000) { choice.isDisplayed() }
+                assertTrue(requested.isEmpty())
+                choice.performClick()
+                screen.waitUntil(8_000) { player.subtitles.any { it.selected && it.name.contains("Simplified") } }
+                assertTrue(requested == listOf("/Videos/sample/hd/Subtitles/6/0/Stream.srt", "/Videos/sample/hd/Subtitles/6/Stream.srt"))
+                val saved = app.library.captions.files(uri).single()
+                assertTrue(saved.name == "1.chi.vtt" && saved.readText().contains("外挂测试"))
+                assertTrue(player.activeCaption == saved)
+                choice.assertDoesNotExist()
+            } finally {
+                screen.runOnUiThread { player.close() }
+                app.library.captions.remove(id)
+            }
+        }
+    }
 
     /** 在线拖动走独立的受限取帧请求，不拉动原片描述符或提交预览秒数。 */
     @Test

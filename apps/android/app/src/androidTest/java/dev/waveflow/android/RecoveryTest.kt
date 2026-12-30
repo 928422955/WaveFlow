@@ -1,6 +1,9 @@
 package dev.waveflow.android
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -10,6 +13,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
@@ -35,15 +39,19 @@ class RecoveryTest {
     private val app get() = screen.activity.application as WaveFlowApp
     private val data = ByteArray(4 * 1024 * 1024) { (it % 251).toByte() }
     private val startByte = AtomicLong(-1)
+    private val paths = CopyOnWriteArrayList<String>()
 
     /** 在模拟器进程内重建同一个来源，首次限速，重启后只允许强校验的正确区间。 */
-    private fun fixture(port: Int, key: String, offset: Long): MockWebServer {
+    private fun fixture(port: Int, key: String, knownSize: Boolean = true, resumeFrom: () -> Long): MockWebServer {
         val server = MockWebServer()
-        val metadata = """{"Id":"$key","Type":"Movie","MediaSources":[{"Id":"hd","Name":"HD","Size":${data.size}}]}"""
+        val size = if (knownSize) { data.size.toString() } else { "null" }
+        val metadata = """{"Id":"$key","Type":"Movie","MediaSources":[{"Id":"hd","Name":"HD","Size":$size}]}"""
         server.dispatcher = object : Dispatcher() {
             /** 仅提供本次回归的条目；任何意外的整片重下都失败。 */
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return when (request.requestUrl?.encodedPath) {
+                val path = requireNotNull(request.requestUrl).encodedPath
+                paths.add(path)
+                return when (path) {
                     "/Users/AuthenticateByName" -> MockResponse().setBody(
                         """{"User":{"Id":"test"},"AccessToken":"test-only"}""",
                     )
@@ -51,7 +59,14 @@ class RecoveryTest {
                         """{"Items":[{"Id":"$key","Name":"Interrupted sample","Type":"Movie"}]}""",
                     )
                     "/Users/test/Items/$key", "/Items/$key/PlaybackInfo" -> MockResponse().setBody(metadata)
+                    "/caption.srt" -> MockResponse().setBody("1\n00:00:01,000 --> 00:00:02,000\nCaption\n")
+                    "/damaged.ass" -> MockResponse().setBody(Buffer().writeUtf8("\uFFFD\uFFFD")
+                        .write("[Script Info]".toByteArray(Charsets.UTF_16LE)))
+                    "/valid.ass" -> MockResponse().setResponseCode(206)
+                        .setBody(Buffer().write("[Script Info]".toByteArray(Charsets.UTF_16), 0, 18))
+                    "/retry.ass" -> MockResponse().setResponseCode(503)
                     "/Videos/$key/stream" -> {
+                        val offset = resumeFrom()
                         val response = MockResponse().setHeader("Content-Type", "video/mp4").setHeader("ETag", "\"stable\"")
                         if (offset == 0L) {
                             return response.setBody(Buffer().write(data)).throttleBody(16 * 1024, 150, TimeUnit.MILLISECONDS)
@@ -101,7 +116,7 @@ class RecoveryTest {
         val key = runId()
         val source = app.source
         screen.waitUntil(5_000) { !source.restoring }
-        fixture(0, key, 0).use { server ->
+        fixture(0, key) { 0L }.use { server ->
             connect(source, server.port)
             screen.runOnIdle { source.open(requireNotNull(source.folder).entries.single()) }
             screen.waitUntil(8_000) { source.editions != null }
@@ -137,7 +152,7 @@ class RecoveryTest {
         assertEquals(data.size.toLong(), task.version.bytes)
         assertFalse(source.running)
         assertTrue(app.library.videos().none { it.uri.lastPathSegment == task.id })
-        fixture(state.getInt("port", -1), key, offset).use { server ->
+        fixture(state.getInt("port", -1), key) { offset }.use { server ->
             assertFalse(source.matches(task))
             connect(source, server.port)
             assertTrue(source.matches(task))
@@ -156,6 +171,92 @@ class RecoveryTest {
         }
         state.edit().clear().commit()
         File(app.cacheDir, key).delete()
+    }
+
+    /** 仅用测试进程的系统自动化通道操作专用模拟器的 AndroidWifi。 */
+    private fun shell(command: String): String {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        return ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            .bufferedReader().use { it.readText().trim() }
+    }
+
+    /** 计费标记变化后保留断点，恢复免费 Wi-Fi 不自动发请求，手动继续须按实际落盘偏移续传。 */
+    @Test
+    fun pauseMeteredWifi() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("meteredWifi") == "true")
+        check(shell("getprop ro.kernel.qemu") == "1")
+        check(shell("cmd netpolicy list wifi-networks").lines().all { it == "AndroidWifi;none" })
+        val manager = app.getSystemService(ConnectivityManager::class.java)
+        val capabilities = { manager.getNetworkCapabilities(manager.activeNetwork) }
+        val source = app.source
+        screen.waitUntil(10_000) { !source.restoring && capabilities()?.allowsDownload() == true }
+        val key = UUID.randomUUID().toString()
+        val offset = AtomicLong()
+        fixture(0, key, knownSize = false, resumeFrom = offset::get).use { server ->
+            val captionUrl = server.url("/caption.srt").newBuilder().host("127.0.0.1").build()
+            val checks = listOf("damaged", "valid", "retry").map { name ->
+                SubtitleMatch("test.ass", requireNotNull(captionUrl.resolve("/$name.ass")), "ass", "")
+            }
+            connect(source, server.port)
+            screen.runOnIdle { source.open(requireNotNull(source.folder).entries.single()) }
+            screen.waitUntil(8_000) { source.editions != null && !source.loading }
+            screen.runOnIdle { assertTrue(source.select(requireNotNull(source.editions).versions.single())) }
+            val task = source.downloads.single { it.item == "video:$key" }
+            val part = File(app.filesDir, "downloads/${task.id}.part")
+            try {
+                screen.waitUntil(15_000) { part.length() >= 128 * 1024 && source.running }
+                val count = paths.size
+                val transferRequests = { paths.drop(count).filterNot { it == "/Users/test/Views" } }
+                try {
+                    shell("cmd netpolicy set metered-network AndroidWifi true")
+                    screen.waitUntil(15_000) {
+                        capabilities()?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                            manager.isActiveNetworkMetered && !source.running
+                    }
+                    val paused = source.downloads.single { it.id == task.id }
+                    offset.set(part.length())
+                    assertTrue(offset.get() in 131072L until data.size.toLong())
+                    assertEquals(R.string.download_paused, paused.error)
+                    assertEquals(offset.get(), paused.received)
+                    screen.runOnIdle { source.retry(paused) }
+                    screen.waitForIdle()
+                    assertFalse(source.running)
+                    assertEquals(paused, source.downloads.single { it.id == task.id })
+                    screen.runOnIdle { source.checkSizes() }
+                    screen.waitUntil(5_000) { !source.loading }
+                    assertEquals(R.string.download_wifi, source.error)
+                    val blocked = runBlocking { runCatching { subtitleBytes(app, captionUrl) }.exceptionOrNull() }
+                    assertEquals(R.string.download_wifi, (blocked as? DownloadError)?.label)
+                    assertTrue(runBlocking { brokenSubtitles(app, checks) }.isEmpty())
+                    assertEquals(emptyList<String>(), transferRequests())
+                    assertEquals(offset.get(), part.length())
+                } finally {
+                    shell("cmd netpolicy set metered-network AndroidWifi undefined")
+                    screen.waitUntil(15_000) { capabilities()?.allowsDownload() == true }
+                }
+                SystemClock.sleep(750)
+                assertFalse(source.running)
+                assertEquals(emptyList<String>(), transferRequests())
+                assertEquals(offset.get(), part.length())
+                val caption = runBlocking { subtitleBytes(app, captionUrl) }
+                assertEquals("srt", captionFormat(caption))
+                assertEquals(listOf("/caption.srt"), transferRequests())
+                assertEquals(setOf(checks.first().url), runBlocking { brokenSubtitles(app, checks) })
+                assertEquals(listOf("/caption.srt", "/damaged.ass", "/retry.ass", "/valid.ass"), transferRequests().sorted())
+                screen.runOnIdle { source.retry(source.downloads.single { it.id == task.id }) }
+                screen.waitUntil(15_000) { !source.running }
+                assertEquals(offset.get(), startByte.get())
+                val copy = app.library.videos().single { it.uri.lastPathSegment == task.id }
+                assertArrayEquals(data, File(requireNotNull(copy.uri.path)).readBytes())
+            } finally {
+                screen.runOnIdle { source.pause() }
+                screen.waitUntil(8_000) { !source.running }
+                runBlocking {
+                    OriginalDownload(app, app.library).discard(task.id)
+                    app.library.videos().find { it.uri.lastPathSegment == task.id }?.let { app.library.forget(it) }
+                }
+            }
+        }
     }
 
     /** 模拟写盘确认后、更名前的崩溃窗口；相同长度但缺少标记的残片不得发布。 */

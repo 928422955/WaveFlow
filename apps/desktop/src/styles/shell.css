@@ -1,0 +1,22 @@
+.spacer { flex: 1 }
+.topbar>button, .path button { background: transparent; padding: 9px }
+.topbar>button:hover, .path button:hover { background: #ffffff1a }
+.offline-chip { margin: 0 17px; padding: 7px 10px; gap: 8px; font-size: 12px; color: var(--muted); background: transparent }
+.offline-chip span { width: 6px; height: 6px; border-radius: 50%; background: var(--accent) }
+.offline-chip svg { margin-left: auto; width: 14px; height: 14px }
+.rotating { animation: retry-spin .9s linear infinite }
+@keyframes retry-spin { to { transform: rotate(1turn) } }
+.offline-page,.personal-empty,.playback-issue { display: grid; justify-items: center; text-align: center; gap: 7px; animation: arrive .25s var(--ease) }
+.offline-page { margin: auto; padding: 0 32px 60px }
+.personal-empty { padding: clamp(70px,25vh,290px) 24px 0 }
+:is(.offline-page,.personal-empty,.playback-issue)>svg { width: 42px; height: 42px; stroke-width: 1.35; color: var(--muted); margin-bottom: 10px }
+:is(.offline-page,.personal-empty,.playback-issue) h2 { font-size: 18px; font-weight: 550; overflow-wrap: anywhere }
+:is(.offline-page,.personal-empty,.playback-issue) p { font-size: 14px; text-wrap: balance }
+:is(.offline-page,.playback-issue) .row { margin-top: 14px }
+.offline-page button,.player .playback-issue button { font-size: 14px; padding: 9px 18px; font-weight: 500 }
+.playback-issue { position: absolute; inset: 0; padding-inline: 30px; align-content: center; background: #101013eb }
+.player .playback-issue .primary { background: var(--accent) }
+.player .playback-issue .glass { background: var(--glint),#ffffff0e }
+.mini .playback-issue { padding-top: 38px }
+.mini .playback-issue>svg { display: none }
+.mini .playback-issue .row { margin-top: 2px }

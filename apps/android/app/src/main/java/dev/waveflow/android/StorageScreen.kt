@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,7 +54,7 @@ import kotlinx.coroutines.withContext
 private val CacheBlue = Color(0xFF75B6FF)
 private val OtherGray = Color(0xFF77798A)
 
-private data class Usage(val total: Long, val free: Long, val pictures: Long, val packages: Long) {
+private data class Usage(val total: Long, val free: Long, val pictures: Long, val packages: Long, val diskPictures: Long) {
     val cleanable get() = pictures + packages
 }
 
@@ -68,7 +67,8 @@ internal fun updateFiles(directory: File): List<File> = directory.listFiles().or
 private suspend fun usage(context: Context, source: MediaSource): Usage = withContext(Dispatchers.IO) {
     val storage = StatFs(context.filesDir.path)
     val packages = updateFiles(File(context.cacheDir, "updates")).sumOf { it.length() }
-    Usage(storage.totalBytes, storage.availableBytes, source.posters.allocatedBytes + source.posters.diskBytes(), packages)
+    val diskPictures = source.posters.diskBytes()
+    Usage(storage.totalBytes, storage.availableBytes, source.posters.allocatedBytes + diskPictures, packages, diskPictures)
 }
 
 /** 仅对成功删除的安装包和已淘汰的位图计数，不处理下载中的视频。 */
@@ -90,12 +90,12 @@ private fun StorageMeter(usage: Usage?, downloads: Long) {
     val total = usage?.total?.coerceAtLeast(1)?.toFloat() ?: 1f
     val used = usage?.let { it.total - it.free } ?: 0L
     val media = downloads.coerceIn(0L, used)
-    val cache = (usage?.packages ?: 0L).coerceAtMost(used - media)
+    val cache = (usage?.let { it.packages + it.diskPictures } ?: 0L).coerceAtMost(used - media)
     val mediaShare = animateFloatAsState(media / total, tween(550), label = "mediaUsage")
     val cacheShare = animateFloatAsState((media + cache) / total, tween(550), label = "packageUsage")
     val usedShare = animateFloatAsState(used / total, tween(550), label = "diskUsage")
     Column(
-        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(24.dp)).padding(22.dp),
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(R.string.storage_free), color = Muted, fontSize = 14.sp)
@@ -129,7 +129,7 @@ private fun CacheRow(icon: Int, label: Int, bytes: Long?, tint: Color) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         SettingIcon(icon, tint)
-        Text(stringResource(label), Modifier.weight(1f), Color.White)
+        Text(stringResource(label), Modifier.weight(1f), Color.White, fontSize = WaveStyle.body)
         val value = bytes?.let { Formatter.formatShortFileSize(LocalContext.current, it) } ?: "—"
         Text(value, color = Muted, fontSize = 14.sp)
     }
@@ -151,19 +151,20 @@ internal fun StorageScreen(source: MediaSource, copies: List<Video>, enabled: Bo
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)
             Text(stringResource(R.string.storage_title), Modifier.padding(start = 10.dp), Color.White,
-                fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold)
         }
         Column(
             Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             StorageMeter(snapshot, remember(copies) { copies.sumOf { it.bytes } })
-            Box(Modifier.clip(RoundedCornerShape(20.dp)).background(Panel)) {
+            Box(Modifier.clip(WaveStyle.group).background(Panel)) {
                 SettingsRow(R.drawable.ic_download, R.string.manage_copies, videoSize(copies), click = downloads)
             }
             Text(stringResource(R.string.cache_group), Modifier.padding(top = 10.dp), Muted, fontSize = 14.sp)
-            Column(Modifier.background(Panel, RoundedCornerShape(20.dp))) {
+            Column(Modifier.background(Panel, WaveStyle.group)) {
                 CacheRow(R.drawable.ic_clapperboard, R.string.cache_posters, snapshot?.pictures, CacheBlue)
+                SettingRule()
                 CacheRow(R.drawable.ic_arrow_down_up, R.string.cache_updates, snapshot?.packages, Color(0xFFB3A4FF))
             }
             val bytes = snapshot?.cleanable ?: 0L

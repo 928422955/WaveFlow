@@ -62,10 +62,6 @@ fun selectPlayback(
     }
 }
 
-/** 蜂窝网络需要用户对本次传输确认；离线模式和无网络不能被确认覆盖。 */
-fun canDownload(connection: Connection, offline: Boolean, confirmed: Boolean = false): Boolean =
-    !offline && when (connection) {
-        Connection.NON_CELLULAR -> true
-        Connection.CELLULAR -> confirmed
-        Connection.UNAVAILABLE -> false
-    }
+/** 仅明确为非计费 Wi-Fi 的网络允许下载；在线播放的确认不能覆盖下载策略。 */
+fun canDownload(wifi: Boolean, unmetered: Boolean, cellular: Boolean, offline: Boolean): Boolean =
+    wifi && unmetered && !cellular && !offline

@@ -1,12 +1,17 @@
 import { createApp, h } from 'vue'
+import { createPinia } from 'pinia'
 import { MotionConfig } from 'motion-v'
 import { createI18n } from 'vue-i18n'
 import App from './App.vue'
-import { interfaceLocale, messages } from './locale'
-import './style.css'
+import { createDesktopRouter } from './router'
+import { interfaceLocale, messages } from './i18n/locale'
+import './styles/style.css'
 
 const preferred = localStorage.getItem('locale') ?? navigator.language
 const locale = interfaceLocale(preferred)
 const i18n=createI18n({legacy:false,locale,fallbackLocale:'en',messages})
 const transition={type:'spring',stiffness:460,damping:37,mass:0.85,opacity:{duration:0.15}}
-createApp({render:()=>h(MotionConfig,{transition,reducedMotion:'user'},()=>h(App))}).use(i18n).mount('#app')
+const router=createDesktopRouter()
+const app=createApp({render:()=>h(MotionConfig,{transition,reducedMotion:'user'},()=>h(App))})
+app.use(createPinia()).use(i18n).use(router)
+void router.isReady().then(()=>app.mount('#app'))

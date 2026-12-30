@@ -28,6 +28,10 @@ class LibraryPlaybackTest {
         assertEquals(listOf(CaptionLine(1.5, "你好"), CaptionLine(5.125, "World"), CaptionLine(8.25, "Hi there")), captionLines(text))
         assertEquals(1, captionLines(text, 1).size)
         assertTrue(captionLines("invalid").isEmpty())
+        assertNull(captionFormat("1\n00:00:00,000 --> 00:00:03,000\n\n2\n".toByteArray()))
+        assertNull(captionFormat("WEBVTT\n\n00:01.000 --> 00:02.000\n<i></i>".toByteArray()))
+        val dialogue = "[Events]\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好"
+        assertEquals("ass", captionFormat(normalized(dialogue.toByteArray(Charsets.UTF_16))))
     }
 
     /** 时间点过近、倒放或超范围时不生成校正。 */

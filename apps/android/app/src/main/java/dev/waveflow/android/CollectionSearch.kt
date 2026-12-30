@@ -37,10 +37,11 @@ internal fun MediaSource.libraryTitles(group: LibraryGroup): List<HomeTitle> {
     if (group == LibraryGroup.DOWNLOADED) {
         return emptyList()
     }
-    val candidates = if (group == LibraryGroup.STARTED) {
-        catalog.section("Resume")
-    } else {
-        catalog.allTitles
+    val candidates = when (group) {
+        LibraryGroup.STARTED -> catalog.section("Resume")
+        LibraryGroup.HISTORY -> (catalog.section("Resume") + catalog.allTitles.filter { it.entry.finished || it.entry.position > 0 })
+            .distinctBy { it.key }.sortedByDescending { it.entry.updated }
+        else -> catalog.allTitles
     }
     return candidates.filter { title ->
         when (group) {
@@ -92,7 +93,11 @@ internal fun localRows(
             snapshotFlow {
                 val rows = if (group == LibraryGroup.ALL) { videos } else { videos.filter { group.includes(it, source.collection) } }
                 val matches = if (filters == Refinement()) { rows } else { rows.filter(filters::accepts) }
-                rows to if (order == CatalogSort.ADDED) { matches } else { matches.localOrder(order) }
+                rows to when {
+                    group == LibraryGroup.HISTORY && order == CatalogSort.ADDED -> matches.sortedByDescending { it.played }
+                    order == CatalogSort.ADDED -> matches
+                    else -> matches.localOrder(order)
+                }
             }.flowOn(Dispatchers.Default).collect { value = it }
         }
     }

@@ -1,0 +1,10 @@
+dialog { background: #1d1d20; border: 1px solid var(--line); border-radius: 21px; width: 480px; padding: 26px; box-shadow: 0 26px 90px #0008 }
+dialog[open] { animation: arrive .22s var(--ease) }
+dialog::backdrop { background: #050506a6; backdrop-filter: blur(12px); animation: fade .16s }
+dialog .row { justify-content: space-between }
+dialog p { margin: 18px 0 }
+dialog form, fieldset { gap: 16px }
+fieldset { border: none; padding: 0; margin: 0 }
+fieldset label { display: grid; gap: 6px; color: #c5cfde }
+fieldset .auth-choice { display: flex; align-items: center }
+fieldset :is(.auth-choice,.playback-switch) input { flex: none }

@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -66,7 +68,8 @@ class MobileInteractionTest {
             app.source.catalog.section("Movie").isNotEmpty() && app.source.catalog.feeds.none { it.loading }
         }
         val first = app.source.catalog.section("Movie").first()
-        screen.onNode(hasText(first.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        screen.onNode(hasText(first.entry.name) and hasClickAction() and !hasTestTag("home-feature"))
+            .performSemanticsAction(SemanticsActions.OnClick)
         screen.waitUntil(15_000) { app.source.editions?.video?.key == first.entry.key && !app.source.loading }
         screen.waitUntil(12_000) {
             screen.onAllNodesWithTag("movie-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
@@ -83,6 +86,7 @@ class MobileInteractionTest {
         screen.onNodeWithTag("movie-detail").performTouchInput { swipeUp() }
         screen.onNodeWithTag("movie-facts").performScrollTo().assertIsDisplayed()
         if (InstrumentationRegistry.getArguments().getString("verifySize") == "true") {
+            screen.onNodeWithTag("movie-facts").performSemanticsAction(SemanticsActions.OnClick)
             val checkSize = hasText(app.getString(R.string.check_size)) and hasClickAction()
             if (screen.onAllNodes(checkSize).fetchSemanticsNodes().isNotEmpty()) {
                 screen.onNode(checkSize).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
@@ -92,6 +96,10 @@ class MobileInteractionTest {
             }
             screen.onNodeWithText(app.getString(R.string.file_size)).assertExists()
             screen.onNodeWithTag("media-section-${R.string.video_info}").assertExists()
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            screen.waitUntil(4000) {
+                screen.onAllNodesWithTag("media-section-${R.string.video_info}").fetchSemanticsNodes().isEmpty()
+            }
         }
         screen.runOnIdle { activity().onBackPressedDispatcher.onBackPressed() }
     }
@@ -220,7 +228,7 @@ class MobileInteractionTest {
         assertEquals(upper.height, lower.height, 1f)
     }
 
-    /** 只检查入口、空状态和两条返回路径，不启动传输或删除设备上的副本。 */
+    /** 检查入口、队列切换、空状态和两条返回路径，不启动传输或删除副本。 */
     @Test
     fun downloadsOpenFromProfileAndStorage() {
         val activity = activity()
@@ -242,6 +250,15 @@ class MobileInteractionTest {
             screen.onNodeWithText(manager).assertIsDisplayed()
             screen.onNode(hasText(profile) and hasClickAction()).assertDoesNotExist()
             when {
+                app.source.downloads.isNotEmpty() && app.videos.any(Video::downloaded) -> {
+                    val tasks = screen.onNodeWithText(queue)
+                    val copies = screen.onNodeWithText(app.getString(R.string.downloaded))
+                    tasks.assertIsDisplayed().assertIsSelected()
+                    copies.performSemanticsAction(SemanticsActions.OnClick)
+                    copies.assertIsSelected()
+                    tasks.performSemanticsAction(SemanticsActions.OnClick)
+                    tasks.assertIsSelected()
+                }
                 app.source.downloads.isNotEmpty() -> screen.onNodeWithText(queue).assertIsDisplayed()
                 app.videos.none(Video::downloaded) -> screen.onNodeWithText(app.getString(R.string.no_downloads)).assertIsDisplayed()
                 else -> screen.onNodeWithText(app.getString(R.string.downloaded)).assertIsDisplayed()

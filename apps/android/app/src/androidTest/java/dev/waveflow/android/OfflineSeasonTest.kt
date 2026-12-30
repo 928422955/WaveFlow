@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.text.format.Formatter
 import androidx.compose.ui.semantics.SemanticsActions
@@ -57,15 +58,31 @@ class OfflineSeasonTest {
         val library = VideoLibrary(context)
         val copies = library.videos().filter { it.downloaded && it.uri.toString() in keys }.sortedBy { it.episode?.number }
         assertEquals(listOf(1, 2, 4), copies.map { it.episode?.number })
+        val caption = library.captions.files(copies[1].uri).single()
+        assertEquals("0.eng.vtt", caption.name)
+        assertTrue(caption.readText().contains("Updated subtitles"))
         val first = copies.first()
         assertEquals("Offline synopsis 1", first.info.overview)
         assertEquals(80, BitmapFactory.decodeFile(first.poster.path).width)
         assertTrue(!copies.last().poster.exists())
         assertTrue(first.position in 19..29)
+        val host = screen.activity
         screen.onNode(hasTestTag("resume_card") and hasText(first.title)).performClick()
+        var resumedAt = -1L
         screen.waitUntil(8_000) {
-            screen.onAllNodesWithText("00:2", substring = true).fetchSemanticsNodes().isNotEmpty()
+            screen.runOnUiThread {
+                val controller = host.mediaController ?: return@runOnUiThread false
+                val state = controller.playbackState ?: return@runOnUiThread false
+                if (state.state != PlaybackState.STATE_PLAYING) {
+                    return@runOnUiThread false
+                }
+                resumedAt = state.position / 1000
+                controller.transportControls.pause()
+                true
+            }
         }
+        assertTrue("Saved ${first.position}s, resumed at ${resumedAt}s", resumedAt in (first.position - 1L)..(first.position + 3L))
+        screen.waitUntil(5_000) { host.mediaController?.playbackState?.state == PlaybackState.STATE_PAUSED }
         screen.onNodeWithText(context.getString(R.string.next_episode), substring = true).performClick()
         screen.waitUntil(8_000) {
             screen.onAllNodesWithText(copies[1].title).fetchSemanticsNodes().isNotEmpty() &&
@@ -129,6 +146,9 @@ class OfflineSeasonTest {
         screen.waitUntil(5_000) { library.videos().none { it.uri.toString() in keys } }
         assertEquals(preserved, library.videos().map { it.uri }.toSet())
         assertEquals(position, history.getInt(first.uri.toString(), 0))
+        assertTrue(history.getLong("played:${first.uri}", 0L) > 0L)
+        assertTrue(history.getBoolean("finished:${copies[1].uri}", false))
+        assertEquals(60, history.getInt("duration:${copies[1].uri}", 0))
         assertTrue(!history.contains("sid:${copies[1].uri}"))
         for (copy in copies) {
             assertTrue(!copy.poster.exists())

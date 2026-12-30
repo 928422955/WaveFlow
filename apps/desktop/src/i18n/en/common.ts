@@ -1,0 +1,30 @@
+export default {
+  goBack:'Back',
+  goForward:'Forward',
+  remaining:'{time} left',
+  home:'Home',
+  noOverview:'No synopsis available',
+  noFavorites:'No favorites yet',
+  quickPlay:'Play directly',
+  minimize:'Minimize',
+  maximize:'Maximize or restore',
+  closeWindow:'Close window',
+  subStyle:'Style & timing',
+  findSubs:'Search subtitles',
+  subHint:'Title or IMDb ID',
+  noLanguage:'No matches in this language. Try another language.',
+  subNotice:'Search checks your media server and sends the title or ID and episode numbers to online subtitle services.',
+  subFile:'Load subtitle file',
+  episodeNo:'Episode {number}',
+  subLanguage:'Subtitle language',
+  noTracks:'No embedded subtitles',
+  error:{
+      differentAccount:'Sign in with the original account. Add a new source for another account.',
+      quota:'Subtitle service rate limit reached. Try again later.',
+      invalid:'Check the address or file format.',auth:'Authentication failed or expired. Check credentials and reconnect.',network:'Cannot connect. Check the network and address.',
+      missing:'File or folder unavailable. Check the path and permissions.',server:'The server rejected the request. Check the protocol and URL.',protocol:'Unexpected server response.',
+      storage:'Cannot read or write local settings.',credentials:'System credentials unavailable. Add the source again.',engineMissing:'libmpv is missing. Install local prerequisites.',
+      engineInit:'Player initialization failed.',engineAbi:'Incompatible libmpv API.',playback:'Playback failed. Check the file, format or connection.',
+      surface:'Video surface unavailable.',tooLarge:'This listing is too large. Choose a smaller directory.',other:'Something went wrong. Try again.'
+    }
+} as const

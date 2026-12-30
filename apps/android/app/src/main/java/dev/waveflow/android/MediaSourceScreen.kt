@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import androidx.compose.foundation.layout.height
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -39,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -53,10 +56,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,7 +71,7 @@ import dev.waveflow.offline.StorageEstimate
 import dev.waveflow.offline.estimateStorage
 import uniffi.waveflow_mobile.Original
 
-/** 通知权限不影响下载；仅对本次请求所在的蜂窝网络询问是否继续。 */
+/** 下载检查 Wi-Fi；仅在线播放允许用户按次确认使用流量。 */
 @Composable
 internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Unit) -> Unit {
     val context = LocalContext.current
@@ -75,12 +80,18 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
     var cellular by remember { mutableStateOf<Network?>(null) }
     val proceed = {
         val current = manager.activeNetwork
-        if (current != null && manager.getNetworkCapabilities(current)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
-            cellular = current
-        } else {
-            val action = pending
-            pending = null
-            action?.invoke(null)
+        val capabilities = manager.getNetworkCapabilities(current)
+        when {
+            !playing && capabilities?.allowsDownload() != true -> {
+                pending = null
+                Toast.makeText(context, R.string.download_wifi, Toast.LENGTH_SHORT).show()
+            }
+            playing && capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> cellular = current
+            else -> {
+                val action = pending
+                pending = null
+                action?.invoke(null)
+            }
         }
     }
     cellular?.let { network ->
@@ -90,7 +101,7 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
         }
         AlertDialog(
             onDismissRequest = cancel,
-            title = { Text(stringResource(if (playing) { R.string.cellular_play } else { R.string.cellular_title })) },
+            title = { Text(stringResource(R.string.cellular_play)) },
             dismissButton = {
                 TextButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
             },
@@ -99,7 +110,7 @@ internal fun rememberTransferAction(playing: Boolean = false): ((Network?) -> Un
                     val action = pending
                     cancel()
                     action?.invoke(network)
-                }) { Text(stringResource(if (playing) { R.string.play } else { R.string.cellular_confirm })) }
+                }) { Text(stringResource(R.string.play)) }
             },
         )
     }
@@ -158,7 +169,7 @@ internal fun MediaSourceScreen(
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RoundIcon(R.drawable.ic_back, R.string.back, click = back)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                Text(title, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold,
+                Text(title, color = Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (folder != null && folder.key.isNotEmpty()) {
                     val library = source.libraryName.ifBlank { stringResource(type.label) }
@@ -445,8 +456,8 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
         }
     }
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(WaveStyle.gutter),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ServerShortcuts(
             source, type, recent,
@@ -466,12 +477,23 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
         }
         val direct = type == Provider.HTTP
         val addressLabel = if (direct) { R.string.http_address } else { R.string.server_address }
+        val canConnect = !source.loading && address.isNotBlank() &&
+            (!type.mediaServer || (username.isNotBlank() && password.isNotEmpty()))
+        val submit = KeyboardActions(onDone = { if (canConnect) { start(false) } })
+        val fieldColors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = Panel, unfocusedContainerColor = Panel,
+            focusedBorderColor = Orange, unfocusedBorderColor = PanelLine,
+            focusedLabelColor = Orange, unfocusedLabelColor = Muted,
+        )
         OutlinedTextField(
             address, { address = it }, Modifier.fillMaxWidth().focusRequester(addressFocus),
             enabled = !source.loading, singleLine = true,
+            shape = WaveStyle.group, colors = fieldColors,
             label = { Text(stringResource(addressLabel)) },
             placeholder = { Text(if (type.mediaServer) { "192.168.1.20" } else { "https://nas.example.com" }) },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri,
+                imeAction = if (direct) { ImeAction.Done } else { ImeAction.Next }),
+            keyboardActions = submit,
         )
         if (url != null && "://" !in address && (localAddress(url.host) || '.' in url.host)) {
             Text(
@@ -486,12 +508,16 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             OutlinedTextField(
                 username, { username = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
                 label = { Text(stringResource(R.string.username)) },
+                shape = WaveStyle.group, colors = fieldColors,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
             )
             OutlinedTextField(
                 password, { password = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
                 label = { Text(stringResource(R.string.password)) },
+                shape = WaveStyle.group, colors = fieldColors,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = submit,
             )
         }
         if (type.mediaServer) {
@@ -499,9 +525,8 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
         }
         Button(
             onClick = { start(false) },
-            enabled = !source.loading && address.isNotBlank() &&
-                (!type.mediaServer || (username.isNotBlank() && password.isNotEmpty())),
-            modifier = Modifier.fillMaxWidth(),
+            enabled = canConnect,
+            modifier = Modifier.fillMaxWidth().height(50.dp),
         ) {
             Text(stringResource(R.string.connect), Modifier.padding(vertical = 6.dp))
         }
@@ -536,15 +561,16 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
     val matches = source.matches(task)
     val idle = !source.running && !source.restoring && !source.removing
     Column(
-        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(16.dp)).padding(16.dp),
+        Modifier.fillMaxWidth().padding(top = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(task.title, Modifier.weight(1f), Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${task.percent}%", color = Orange)
+            Text(task.title, Modifier.weight(1f), Color.White, fontSize = WaveStyle.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${task.percent}%", color = Orange, fontSize = 13.sp)
         }
         if (task.error == null || task.percent > 0) {
-            LinearProgressIndicator(progress = { task.percent / 100f }, modifier = Modifier.fillMaxWidth())
+            LinearProgressIndicator(progress = { task.percent / 100f }, modifier = Modifier.fillMaxWidth().height(3.dp),
+                color = Orange, trackColor = PanelLine, drawStopIndicator = {})
         }
         if (task.error == R.string.queued) {
             Text(stringResource(R.string.queued), color = Muted)
@@ -566,11 +592,12 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
             Text(size, Modifier.weight(1f), Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!source.offline) {
                 TextButton(
+                    modifier = Modifier.testTag("download-action-${task.id}"),
                     enabled = task.error == null || idle,
                     onClick = {
                         when {
                             task.error == null -> source.pause()
-                            matches -> begin { source.retry(task, it) }
+                            matches -> begin { source.retry(task) }
                             else -> connect()
                         }
                     },
@@ -585,7 +612,7 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
         if (idle && matches && task.error == R.string.download_paused) {
             val paused = source.downloads.filter { it.error == R.string.download_paused && source.matches(it) }
             if (paused.size > 1 && paused.first().id == task.id) {
-                TextButton(onClick = { begin(source::resumeAll) }) { Text(stringResource(R.string.resume_all)) }
+                TextButton(onClick = { begin { source.resumeAll() } }) { Text(stringResource(R.string.resume_all)) }
             }
         }
     }

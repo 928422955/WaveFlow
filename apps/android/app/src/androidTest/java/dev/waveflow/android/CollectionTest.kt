@@ -1,8 +1,8 @@
 package dev.waveflow.android
 
 import android.os.ParcelFileDescriptor
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -11,6 +11,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
@@ -118,15 +120,61 @@ class CollectionTest {
         }
     }
 
-    /** 栏目开关点击整次往返仍能读到实际持久化结果。 */
+    /** 手柄短拖、跨行、取消均不误触开关，只有松手落位才写入排序。 */
     @Test
     fun shelfSettings() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
         val app = screen.activity.application as WaveFlowApp
         screen.onNodeWithText(app.getString(R.string.profile)).performClick()
         screen.onNodeWithText(app.getString(R.string.shelves)).performClick()
-        screen.onNodeWithTag("shelf-MOVIES").performClick().assertIsOff()
-        assertTrue(Shelf.MOVIES.name in CollectionOptions(app).hidden)
-        screen.onNodeWithTag("shelf-MOVIES").performClick()
+        val options = app.source.collection
+        val order = options.order
+        val hidden = options.hidden
+        val moving = order[1]
+        val handle = screen.onNodeWithTag("shelf-drag-${moving.name}")
+        val first = screen.onNodeWithTag("shelf-drag-${order.first().name}")
+        val stride = handle.fetchSemanticsNode().boundsInRoot.top - first.fetchSemanticsNode().boundsInRoot.top
+        assertTrue(stride > 0)
+        val switch = screen.onNodeWithTag("shelf-${moving.name}")
+        try {
+            handle.performTouchInput {
+                down(center)
+                moveBy(Offset(0f, stride * 2))
+            }
+            screen.waitForIdle()
+            assertEquals(order, CollectionOptions(app).order)
+            assertTrue(handle.fetchSemanticsNode().boundsInRoot.top > first.fetchSemanticsNode().boundsInRoot.top + stride * 2)
+            handle.performTouchInput { cancel() }
+            screen.waitForIdle()
+            assertEquals(order, CollectionOptions(app).order)
+            handle.performTouchInput { swipe(center, center - Offset(0f, stride), 180) }
+            screen.waitForIdle()
+            assertEquals(moving, CollectionOptions(app).order.first())
+            handle.performTouchInput { swipe(center, center + Offset(0f, stride * 3), 280) }
+            screen.waitForIdle()
+            assertEquals(moving, CollectionOptions(app).order[3])
+            assertEquals(hidden, CollectionOptions(app).hidden)
+            handle.performTouchInput {
+                down(center)
+                moveBy(Offset(0f, -stride))
+                updatePointerTo(0, center - Offset(0f, stride * 2))
+                up()
+            }
+            screen.waitForIdle()
+            assertEquals(order, CollectionOptions(app).order)
+            switch.performClick()
+            assertEquals(moving.name !in hidden, moving.name in CollectionOptions(app).hidden)
+            switch.performClick()
+            assertEquals(hidden, CollectionOptions(app).hidden)
+        } finally {
+            screen.runOnIdle {
+                if (order != options.order) {
+                    options.move(moving, 1 - options.order.indexOf(moving))
+                }
+                if (hidden != options.hidden) {
+                    options.toggle(moving)
+                }
+            }
+        }
     }
 }

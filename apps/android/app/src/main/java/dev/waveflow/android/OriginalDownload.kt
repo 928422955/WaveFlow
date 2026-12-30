@@ -146,7 +146,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
             throw IOException()
         }
         if (!File(directory, name).exists()) {
-            captions.remove(name)
+            captions.remove(name, keepSelection = true)
         }
         clear(name)
     }
@@ -189,17 +189,19 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
     /** 飞牛可能对 HEAD 返回网页大小；只按需取第一个字节，不写入下载目录。 */
     suspend fun measure(source: TransferRequest, network: Network): Long? = withContext(Dispatchers.IO) {
         val probe = source.originalRequest().header("Range", "bytes=0-0").build()
-        transport.execute(network, probe) { response ->
-            val body = response.body ?: return@execute null
-            val type = body.contentType()
-            if (type?.type != "video" && type?.subtype != "octet-stream") {
-                return@execute null
+        transport.withDownload(network) { client ->
+            client.read(probe) { response ->
+                val body = response.body ?: return@read null
+                val type = body.contentType()
+                if (type?.type != "video" && type?.subtype != "octet-stream") {
+                    return@read null
+                }
+                val size = PartialResponse(
+                    response.code, response.header("Content-Range"), body.contentLength(),
+                    response.header("ETag"), response.header("Content-Encoding"),
+                ).originalSize() ?: return@read null
+                if (body.byteStream().read() < 0) { null } else { size }
             }
-            val size = PartialResponse(
-                response.code, response.header("Content-Range"), body.contentLength(),
-                response.header("ETag"), response.header("Content-Encoding"),
-            ).originalSize() ?: return@execute null
-            if (body.byteStream().read() < 0) { null } else { size }
         }
     }
 
@@ -211,7 +213,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         restart: Boolean,
         progress: (Long, Long) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        if (network != transport.currentNetwork()) {
+        if (network != transport.downloadNetwork()) {
             throw DownloadError(R.string.network_changed)
         }
         val media = MediaKey(source.server, source.account, task.item, task.version.id)
@@ -246,87 +248,90 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
             request.header("Range", resume.range).header("If-Range", resume.ifRange)
         }
         try {
-            transport.execute(network, request.build(), prepare = { client ->
+            transport.withDownload(network) { client ->
                 if (task.captions) {
                     captions.fetch(name, source, client)
                 } else {
-                    captions.remove(name)
+                    captions.remove(name, keepSelection = true)
                 }
-            }) { response ->
-                if (response.code == 401 || response.code == 403) {
-                    throw DownloadError(R.string.auth_failed)
-                }
-                if (!response.isSuccessful && response.code != 416) {
-                    throw IOException()
-                }
-                val body = response.body ?: throw IOException()
-                val type = body.contentType()
-                if (response.isSuccessful && type?.type != "video" && type?.subtype != "octet-stream") {
-                    throw IOException()
-                }
-                val encoding = response.header("Content-Encoding")
-                val tag = response.header("ETag")
-                val length = body.contentLength()
-                val total = if (offset > 0) {
-                    val result = PartialResponse(
-                        response.code, response.header("Content-Range"), length.takeIf { it >= 0 }, tag, encoding,
-                    )
-                    val limit = checkpoint.appendLimit(media, offset, result) ?: throw DownloadError(R.string.changed)
-                    if (offset + limit != checkpoint.totalBytes) {
-                        throw DownloadError(R.string.changed)
+                client.read(request.build()) { response ->
+                    if (response.code == 401 || response.code == 403) {
+                        throw DownloadError(R.string.auth_failed)
                     }
-                    checkpoint.totalBytes
-                } else {
-                    if (response.code != 200 || length <= 0L || (encoding != null && !encoding.equals("identity", true))) {
+                    if (!response.isSuccessful && response.code != 416) {
                         throw IOException()
                     }
-                    val saved = checkpoints.edit().putLong("bytes:$name", length).putString("etag:$name", tag)
-                        .remove("synced:$name").commit()
-                    if (!saved) {
+                    val body = response.body ?: throw IOException()
+                    val type = body.contentType()
+                    if (response.isSuccessful && type?.type != "video" && type?.subtype != "octet-stream") {
                         throw IOException()
                     }
-                    length
-                }
-                if (!StorageEstimate(total - offset, false).fits(available())) {
-                    throw DownloadError(R.string.space_low)
-                }
-                val input = body.byteStream()
-                val buffer = ByteArray(128 * 1024)
-                var written = offset
-                var checked = offset
-                var previous = 0L
-                FileOutputStream(part, offset > 0).use { output ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) {
-                            break
+                    val encoding = response.header("Content-Encoding")
+                    val tag = response.header("ETag")
+                    val length = body.contentLength()
+                    val total = if (offset > 0) {
+                        val result = PartialResponse(
+                            response.code, response.header("Content-Range"), length.takeIf { it >= 0 }, tag, encoding,
+                        )
+                        val limit = checkpoint.appendLimit(media, offset, result) ?: throw DownloadError(R.string.changed)
+                        if (offset + limit != checkpoint.totalBytes) {
+                            throw DownloadError(R.string.changed)
                         }
-                        if (count > total - written) {
+                        checkpoint.totalBytes
+                    } else {
+                        if (response.code != 200 || length <= 0L || (encoding != null && !encoding.equals("identity", true))) {
                             throw IOException()
                         }
-                        output.write(buffer, 0, count)
-                        written += count
-                        if (written - checked >= 64L * 1024 * 1024) {
-                            if (!StorageEstimate(total - written, false).fits(available())) {
-                                throw DownloadError(R.string.space_low)
-                            }
-                            checked = written
+                        val saved = checkpoints.edit().putLong("bytes:$name", length).putString("etag:$name", tag)
+                            .remove("synced:$name").commit()
+                        if (!saved) {
+                            throw IOException()
                         }
-                        val now = SystemClock.elapsedRealtime()
-                        if (written == total || now - previous >= 350) {
-                            previous = now
-                            withContext(Dispatchers.Main) { progress(written, total) }
-                        }
+                        length
                     }
-                    output.fd.sync()
-                }
-                if (written != total || part.length() != total) {
-                    throw IOException()
-                }
-                val marker = checkpoints.edit().putBoolean("synced:$name", true)
-                if (!marker.commit() || !part.renameTo(file)) {
-                    throw IOException()
+                    if (!StorageEstimate(total - offset, false).fits(available())) {
+                        throw DownloadError(R.string.space_low)
+                    }
+                    val input = body.byteStream()
+                    val buffer = ByteArray(128 * 1024)
+                    var written = offset
+                    var checked = offset
+                    var previous = 0L
+                    FileOutputStream(part, offset > 0).use { output ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) {
+                                break
+                            }
+                            if (count > total - written) {
+                                throw IOException()
+                            }
+                            output.write(buffer, 0, count)
+                            written += count
+                            if (written - checked >= 64L * 1024 * 1024) {
+                                if (!StorageEstimate(total - written, false).fits(available())) {
+                                    throw DownloadError(R.string.space_low)
+                                }
+                                checked = written
+                            }
+                            val now = SystemClock.elapsedRealtime()
+                            if (written == total || now - previous >= 350) {
+                                previous = now
+                                withContext(Dispatchers.Main) { progress(written, total) }
+                            }
+                        }
+                        client.checkNetwork()
+                        output.fd.sync()
+                    }
+                    if (written != total || part.length() != total) {
+                        throw IOException()
+                    }
+                    client.checkNetwork()
+                    val marker = checkpoints.edit().putBoolean("synced:$name", true)
+                    if (!marker.commit() || !part.renameTo(file)) {
+                        throw IOException()
+                    }
                 }
             }
         } catch (failure: DownloadError) {

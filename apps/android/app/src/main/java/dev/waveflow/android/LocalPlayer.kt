@@ -19,6 +19,7 @@ import androidx.core.content.edit
 import dev.jdtech.mpv.MPVLib
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.abs
@@ -127,6 +128,49 @@ internal class LocalPlayer(
     private var onlineTrack: Int? = null
     private val external = mutableMapOf<Int, File>()
     val activeCaption get() = external[subtitles.firstOrNull { it.selected }?.id]
+    val serverCaptions get() = stream?.serverCaptions.orEmpty().filterNot { track ->
+        captions.any { it.name.startsWith("${track.index}.") }
+    }
+
+    /** 选择服务器外挂时不切换视频，离开原会话或用户改选后丢弃迟到的结果。 */
+    suspend fun selectServerCaption(track: ServerCaption) {
+        val input = stream ?: throw IOException()
+        val original = subtitles
+        val file = input.fetchCaption(app, track)
+        if (closed || closing || !loaded || failed || completed || input !== stream || subtitles != original) {
+            return
+        }
+        val added = attachCaption(file) ?: throw IOException()
+        captions = captions + file
+        selectTrack(false, added)
+        if (subtitles.none { it.selected && it.id == added }) {
+            throw IOException()
+        }
+    }
+
+    /** 只映射内核实际新增的轨道，坏文件不能占用已有轨道的编号。 */
+    private fun attachCaption(file: File): Int? {
+        val language = file.nameWithoutExtension.substringAfter('.')
+        val index = file.name.substringBefore('.').toIntOrNull()
+        val title = stream?.serverCaptions?.firstOrNull { it.index == index }?.name?.ifBlank { language } ?: language
+        val count = engine.getPropertyInt("track-list/count") ?: return null
+        engine.command(arrayOf("sub-add", file.absolutePath, "auto", title, language))
+        if (engine.getPropertyInt("track-list/count") != count + 1 ||
+            engine.getPropertyString("track-list/$count/type") != "sub") {
+            return null
+        }
+        val id = engine.getPropertyInt("track-list/$count/id") ?: return null
+        external[id] = file
+        return id
+    }
+
+    /** 外挂文件的加载顺序可变，优先使用文件名恢复，保留旧版轨道标识兼容。 */
+    private fun savedCaption(key: String?): PlaybackTrack? = when (key) {
+        null, "off" -> null
+        "online" -> subtitles.firstOrNull { it.id == onlineTrack }
+        else -> subtitles.singleOrNull { it.identity == key || external[it.id]?.name == key }
+            ?: subtitles.singleOrNull { external[it.id]?.nameWithoutExtension == key.substringBeforeLast('.') }
+    }
     var anchor by mutableStateOf<SyncPoint?>(null)
         private set
     private var timingKey: String? = null
@@ -183,7 +227,8 @@ internal class LocalPlayer(
     val preferredLanguage = app.preferences.language
         .preferred(context.resources.configuration.locales[0])
     var captionLookupStarted = false
-    val canMatchCaption get() = !closed && !closing && ready && !failed && !completed &&
+    val canMatchCaption get() = preferredLanguage != R.string.caption_disabled &&
+        !closed && !closing && ready && !failed && !completed &&
         !history.contains("sid:$uri") && subtitles.preferredCaption(preferredLanguage) == null &&
         subtitles.none { it.selected && season != null && it.language == history.getString("sid-language:$season", null) }
     val subtitlesEnabled get() = subtitles.any { it.selected }
@@ -405,15 +450,42 @@ internal class LocalPlayer(
         if (width != null && height != null) {
             rows.add(R.string.resolution to "$width × $height")
         }
+        val profile = engine.getPropertyInt("current-tracks/video/dolby-vision-profile")
+        val matrix = engine.getPropertyString("video-params/colormatrix")
+        val range = when {
+            profile != null && profile > 0 -> "Dolby Vision · P$profile"
+            matrix == "dolbyvision" -> "Dolby Vision"
+            else -> when (engine.getPropertyString("video-params/gamma")) {
+                "pq" -> "HDR · PQ"
+                "hlg" -> "HDR · HLG"
+                else -> null
+            }
+        }
+        if (range != null) {
+            rows.add(R.string.dynamic_range to range)
+        }
         val fields = listOf(
             R.string.file_format to "file-format",
             R.string.video_codec to "video-format",
             R.string.audio_codec to "audio-codec-name",
+            R.string.audio_output to "audio-out-params/hr-channels",
             R.string.decode_type to "hwdec-current",
         )
         for ((label, property) in fields) {
             val value = engine.getPropertyString(property)?.takeIf { it.isNotBlank() } ?: continue
-            val text = if (property == "hwdec-current" && value == "no") { "CPU" } else { value }
+            val text = when {
+                property == "hwdec-current" && value == "no" -> "CPU"
+                property == "audio-codec-name" -> audioCodecLabel(value)
+                property == "audio-out-params/hr-channels" -> {
+                    val format = engine.getPropertyString("audio-out-params/format").orEmpty()
+                    when {
+                        format.startsWith("spdif") -> "$value · S/PDIF"
+                        format.removeSuffix("p") in setOf("u8", "s16", "s32", "s64", "float", "double") -> "$value · PCM"
+                        else -> value
+                    }
+                }
+                else -> value
+            }
             rows.add(label to text)
         }
         audio.firstOrNull { it.selected }?.let { track ->
@@ -451,18 +523,33 @@ internal class LocalPlayer(
         return rows
     }
 
-    /** 外部文本已校验并写入私有目录后才交给播放器，回读新轨道确认选中。 */
-    fun applyCaption(file: File, label: String, automatic: Boolean = false): Boolean {
+    /** 内核选中新轨才原子替换缓存；加载或落盘失败时恢复原选轨，包括关闭状态。 */
+    fun applyCaption(candidate: File, file: File, label: String, automatic: Boolean): Boolean {
         if (closed || closing || !loaded) {
             return false
         }
         val before = subtitles.map { it.id }.toSet()
-        engine.command(arrayOf("sub-add", file.absolutePath, "select", label, "und"))
+        val original = subtitles.firstOrNull { it.selected }?.id
+        engine.command(arrayOf("sub-add", candidate.absolutePath, "select", label, "und"))
         refreshTracks()
-        val added = subtitles.firstOrNull { it.selected && it.id !in before } ?: return false
+        val added = subtitles.firstOrNull { it.id !in before }
+        if (added == null || !added.selected || !candidate.renameTo(file)) {
+            if (added != null) {
+                engine.command(arrayOf("sub-remove", added.id.toString()))
+            }
+            engine.setPropertyString("sid", original?.toString() ?: "no")
+            refreshTracks()
+            return false
+        }
         onlineTrack?.takeIf { it in before }?.let { previous ->
             engine.command(arrayOf("sub-remove", previous.toString()))
+            external.remove(previous)
             refreshTracks()
+        }
+        for (old in captions) {
+            if (old != file && old.name.startsWith("9.online.")) {
+                old.delete()
+            }
         }
         onlineTrack = added.id
         external[added.id] = file
@@ -548,6 +635,7 @@ internal class LocalPlayer(
         val identity = when {
             last == null -> null
             !isAudio && last.id == onlineTrack -> "online"
+            !isAudio -> external[last.id]?.name ?: last.identity
             else -> last.identity
         }
         if (!isAudio && selected != null && selected != previous) {
@@ -571,15 +659,11 @@ internal class LocalPlayer(
             return
         }
         val last = history.getString("last-sid:$uri", null)
-        val previous = if (last == "online") {
-            subtitles.firstOrNull { it.id == onlineTrack }
-        } else {
-            subtitles.firstOrNull { it.identity == last }
-        }
+        val previous = savedCaption(last)
         val track = previous ?: subtitles.firstOrNull() ?: return
         selectTrack(false, track.id)
         val second = history.getString("second:$uri", null)
-        subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
+        savedCaption(second)?.let { selectSecondary(it.id, persist = false) }
     }
 
     /** 只恢复本片已确认过的选择，轨道编号、编码或名称不符时保留内核默认值。 */
@@ -595,6 +679,11 @@ internal class LocalPlayer(
             refreshSelection(true)
         }
         if (text == null) {
+            if (preferredLanguage == R.string.caption_disabled) {
+                engine.setPropertyString("sid", "no")
+                refreshSelection(false)
+                return
+            }
             val savedText = season?.let { history.getString("sid-language:$it", null) }
             val track = subtitles.firstOrNull { it.language == savedText } ?: subtitles.preferredCaption(preferredLanguage) ?: return
             if (!track.selected) {
@@ -605,8 +694,7 @@ internal class LocalPlayer(
         }
         when (text) {
             "off" -> engine.setPropertyString("sid", "no")
-            "online" -> onlineTrack?.let { engine.setPropertyString("sid", it.toString()) }
-            else -> subtitles.singleOrNull { it.identity == text }?.let {
+            else -> savedCaption(text)?.let {
                 engine.setPropertyString("sid", it.id.toString())
             }
         }
@@ -622,7 +710,7 @@ internal class LocalPlayer(
         secondaryId = engine.getPropertyString("secondary-sid")?.toIntOrNull()
         if (persist && secondaryId == id) {
             val selected = subtitles.firstOrNull { it.id == id }
-            history.edit { putString("second:$uri", selected?.identity) }
+            history.edit { putString("second:$uri", selected?.let { external[it.id]?.name ?: it.identity }) }
         }
     }
 
@@ -729,7 +817,6 @@ internal class LocalPlayer(
                 }
                 external.clear()
                 for (caption in captions) {
-                    val language = caption.nameWithoutExtension.substringAfter('.')
                     if (caption.name.startsWith("9.online.")) {
                         val label = history.getString("online-label:$uri", null) ?: "Online"
                         refreshTracks()
@@ -739,15 +826,13 @@ internal class LocalPlayer(
                         onlineTrack = subtitles.firstOrNull { it.id !in before }?.id
                         onlineTrack?.let { external[it] = caption }
                     } else {
-                        engine.command(arrayOf("sub-add", caption.absolutePath, "auto", language, language))
-                        val count = engine.getPropertyInt("track-list/count") ?: 0
-                        engine.getPropertyInt("track-list/${count - 1}/id")?.let { external[it] = caption }
+                        attachCaption(caption)
                     }
                 }
                 restoreTracks()
                 restoreTiming()
                 val second = history.getString("second:$uri", null)
-                subtitles.singleOrNull { it.identity == second }?.let { selectSecondary(it.id, persist = false) }
+                savedCaption(second)?.let { selectSecondary(it.id, persist = false) }
                 chapterSource = readChapters()
                 return@post
             }
@@ -763,10 +848,13 @@ internal class LocalPlayer(
                     }
                 }
             }
+            val persist = paused || pendingSeek != null
             confirmed = true
-            ready = true
-            if (paused || pendingSeek != null) {
+            if (!ready || persist) {
                 updateClock()
+            }
+            ready = true
+            if (persist) {
                 savePosition()
             }
             deferredRelease?.run()

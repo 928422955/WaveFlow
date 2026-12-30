@@ -20,9 +20,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,8 +74,8 @@ private fun ServerIdentity(server: SavedServer, active: Boolean, modifier: Modif
 @Composable
 private fun ServerList(source: MediaSource, open: (SavedServer) -> Unit) {
     var removing by remember { mutableStateOf<SavedServer?>(null) }
-    Text(stringResource(R.string.my_servers), Modifier.padding(bottom = 12.dp), Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-    Column(Modifier.clip(RoundedCornerShape(20.dp)).background(Panel)) {
+    Text(stringResource(R.string.my_servers), Modifier.padding(bottom = 12.dp), Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.Bold)
+    Column(Modifier.clip(WaveStyle.group).background(PanelQuiet)) {
         for (server in source.servers) {
             val active = source.activeServer == server
             val idle = !source.running && !source.loading
@@ -113,11 +111,7 @@ private fun ServerList(source: MediaSource, open: (SavedServer) -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ProviderSheet(source: MediaSource, dismiss: () -> Unit, open: (SavedServer) -> Unit, select: (Provider) -> Unit) {
-    ModalBottomSheet(
-        onDismissRequest = dismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = Ink,
-    ) {
+    WaveModalSheet(stringResource(R.string.source_add), dismiss) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
             if (source.folder != null && !source.running) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -141,20 +135,23 @@ internal fun ProviderSheet(source: MediaSource, dismiss: () -> Unit, open: (Save
                 Text(stringResource(label), Modifier.padding(top = 20.dp, bottom = 8.dp), Muted, fontSize = 14.sp)
                 Column(Modifier.clip(RoundedCornerShape(20.dp)).background(Panel)) {
                     for (type in rows) {
+                        if (type != rows.first()) {
+                            SettingRule()
+                        }
                         val connected = source.activeServer == null && source.folder != null && source.provider == type
                         val enabled = type == Provider.LOCAL || connected || (!source.running && !source.loading)
                         Row(
-                            Modifier.fillMaxWidth().clickable(enabled = enabled) { select(type) }.padding(14.dp),
+                            Modifier.fillMaxWidth().clickable(enabled = enabled) { select(type) }.padding(horizontal = 16.dp, vertical = 13.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val tint = if (enabled) { type.tint } else { Muted }
                             Icon(
                                 painterResource(type.icon), null,
-                                Modifier.size(36.dp).background(tint.copy(alpha = 0.13f), RoundedCornerShape(11.dp)).padding(7.dp),
+                                Modifier.size(22.dp),
                                 tint,
                             )
-                            Text(stringResource(type.label), Modifier.weight(1f), if (enabled) { Color.White } else { Muted })
+                            Text(stringResource(type.label), Modifier.weight(1f), if (enabled) { Color.White } else { Muted }, fontSize = WaveStyle.body)
                             Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(17.dp), Muted)
                         }
                     }

@@ -1,0 +1,54 @@
+.popover button small { margin: 0 0 0 auto; color: var(--accent) }
+fieldset input, input[type=number] { background: #111113; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; min-width: 0; flex: 1 }
+.add-source { padding: 0; width: 530px; overflow: hidden }
+.metadata-provider button { flex: 1 }
+.source-sheet { display: flex; flex-direction: column; max-height: 90vh }
+.source-sheet>.sheet-bar { margin: 24px 30px 0 }
+.sheet-bar { display: grid; grid-template-columns: 36px 1fr 36px; align-items: center }
+.sheet-bar h2 { grid-area: 1 / 2; display: flex; align-items: center; gap: 9px; justify-content: center; font-size: 18px; letter-spacing: -.02em }
+.sheet-bar button { background: transparent; padding: 8px; border-radius: 50% }
+.sheet-bar .close-sheet { grid-area: 1 / 3; color: var(--muted); background: #ffffff0e }
+.provider-picker, .connection { overflow: hidden auto; padding: 0 30px 28px; overscroll-behavior: contain; animation: step-in .22s var(--ease) }
+@keyframes step-in { from { opacity: 0; transform: translateX(9px) } }
+.provider-picker h3 { margin: 18px 4px 9px; font-size: 13px; font-weight: 500; color: var(--muted) }
+.protocols { display: grid; grid-template-columns: repeat(2,1fr); gap: 10px }
+.protocols button { display: grid; grid-template-columns: 38px 1fr; padding: 13px 15px; gap: 2px 12px; text-align: left; font-size: 14px; font-weight: 500; border-radius: 14px; background: var(--glint),#ffffff08; box-shadow: inset 0 0 0 1px #ffffff0b }
+.protocols button:hover:not(:disabled) { background: var(--glint),#ffffff14 }
+.protocols span { grid-row: span 2; display: grid; place-items: center; height: 38px; border-radius: 12px; background: color-mix(in srgb, currentColor 11%,transparent); color: var(--accent); transition: transform .25s var(--settle) }
+.protocols small { font-size: 12px }
+.protocols svg { width: 22px; height: 22px; stroke-width: 1.8 }
+[data-provider=emby] span { color: #85db79 }
+[data-provider=jellyfin] span { color: #bfafff }
+[data-provider=dlna] span { color: #78d5df }
+[data-provider=smb] span { color: #9fb9ff }
+[data-provider=local] span { color: #f3ce84 }
+[data-provider=dav] span { color: #91c3fc }
+[data-provider=http] span { color: #a0d9d3 }
+.protocols button:is(:hover,:focus-visible) span { transform: translateY(-2px) scale(1.06) }
+.single-file { display: flex; justify-content: center; align-items: center; gap: 6px; margin-top: 26px; border-top: 1px solid var(--line); padding-top: 18px }
+.single-file button { color: var(--accent); background: transparent; padding: 5px 9px; font-size: 14px; gap: 6px }
+.single-file svg { width: 13px; height: 13px }
+.connection { margin-top: 24px; gap: 20px }
+.connection fieldset { gap: 14px }
+.connection fieldset p { margin: 0 }
+.connection fieldset small { margin: -6px 5px 2px; line-height: 1.45 }
+.connection fieldset label { color: #e1dfe1; font-size: 14px }
+.input-group { background: #ffffff0d; padding: 0 15px; border-radius: 13px }
+.connection-field { display: flex; align-items: center; gap: 12px; min-height: 50px }
+.connection-field + .connection-field { border-top: 1px solid var(--line) }
+.connection-field label { min-width: 6.5em }
+.connection-field input { padding: 10px 0; background: transparent; border: none }
+.connection-field input:focus { outline: none }
+.connection-field:focus-within label { color: var(--accent) }
+.input-group:focus-within { box-shadow: 0 0 0 1px #ffb46c85 }
+.connection-field button { padding: 7px; color: var(--accent); background: transparent; font-size: 14px }
+.connection .auth-choice { justify-content: space-between; padding: 0 5px }
+:is(.auth-choice,.playback-switch) input { appearance: none; width: 38px; padding: 3px; background: #46464a; border: none; border-radius: 16px; cursor: pointer }
+:is(.auth-choice,.playback-switch) input::before { content: ''; display: block; width: 17px; height: 17px; background: white; border-radius: 50%; transition: transform .2s var(--ease) }
+:is(.auth-choice,.playback-switch) input:checked { background: var(--accent) }
+:is(.auth-choice,.playback-switch) input:checked::before { transform: translateX(15px) }
+.source-name summary { display: flex; gap: 7px; align-items: center; color: var(--muted); font-size: 14px; cursor: pointer; overflow-wrap: anywhere }
+.source-name svg { width: 16px; transition: transform .18s }
+.source-name[open] svg { transform: rotate(180deg) }
+.source-name input { margin-top: 10px; width: calc(100% - 24px) }
+.connection .accent { border-radius: 25px; min-height: 45px }

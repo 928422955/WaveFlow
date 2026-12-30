@@ -16,6 +16,14 @@ private val hardware by lazy {
     }
 }
 
+/** 区分音轨编码和最终设备输出，不把 E-AC-3 或 TrueHD 误标为全景声。 */
+internal fun audioCodecLabel(codec: String): String = when (codec.lowercase()) {
+    "ac3", "ac-3" -> "Dolby Digital"
+    "eac3", "e-ac-3" -> "Dolby Digital Plus"
+    "truehd" -> "Dolby TrueHD"
+    else -> codec
+}
+
 /** 只允许系统报告的硬解格式；分辨率和 profile 再由解码器检查。 */
 internal fun supportedCodecs(types: Set<String>): String = listOfNotNull(
     "h264".takeIf { "video/avc" in types },

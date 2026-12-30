@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^emulator-[0-9]+$')]
+    [ValidateSet('emulator-5572', 'emulator-5574')]
     [string]$Device,
     [switch]$Downloaded
 )
@@ -47,6 +47,11 @@ function Wait-Position([int]$Min, [int]$Max) {
         if (!$tree) {
             continue
         }
+        $immersive = '//node[@package="com.android.systemui" and @resource-id="com.android.systemui:id/immersive_cling_title"]'
+        if ($tree.SelectSingleNode($immersive)) {
+            Press-Control $tree '//node[@package="com.android.systemui" and @resource-id="com.android.systemui:id/ok" and @text="Got it"]'
+            continue
+        }
         $clock = $tree.SelectSingleNode('//node[contains(@text, " / 01:00")]')
         $overlay = '//node[@content-desc="Show or hide controls"]'
         if (!$clock -and $tree.SelectSingleNode($overlay)) {
@@ -91,7 +96,10 @@ function Start-Downloaded {
     Press-Control (Read-Screen) '//node[@text="Play" or @text="Continue watching" or @text="Replay"]'
 }
 
-if ((Invoke-Device getprop ro.kernel.qemu) -ne '1' -or (Invoke-Device getprop ro.build.version.sdk) -ne '37') {
+$expected = if ($Device -eq 'emulator-5574') { 'WaveFlow_Series_37' } else { 'WaveFlow_API37' }
+$name = adb -s $Device emu avd name | Select-Object -First 1
+if (!$name -or $name.Trim() -ne $expected -or (Invoke-Device getprop ro.kernel.qemu) -ne '1' -or
+    (Invoke-Device getprop ro.build.version.sdk) -ne '37' -or (Invoke-Device getprop sys.boot_completed) -ne '1') {
     throw 'Requires the dedicated Android 17 (API 37) emulator.'
 }
 if ((Invoke-Device settings get global airplane_mode_on) -ne '1' -or
@@ -103,11 +111,28 @@ if ($Downloaded) {
 } else {
     Start-Fixture
 }
-$playing = Wait-Position 0 59
-Press-Control $playing '//node[@content-desc="Pause"]'
-$paused = Wait-Position 0 59
+$paused = $null
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    $playing = Wait-Position 0 59
+    if ($playing.SelectSingleNode('//node[@content-desc="Play"]')) {
+        $paused = $playing
+        break
+    }
+    Press-Control $playing '//node[@content-desc="Pause"]'
+    $result = Wait-Position 0 59
+    if ($result.SelectSingleNode('//node[@content-desc="Play"]')) {
+        $paused = $result
+        break
+    }
+}
+if (!$paused) {
+    throw 'Pause was not confirmed before seeking.'
+}
 Press-Control $paused '//node[@class="android.widget.SeekBar"]' 0.65
 $later = Wait-Position 37 42
+if (!$later.SelectSingleNode('//node[@content-desc="Play"]')) {
+    throw 'Forward seek unexpectedly resumed playback.'
+}
 Press-Control $later '//node[@class="android.widget.SeekBar"]' 0.25
 $earlier = Wait-Position 12 17
 if (!$earlier.SelectSingleNode('//node[@content-desc="Play"]')) {

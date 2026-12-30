@@ -1,7 +1,40 @@
 package dev.waveflow.android
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.zIndex
+import kotlin.math.roundToInt
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -11,14 +44,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -30,9 +61,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -201,23 +234,120 @@ internal class CollectionOptions(context: Context) {
     }
 }
 
-/** 首页栏目在同一个面板内移动和隐藏，点击立即生效。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 按原手指跟踪到抬起，计入松手那一帧的位移；手势取消时不提交顺序。 */
+private suspend fun AwaitPointerEventScope.dragShelf(
+    pointer: PointerId, step: Int, index: Int, last: Int, preview: (Float) -> Unit,
+): Int {
+    var distance = 0f
+    while (true) {
+        val change = awaitPointerEvent().changes.firstOrNull { it.id == pointer } ?: return 0
+        if (change.isConsumed) {
+            return 0
+        }
+        distance += change.positionChange().y
+        change.consume()
+        val offset = distance.coerceIn(-index * step.toFloat(), (last - index) * step.toFloat())
+        preview(offset)
+        if (!change.pressed) {
+            return (offset / step).roundToInt()
+        }
+    }
+}
+
+/** 手柄按下即拖，移动期间只预览顺序，松手才保存，取消时恢复原位。 */
 @Composable
 internal fun ShelfSettings(options: CollectionOptions, dismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = dismiss, containerColor = Ink,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        LazyColumn {
-            items(options.order, key = { it.name }) { shelf ->
-                val index = options.order.indexOf(shelf)
-                Row(Modifier.fillMaxWidth().animateItem().padding(horizontal = 18.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(shelf.label), Modifier.weight(1f), Color.White, maxLines = 2, fontSize = 15.sp)
-                    RoundIcon(R.drawable.ic_up, R.string.shelf_up, index > 0) { options.move(shelf, -1) }
-                    RoundIcon(R.drawable.ic_down, R.string.shelf_down, index < options.order.lastIndex) { options.move(shelf, 1) }
+    WaveModalSheet(stringResource(R.string.shelves), dismiss) {
+        val order = options.order
+        val up = stringResource(R.string.shelf_up)
+        val down = stringResource(R.string.shelf_down)
+        val haptic = LocalHapticFeedback.current
+        val scroll = rememberScrollState()
+        val height = with(LocalDensity.current) { maxOf(54.dp, 38.sp.toDp() + 8.dp) }
+        val step = with(LocalDensity.current) { height.roundToPx() }
+        var held by remember { mutableStateOf<Shelf?>(null) }
+        var travel by remember { mutableFloatStateOf(0f) }
+        val start = order.indexOf(held)
+        val target by remember(start, step) {
+            derivedStateOf { start + (travel / step).roundToInt() }
+        }
+        Column(Modifier.padding(bottom = 12.dp).verticalScroll(scroll)) {
+            for ((index, shelf) in order.withIndex()) {
+                key(shelf) {
+                    val active = held == shelf
+                    val slot = when {
+                        index > start && index <= target -> index - 1
+                        index < start && index >= target -> index + 1
+                        else -> index
+                    }
+                    val top by animateFloatAsState(
+                        targetValue = if (active) { index * step + travel } else { (slot * step).toFloat() },
+                        animationSpec = if (active) { snap() } else { tween(160) },
+                        label = "shelf-position",
+                    )
                     val visible = shelf.name !in options.hidden
-                    Switch(visible, { options.toggle(shelf) }, modifier = Modifier.padding(start = 8.dp).testTag("shelf-${shelf.name}"),
-                        enabled = !visible || options.hidden.size < options.order.lastIndex)
+                    val editable = !visible || options.hidden.size < order.lastIndex
+                    val name = stringResource(shelf.label)
+                    Box(Modifier.fillMaxWidth().height(height).zIndex(if (active) { 1f } else { 0f })
+                        .offset { IntOffset(0, top.roundToInt() - index * step) }) {
+                        Row(
+                            Modifier.fillMaxSize().padding(horizontal = 10.dp)
+                                .background(if (active) { PanelLine } else { Color.Transparent }, WaveStyle.group)
+                                .padding(start = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(name, Modifier.weight(1f), color = if (visible) { Color(0xFFE0E0E5) } else { Muted },
+                                fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Box(
+                                Modifier.size(56.dp, 48.dp).clip(CircleShape).testTag("shelf-${shelf.name}")
+                                    .semantics {
+                                        contentDescription = name
+                                        customActions = buildList {
+                                            if (index > 0) { add(CustomAccessibilityAction(up) { options.move(shelf, -1); true }) }
+                                            if (index < order.lastIndex) { add(CustomAccessibilityAction(down) { options.move(shelf, 1); true }) }
+                                        }
+                                    }
+                                    .toggleable(visible, enabled = editable, role = Role.Switch) { options.toggle(shelf) }
+                                    .alpha(if (editable) { 1f } else { 0.5f }),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                SettingSwitchIndicator(visible)
+                            }
+                            Icon(
+                                painterResource(R.drawable.ic_drag_handle), null,
+                                Modifier.size(48.dp).testTag("shelf-drag-${shelf.name}")
+                                    .pointerInput(shelf, order, step) {
+                                        awaitEachGesture {
+                                            val press = awaitFirstDown()
+                                            if (held != null) {
+                                                return@awaitEachGesture
+                                            }
+                                            press.consume()
+                                            held = shelf
+                                            try {
+                                                val delta = dragShelf(press.id, step, index, order.lastIndex) { offset ->
+                                                    if ((travel / step).roundToInt() != (offset / step).roundToInt()) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    travel = offset
+                                                }
+                                                if (delta != 0) {
+                                                    options.move(shelf, delta)
+                                                }
+                                            } finally {
+                                                held = null
+                                                travel = 0f
+                                            }
+                                        }
+                                    }.padding(13.dp),
+                                tint = if (active) { Orange } else { Muted },
+                            )
+                        }
+                        if (slot != order.lastIndex && !active) {
+                            HorizontalDivider(Modifier.align(Alignment.BottomCenter).padding(horizontal = 20.dp),
+                                thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
+                        }
+                    }
                 }
             }
         }
@@ -236,9 +366,11 @@ private fun FilterStrip(label: Int, options: List<Pair<String, String>>, selecte
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp)) {
         items(choices, key = { it.first }) { (value, name) ->
             val active = selected == value
-            Text(name, Modifier.clip(CircleShape).background(if (active) { Orange } else { Panel })
+            Text(name, Modifier.clip(CircleShape)
+                .background(if (active) { Orange.copy(alpha = 0.11f) } else { Color.White.copy(alpha = 0.05f) })
+                .border(1.dp, if (active) { Orange.copy(alpha = 0.28f) } else { Color.Transparent }, CircleShape)
                 .clickable { select(value) }.padding(horizontal = 16.dp, vertical = 11.dp),
-                color = if (active) { Ink } else { Color.White }, maxLines = 1, fontSize = 14.sp)
+                color = if (active) { Orange } else { Color.White }, maxLines = 1, fontSize = 13.sp)
         }
     }
 }
@@ -286,15 +418,16 @@ internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<H
             }
         }
     }
-    ModalBottomSheet(onDismissRequest = dismiss, containerColor = Ink,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    WaveModalSheet(stringResource(R.string.refine), dismiss) {
         LazyColumn(Modifier.weight(1f, fill = false)) {
             item {
                 FilterStrip(R.string.kind, listOf("movie" to stringResource(R.string.kind_movie),
                     "series" to stringResource(R.string.kind_show)), draft.kind) { draft = draft.copy(kind = it) }
                 FilterStrip(R.string.year_filter, years, draft.year) { draft = draft.copy(year = it) }
                 FilterStrip(R.string.genre_filter, genres, draft.genre) { draft = draft.copy(genre = it) }
-                FilterStrip(R.string.source_filter, sources, draft.source) { draft = draft.copy(source = it) }
+                if (sources.size > 1 || draft.source.isNotEmpty()) {
+                    FilterStrip(R.string.source_filter, sources, draft.source) { draft = draft.copy(source = it) }
+                }
             }
         }
         Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {

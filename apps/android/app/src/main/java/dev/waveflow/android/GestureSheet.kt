@@ -1,5 +1,10 @@
 package dev.waveflow.android
 
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -7,15 +12,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.BottomSheetScaffold
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetScaffoldState
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -52,7 +58,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun GestureSheet(
     label: String, visible: Boolean = true, dismiss: () -> Unit, previous: (() -> Unit)? = null,
-    background: Color = Ink, dock: Modifier? = null, content: @Composable (hide: () -> Unit) -> Unit,
+    background: Color = Panel, dock: Modifier? = null, content: @Composable (hide: () -> Unit) -> Unit,
 ) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
@@ -89,7 +95,7 @@ internal fun GestureSheet(
             Box(Modifier.fillMaxSize().testTag("sheet-scrim").graphicsLayer {
                 compositingStrategy = CompositingStrategy.ModulateAlpha
                 alpha = if (sheet.hasExpandedState) {
-                    val opacity = if (dock == null) { 0.52f } else { 0.2f }
+                    val opacity = if (dock == null) { 0.58f } else { 0.18f }
                     opacity * ((sheetOffsetHeight - sheet.requireOffset()) / 180.dp.toPx()).coerceIn(0f, 1f)
                 } else {
                     0f
@@ -98,7 +104,7 @@ internal fun GestureSheet(
                 .clickable(interactionSource = null, indication = null, onClick = hide))
         }
         val area = if (dock == null) {
-            Modifier.fillMaxSize().statusBarsPadding()
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp)
         } else {
             Modifier.align(Alignment.BottomEnd).then(dock).fillMaxHeight()
         }
@@ -107,24 +113,62 @@ internal fun GestureSheet(
             sheetPeekHeight = 0.dp,
             containerColor = Color.Transparent,
             sheetContainerColor = background,
-            sheetShape = if (dock == null) { BottomSheetDefaults.ExpandedShape } else { RoundedCornerShape(22.dp) },
-            sheetDragHandle = {
-                if (dock == null) {
-                    BottomSheetDefaults.DragHandle()
-                } else {
-                    Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) {
-                        Box(Modifier.width(30.dp).height(3.dp).background(Muted, RoundedCornerShape(2.dp)))
-                    }
-                }
-            },
+            sheetShape = WaveStyle.sheet,
+            sheetDragHandle = { SheetHandle(compact = dock != null) },
             sheetContent = {
-                val insets = if (dock == null) { Modifier.navigationBarsPadding() } else { Modifier }
-                Column(Modifier.fillMaxWidth().graphicsLayer().then(insets).testTag("gesture-sheet").semantics {
+                Column(Modifier.fillMaxWidth().graphicsLayer().testTag("gesture-sheet").semantics {
                     paneTitle = label
                     dismiss { hide(); true }
                 }) { content(hide) }
             },
             modifier = area.onSizeChanged { sheetOffsetHeight = it.height },
         ) {}
+    }
+}
+
+/** 顶部拖拽手柄统一使用低对比度细胶囊，横屏停靠面板改为紧凑高度。 */
+@Composable
+private fun SheetHandle(compact: Boolean) {
+    Box(
+        Modifier.fillMaxWidth().height(if (compact) { 20.dp } else { 26.dp })
+            .padding(top = if (compact) { 0.dp } else { 8.dp }),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.width(34.dp).height(4.dp).background(Color.White.copy(alpha = 0.22f), CircleShape))
+    }
+}
+
+/** 使用 Material 弹窗宿主承载外部设置面板，避免嵌在列表项时无法覆盖整屏。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun WaveModalSheet(
+    label: String,
+    dismiss: () -> Unit,
+    background: Color = Panel,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        sheetState = sheet,
+        containerColor = Color.Transparent,
+        contentWindowInsets = { WindowInsets.statusBars },
+        shape = WaveStyle.sheet,
+        dragHandle = null,
+        scrimColor = Color.Black.copy(alpha = 0.58f),
+        tonalElevation = 0.dp,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp)
+                .clip(WaveStyle.sheet).background(background)
+                .border(1.dp, Color.White.copy(alpha = 0.09f), WaveStyle.sheet)
+                .semantics {
+                    paneTitle = label
+                    dismiss { dismiss(); true }
+                },
+        ) {
+            SheetHandle(compact = false)
+            content()
+        }
     }
 }

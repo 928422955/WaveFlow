@@ -1,0 +1,15 @@
+@import './base.css';
+@import '../features/library/styles/toolbar.css';
+@import './shell.css';
+@import '../features/sources/styles/menu.css';
+@import './feedback.css';
+@import '../features/library/styles/shelves.css';
+@import './dialog.css';
+@import '../features/library/styles/details.css';
+@import '../features/sources/styles/editor.css';
+@import './controls.css';
+@import '../features/playback/styles/player.css';
+@import '../features/playback/styles/panels.css';
+@import '../features/subtitles/styles/search.css';
+@import '../features/playback/styles/compact.css';
+@import './motion.css';

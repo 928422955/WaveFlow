@@ -1,0 +1,11 @@
+.hint, .browser>.error { margin: 0 var(--gutter) }
+.drop-hint { display: flex; align-items: center; justify-content: center; gap: 16px; position: absolute; z-index: 5; inset: 18px; background: #100e0bea; border: 2px dashed var(--accent); color: var(--accent); font-size: 22px; border-radius: 22px; pointer-events: none }
+.empty { display: grid; place-items: center; position: absolute; inset: 30% 0; pointer-events: none; color: var(--muted) }
+.empty button { pointer-events: auto }
+.primary, .glass { padding: 12px 23px; border-radius: 30px; font-size: 16px; font-weight: 600 }
+.glass:hover:not(:disabled) { background: var(--glint),#ffffff18 }
+.shelf .season { font-size: 15px; font-weight: 600; padding: 5px 10px; margin-left: -10px; border-radius: 9px }
+.episode-no { color: var(--accent); margin-right: 7px; font-variant-numeric: tabular-nums }
+@keyframes fade { from { opacity: 0 } }
+@keyframes arrive { from { opacity: 0; transform: translateY(9px) } }
+dialog>form { margin-top: 20px }

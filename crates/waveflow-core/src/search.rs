@@ -7,6 +7,10 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+#[cfg(windows)]
+mod collation;
+mod pages;
+pub use pages::{DirectoryPage, DirectoryQuery};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -352,7 +356,10 @@ impl Catalog {
         }
         data.push(']');
         let tx = db.transaction().map_err(|_| "storage")?;
-        if data.len() <= 8 * 1024 * 1024 {
+        let paged = parent.starts_with("folder:")
+            && (items.len() >= 10_000 || data.len() > 8 * 1024 * 1024);
+        pages::update(&tx, id, parent, items, paged.then_some(&data))?;
+        if !paged && data.len() <= 8 * 1024 * 1024 {
             tx.execute("INSERT OR REPLACE INTO directory_snapshots (source,parent,items) VALUES (?1,?2,?3)",params![id,parent,data.as_bytes()]).map_err(|_|"storage")?;
             tx.execute("DELETE FROM directory_snapshots WHERE rowid IN (SELECT rowid FROM directory_snapshots WHERE source=?1 AND parent<>'' ORDER BY rowid DESC LIMIT -1 OFFSET 24)",[id]).map_err(|_|"storage")?;
         } else {
@@ -409,6 +416,18 @@ impl Catalog {
 
     /// 本机索引保留整剧分组信息，远端条目用 [来源, 目录, 条目数组]，不按目录重排。
     pub fn write_movie_library(&self, data: &mut Vec<u8>) -> Result<()> {
+        self.write_rows(data, false)
+    }
+
+    /// 数字只引用本次响应中先前写入的完整远端条目，不跨请求持有目录或缓存。
+    pub fn write_shared_library(&self, data: &mut Vec<u8>) -> Result<()> {
+        self.write_rows(data, true)
+    }
+
+    /// 复用已编码的字节范围核对所有字段，不用片名、编号或哈希代替相等判断。
+    fn write_rows(&self, data: &mut Vec<u8>, shared: bool) -> Result<()> {
+        let mut dictionary = HashMap::<String, (usize, Range<usize>)>::new();
+        let mut ordinal = 0;
         let db = database(self.database_path())?;
         let mut discovered = db.prepare(&MOVIE_ROWS).map_err(|_| "storage")?;
         data.push(b'[');
@@ -464,8 +483,30 @@ impl Catalog {
                     data.extend_from_slice(b",[");
                     current_parent = Some(parent.to_owned());
                 }
-                let value = row.get_ref(2).map_err(|_| "storage")?;
-                data.extend_from_slice(value.as_bytes().map_err(|_| "storage")?);
+                let value = row
+                    .get_ref(2)
+                    .map_err(|_| "storage")?
+                    .as_bytes()
+                    .map_err(|_| "storage")?;
+                if shared {
+                    let key = row
+                        .get_ref(0)
+                        .map_err(|_| "storage")?
+                        .as_str()
+                        .map_err(|_| "storage")?;
+                    if let Some((index, range)) = dictionary.get(key)
+                        && &data[range.clone()] == value
+                    {
+                        serde_json::to_writer(&mut *data, index).map_err(|_| "storage")?;
+                        continue;
+                    }
+                    dictionary.insert(
+                        key.to_owned(),
+                        (ordinal, data.len()..data.len() + value.len()),
+                    );
+                    ordinal += 1;
+                }
+                data.extend_from_slice(value);
             }
             if current_parent.is_some() {
                 data.extend_from_slice(b"]]");
@@ -568,6 +609,51 @@ mod tests {
     use rusqlite::StatementStatus;
     use std::fs;
     use std::time::Instant;
+
+    /// 相同文件键只有元数据完全一致时才复用，来源和父目录始终独立。
+    #[test]
+    fn shared_library_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(home.path().into(), "test".into()).unwrap();
+        for id in ["one", "two", "three"] {
+            catalog
+                .add(
+                    Source {
+                        id: id.into(),
+                        name: id.into(),
+                        kind: Kind::Emby,
+                        endpoint: String::new(),
+                        account: String::new(),
+                        secured: false,
+                    },
+                    String::new(),
+                )
+                .unwrap();
+            let mut item = Item {
+                key: "video:one".into(),
+                name: "海港".into(),
+                folder: false,
+                detail: "2026".into(),
+                feature: Some(Feature::default()),
+            };
+            if id == "three" {
+                item.feature.as_mut().unwrap().aliases.push("Port".into());
+            }
+            catalog
+                .remember_directory(id, &format!("folder:{id}"), &[item])
+                .unwrap();
+        }
+        let mut raw = Vec::new();
+        let mut compact = Vec::new();
+        catalog.write_movie_library(&mut raw).unwrap();
+        catalog.write_shared_library(&mut compact).unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        assert!(compact.len() < raw.len());
+        assert_eq!(rows[1][1], "folder:two");
+        assert_eq!(rows[1][2][0], 0);
+        assert_eq!(rows[2][2][0]["feature"]["aliases"][0], "Port");
+        assert_eq!(catalog.movie_library().unwrap().len(), 3);
+    }
 
     /// 同片跨目录只保留最新有效行；顺序扫描不应再为整批元数据临时排序。
     #[test]

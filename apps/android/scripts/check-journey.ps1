@@ -1,8 +1,9 @@
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^emulator-[0-9]+$')]
+    [ValidateSet('emulator-5572', 'emulator-5574')]
     [string]$Device,
-    [switch]$RecoveryOnly
+    [switch]$RecoveryOnly,
+    [switch]$MeteredOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,17 +21,27 @@ function Invoke-Device {
 
 <# AndroidJUnitRunner 即使断言失败也可能返回零退出码，必须检查实际结果。 #>
 function Invoke-Suite([string]$Suite, [int]$Count, [string[]]$Flags) {
-    $lines = Invoke-Device am instrument -w @Flags -e class "dev.waveflow.android.$Suite" $runner
+    Write-Host "Android 17: $Suite"
+    $lines = & adb -s $Device shell am instrument -w @Flags -e class "dev.waveflow.android.$Suite" $runner
+    $status = $LASTEXITCODE
     $report = $lines -join [Environment]::NewLine
-    if ($report -notmatch "OK \($Count tests?\)") {
+    if ($status -ne 0 -or $report -notmatch "OK \($Count tests?\)") {
         $details = $lines | Where-Object { $_ -match '(Exception|Error):|at dev\.waveflow\.android\..*Test\.kt:' } |
             Select-Object -First 4
-        throw "$Suite failed: $($details -join ' ')$([Environment]::NewLine)$report"
+        throw "$Suite failed (adb exit $status): $($details -join ' ')$([Environment]::NewLine)$report"
     }
 }
 
-if ((Invoke-Device getprop ro.kernel.qemu) -ne '1' -or (Invoke-Device getprop ro.build.version.sdk) -ne '37') {
+$expected = if ($Device -eq 'emulator-5574') { 'WaveFlow_Series_37' } else { 'WaveFlow_API37' }
+$name = adb -s $Device emu avd name | Select-Object -First 1
+if (!$name -or $name.Trim() -ne $expected -or (Invoke-Device getprop ro.kernel.qemu) -ne '1' -or
+    (Invoke-Device getprop ro.build.version.sdk) -ne '37' -or (Invoke-Device getprop sys.boot_completed) -ne '1') {
     throw 'Requires the dedicated Android 17 (API 37) emulator.'
+}
+foreach ($service in 'activity', 'package', 'settings', 'connectivity') {
+    if ((Invoke-Device service check $service) -ne "Service ${service}: found") {
+        throw "Emulator service unavailable: $service"
+    }
 }
 if ((Invoke-Device settings get global airplane_mode_on) -ne '0' -or
     (Invoke-Device settings get global wifi_on) -ne '1' -or
@@ -61,23 +72,50 @@ function Test-ProcessRecovery {
     Invoke-Suite 'RecoveryTest#recoverSyncedFileOnly' 1 @()
 }
 
+<# 只临时调整专用模拟器的默认 Wi-Fi，测试进程被中止时由宿主机兜底恢复。 #>
+function Test-MeteredWifi {
+    $before = @(Invoke-Device cmd netpolicy list wifi-networks)
+    if (!$before.Count -or ($before | Where-Object { $_ -ne 'AndroidWifi;none' })) {
+        throw 'Requires the default AndroidWifi network without a metering override.'
+    }
+    try {
+        Invoke-Suite 'RecoveryTest#pauseMeteredWifi' 1 @('-e','meteredWifi','true')
+    } finally {
+        if ((Invoke-Device cmd netpolicy list wifi-networks) -contains 'AndroidWifi;true') {
+            Invoke-Device cmd netpolicy set metered-network AndroidWifi undefined
+        }
+        $after = @(Invoke-Device cmd netpolicy list wifi-networks)
+        if (($after -join ',') -ne ($before -join ',')) {
+            throw 'AndroidWifi metering settings were not restored.'
+        }
+    }
+}
+
+if ($MeteredOnly) {
+    Test-MeteredWifi
+    return
+}
 Test-ProcessRecovery
 if ($RecoveryOnly) {
     return
 }
 Invoke-Device test -s /sdcard/Download/WaveFlow-fixture.mp4
+Test-MeteredWifi
+$failure = $null
+$restoreFailures = @()
 try {
     Invoke-Suite 'PreviewUpdateTest' 4 @()
     Invoke-Suite 'ProviderTest' 4 @()
-    Invoke-Suite 'WatchSyncTest' 2 @('-e','isolated','true')
+    Invoke-Suite 'WatchSyncTest' 3 @('-e','isolated','true','-e','reconnect','true')
     Invoke-Suite 'LibraryPlaybackTest' 6 @()
-    Invoke-Suite 'PlaybackEndTest' 1 @('-e','isolated','true')
+    Invoke-Suite 'PlaybackEndTest' 2 @('-e','isolated','true')
     Invoke-Suite 'PlaybackSessionTest' 1 @('-e','isolated','true')
     Invoke-Suite 'PlayerLayoutTest#gestureShortcuts' 1 @('-e','isolated','true')
-    Invoke-Suite 'HomeCacheTest' 2 @()
-    Invoke-Suite 'SubtitleSearchTest' 6 @('-e','fixture','true')
+    Invoke-Suite 'PlayerLayoutTest#rateMenu' 1 @('-e','isolated','true')
+    Invoke-Suite 'HomeCacheTest' 3 @()
+    Invoke-Suite 'SubtitleSearchTest' 8 @('-e','fixture','true')
     Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
-    Invoke-Suite 'StreamRecoveryTest' 2 @('-e','fixture','true','-e','isolated','true')
+    Invoke-Suite 'StreamRecoveryTest' 5 @('-e','fixture','true','-e','isolated','true')
     adb -s $Device shell test -s /sdcard/Download/WaveFlow-Letterbox.mkv
     if ($LASTEXITCODE -eq 0) {
         Invoke-Suite 'PlayerLayoutTest#playbackTools' 1 @('-e','isolated','true')
@@ -92,9 +130,25 @@ try {
     if ($LASTEXITCODE -eq 0) {
         Invoke-Suite 'PlaybackTracksTest' 1 @('-e','tracks','true')
     }
+} catch {
+    $failure = $_
 } finally {
-    Invoke-Device cmd connectivity airplane-mode disable
-    Invoke-Device svc wifi enable
-    Invoke-Device input keyevent KEYCODE_WAKEUP
-    Invoke-Device wm dismiss-keyguard
+    foreach ($action in @(
+        { Invoke-Device cmd connectivity airplane-mode disable }
+        { Invoke-Device svc wifi enable }
+        { Invoke-Device input keyevent KEYCODE_WAKEUP }
+        { Invoke-Device wm dismiss-keyguard }
+    )) {
+        try {
+            & $action
+        } catch {
+            $restoreFailures += $_.Exception.Message
+        }
+    }
+}
+if ($restoreFailures.Count) {
+    throw "$failure$([Environment]::NewLine)Emulator cleanup failed: $($restoreFailures -join '; ')"
+}
+if ($failure) {
+    throw $failure
 }

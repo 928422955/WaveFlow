@@ -4,7 +4,6 @@ import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.Network
 import android.net.NetworkCapabilities
-import dev.waveflow.offline.Connection
 import dev.waveflow.offline.canDownload
 import java.io.Closeable
 import java.io.IOException
@@ -21,6 +20,14 @@ import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+
+/** 系统未明确声明免费时，不把非蜂窝网络推断为可下载网络。 */
+internal fun NetworkCapabilities.allowsDownload(): Boolean = canDownload(
+    wifi = hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+    unmetered = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+    cellular = hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+    offline = false,
+)
 
 private const val LOCAL_MEDIA_HOST = "media.waveflow.invalid"
 
@@ -111,7 +118,7 @@ internal class WifiSession(
 internal class WifiTransfer(private val app: WaveFlowApp) {
     private val manager = app.getSystemService(ConnectivityManager::class.java)
 
-    /** 普通目录、图片和字幕使用当前网络，离线模式不允许请求。 */
+    /** 目录、图片和手动搜索使用当前网络；原片和字幕文件另行检查下载条件。 */
     fun currentNetwork(): Network {
         if (app.offline) {
             throw DownloadError(R.string.network_changed)
@@ -119,20 +126,28 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
         return manager.activeNetwork ?: throw DownloadError(R.string.network_changed)
     }
 
-    /** 大文件需绑定用户确认时的蜂窝网络，热点和普通 Wi-Fi 均不按计费标志拦截。 */
-    fun downloadNetwork(approved: Network? = null): Network {
+    /** 确认只对本次播放的蜂窝网络有效，不授予下载权限。 */
+    fun streamNetwork(approved: Network? = null): Network {
         val network = currentNetwork()
         val caps = manager.getNetworkCapabilities(network) ?: throw DownloadError(R.string.network_changed)
-        val connection = if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-            Connection.CELLULAR
-        } else {
-            Connection.NON_CELLULAR
-        }
-        if (!canDownload(connection, app.offline, approved == network)) {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && network != approved) {
             throw DownloadError(R.string.network_changed)
         }
         return network
     }
+
+    /** 入队和实际传输前都核对默认网络及计费状态。 */
+    fun downloadNetwork(): Network {
+        val network = currentNetwork()
+        if (manager.getNetworkCapabilities(network)?.allowsDownload() != true) {
+            throw DownloadError(R.string.download_wifi)
+        }
+        return network
+    }
+
+    /** 下载期间计费标志即使在同一网络内发生变化也要中止。 */
+    suspend fun <Result> withDownload(network: Network, block: suspend (WifiSession) -> Result): Result =
+        boundClient(network, R.string.network_changed, { it.allowsDownload() }, block)
 
     /** 只有下载原片时才需要在主请求前附带字幕。 */
     suspend fun <Result> execute(

@@ -59,6 +59,8 @@ internal class TransferSlot(private val app: WaveFlowApp, val network: Network) 
         )
         if (Build.VERSION.SDK_INT >= 34) {
             val required = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
@@ -72,7 +74,7 @@ internal class TransferSlot(private val app: WaveFlowApp, val network: Network) 
             }
         } else {
             val request = OneTimeWorkRequestBuilder<TransferWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
                 .setInputData(workDataOf(SLOT to id))
                 .build()
             worker = request.id

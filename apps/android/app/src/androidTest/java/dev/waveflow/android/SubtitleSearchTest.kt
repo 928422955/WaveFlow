@@ -1,9 +1,13 @@
 package dev.waveflow.android
 
+import android.graphics.Bitmap
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.view.PixelCopy
 import android.view.SurfaceView
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
@@ -16,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -29,7 +34,10 @@ import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -116,6 +124,80 @@ class SubtitleSearchTest {
         screen.onNodeWithText("Sample.S02E03.BluRay").assertDoesNotExist()
         assertEquals(listOf("Sample S02E03"), terms)
         assertEquals(listOf(simple, simple), choices)
+    }
+
+    /** 先显示已知时长结果，预检只按内容地址剔除坏副本，保留零时长的同名项。 */
+    @Test
+    fun inspectMissingDuration() {
+        val damaged = english.copy(seconds = 0)
+        val valid = damaged.copy(url = "https://example.invalid/3".toHttpUrl())
+        val ready = CompletableDeferred<Unit>()
+        lateinit var session: SubtitleSession
+        screen.runOnUiThread {
+            screen.activity.setContent {
+                val scope = rememberCoroutineScope()
+                session = remember {
+                    SubtitleSession("Sample", scope, lookup = { listOf(damaged, valid, simple) },
+                        fetchSample = { error("Unexpected download") }, inspect = { batch ->
+                            assertTrue(simple !in batch)
+                            ready.await()
+                            setOf(damaged.url)
+                        }, apply = {})
+                }
+                SubtitlePicker(session) { Text("Local") }
+            }
+        }
+        screen.onNodeWithTag("subtitle-action").performClick()
+        screen.onNodeWithText("Sample.S02E03.WEB").assertIsDisplayed()
+        screen.runOnIdle {
+            assertTrue(session.checking)
+            assertEquals(listOf(simple), session.results)
+        }
+        ready.complete(Unit)
+        screen.waitUntil(3000) { !session.checking }
+        assertEquals(listOf(simple, valid), session.results)
+        screen.runOnIdle { session.search(refresh = true) }
+        screen.waitUntil(3000) { !session.checking && session.pending == null }
+        assertEquals(listOf(simple, valid), session.results)
+    }
+
+    /** 预览与应用都剔除无效正文；清理失效的语言筛选，网络错误仍允许重试。 */
+    @Test
+    fun discardOnlyInvalidContent() {
+        lateinit var session: SubtitleSession
+        var notices = 0
+        var retry = true
+        screen.runOnUiThread {
+            screen.activity.setContent {
+                val scope = rememberCoroutineScope()
+                session = remember {
+                    SubtitleSession("Sample", scope, lookup = { listOf(simple, english) },
+                        fetchSample = { match ->
+                            if (match == simple && retry) { throw IOException() }
+                            throw InvalidSubtitle()
+                        }, onInvalid = { notices++ }, apply = { match -> previewBytes(match) })
+                }
+                SubtitlePicker(session) { Text("Local") }
+            }
+        }
+        screen.onNodeWithTag("subtitle-action").performClick()
+        screen.runOnIdle { session.filterBy(english.languageLabel()); session.openPreview(english) }
+        screen.waitUntil(3000) { session.preview == null }
+        screen.runOnIdle {
+            assertEquals(null, session.filter)
+            assertEquals(listOf(simple), session.results)
+            session.select(simple)
+        }
+        screen.onNodeWithText(screen.activity.getString(R.string.retry)).assertIsDisplayed()
+        screen.runOnIdle {
+            retry = false
+            session.select(simple)
+        }
+        screen.onNodeWithText(screen.activity.getString(R.string.caption_no_match)).assertIsDisplayed()
+        assertEquals(2, notices)
+        screen.runOnIdle { session.search(refresh = true) }
+        screen.waitUntil(3000) { session.pending == null }
+        assertTrue(session.results?.isEmpty() == true)
     }
 
     /** 编辑与取消不触发搜索，迟到的查询不能覆盖键盘提交的新结果。 */
@@ -229,6 +311,7 @@ class SubtitleSearchTest {
     fun selectRealCaption() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         assumeTrue(InstrumentationRegistry.getArguments().getString("fixture") == "true")
+        val publicLookup = InstrumentationRegistry.getArguments().getString("publicCaption") == "true"
         val activity = screen.activity
         val app = activity.application as WaveFlowApp
         val clip = File(app.cacheDir, "sample-" + UUID.randomUUID() + ".mp4")
@@ -237,14 +320,19 @@ class SubtitleSearchTest {
         ParcelFileDescriptor.AutoCloseInputStream(input).use { stream ->
             clip.outputStream().use { output -> stream.copyTo(output) }
         }
+        val surface = screen.runOnUiThread { SurfaceView(activity) }
         val player = screen.runOnUiThread {
             LocalPlayer(activity, uri, ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY), emptyList())
         }
         try {
             screen.runOnUiThread {
                 activity.setContent {
-                    AndroidView(factory = { context -> SurfaceView(context).apply { holder.addCallback(player) } },
+                    AndroidView(factory = { surface.apply { holder.addCallback(player) } },
                         modifier = Modifier.fillMaxSize())
+                    if (publicLookup) {
+                        val session = rememberSubtitleSession(player, "Metropolis 1927", null) {}
+                        Column(Modifier.padding(24.dp)) { SubtitlePicker(session) {} }
+                    }
                 }
             }
             screen.waitUntil(12_000) { player.ready }
@@ -263,24 +351,79 @@ class SubtitleSearchTest {
                 player.toggle()
                 assertTrue(!player.paused)
             }
-            val data = "1\n00:00:00,000 --> 00:00:50,000\nSample\n".toByteArray()
-            val file = app.library.captions.store(uri, "srt", data)
             screen.runOnIdle {
-                assertTrue(player.applyCaption(file, "Sample caption"))
+                player.pause()
+                player.seek(5)
+            }
+            screen.waitUntil(5000) { player.paused && player.displaySeconds == 5 && player.seconds == 5 }
+            var baseline = videoPixels(surface)
+            screen.waitUntil(5000) {
+                val current = videoPixels(surface)
+                val difference = changedPixels(baseline, current)
+                baseline = current
+                difference < 20
+            }
+            val data = "1\n00:00:00,000 --> 00:00:50,000\n字幕测试 · Sample\n".toByteArray()
+            runBlocking { app.library.captions.install(player, data, "Sample caption") }
+            screen.runOnIdle {
                 assertEquals("Sample caption", player.subtitles.single { it.selected }.name)
+            }
+            screen.waitUntil(5000) { changedPixels(baseline, videoPixels(surface)) > 60 }
+            screen.runOnIdle {
                 player.adjustSubtitles(offset = 2)
                 assertEquals(2, player.subtitleOffset)
             }
-            val next = app.library.captions.store(uri, "srt", data)
+            val vtt = "WEBVTT\n\n00:00.000 --> 00:50.000\n另一条字幕 · Second\n"
+            runBlocking {
+                app.library.captions.install(player, normalized(vtt.toByteArray(Charsets.UTF_16)), "Second caption")
+                app.library.captions.install(player, data, "Late result", automatic = true)
+                assertTrue(runCatching {
+                    app.library.captions.install(player, "<html>error".toByteArray(), "Invalid")
+                }.exceptionOrNull() is IOException)
+            }
+            val next = app.library.captions.files(uri).single()
+            assertEquals("vtt", next.extension)
+            app.library.captions.remove(requireNotNull(next.parentFile).name, keepSelection = true)
+            assertEquals(vtt, next.readText())
+            val rejected = File.createTempFile("rejected", ".srt", app.cacheDir)
+            try {
+                rejected.writeBytes(data)
+                screen.runOnIdle {
+                    assertTrue(!player.applyCaption(rejected, app.cacheDir, "Rejected", automatic = false))
+                    assertEquals(next, player.activeCaption)
+                }
+            } finally {
+                rejected.delete()
+            }
             screen.runOnIdle {
-                assertTrue(player.applyCaption(next, "Second caption"))
                 assertEquals(0, player.subtitleOffset)
                 assertEquals("Second caption", player.subtitles.single().name)
                 assertTrue(player.subtitles.single().selected)
+            }
+            screen.waitUntil(5000) { changedPixels(baseline, videoPixels(surface)) > 60 }
+            val withCaption = videoPixels(surface)
+            screen.runOnIdle {
                 player.toggleSubtitles()
                 assertTrue(!player.subtitlesEnabled)
+            }
+            screen.waitUntil(5000) { changedPixels(withCaption, videoPixels(surface)) > 60 }
+            val hidden = videoPixels(surface)
+            screen.runOnIdle {
                 player.toggleSubtitles()
                 assertEquals("Second caption", player.subtitles.single { it.selected }.name)
+            }
+            screen.waitUntil(5000) { changedPixels(hidden, videoPixels(surface)) > 60 }
+            if (publicLookup) {
+                screen.onNodeWithTag("subtitle-action").performClick()
+                val use = screen.onAllNodesWithText(activity.getString(R.string.caption_use))
+                screen.waitUntil(20_000) { use.fetchSemanticsNodes().isNotEmpty() }
+                use[0].performClick()
+                screen.waitUntil(20_000) {
+                    player.subtitles.singleOrNull { it.selected }?.name?.let { it != "Second caption" } == true
+                }
+                val selected = app.library.captions.files(uri).single()
+                assertEquals(selected, player.activeCaption)
+                assertTrue(captionLines(selected.readText(), 1).isNotEmpty())
             }
         } finally {
             screen.runOnUiThread { player.close() }
@@ -288,4 +431,21 @@ class SubtitleSearchTest {
             clip.delete()
         }
     }
+
+    /** 仅采样测试视频的独立输出表面，不把 Compose 的选中状态或提示算成字幕。 */
+    private fun videoPixels(surface: SurfaceView): IntArray {
+        val frame = Bitmap.createBitmap(320, 240, Bitmap.Config.ARGB_8888)
+        val ready = CountDownLatch(1)
+        var status = PixelCopy.ERROR_UNKNOWN
+        PixelCopy.request(surface, frame, { result -> status = result; ready.countDown() }, Handler(Looper.getMainLooper()))
+        check(ready.await(2, TimeUnit.SECONDS) && status == PixelCopy.SUCCESS) { "Video surface unavailable: $status" }
+        val pixels = IntArray(320 * 240)
+        frame.getPixels(pixels, 0, 320, 0, 0, 320, 240)
+        frame.recycle()
+        return pixels
+    }
+
+    /** 同一暂停帧的亮度明显变化才计入，避免微小的色彩抖动干扰。 */
+    private fun changedPixels(before: IntArray, after: IntArray): Int =
+        before.indices.count { kotlin.math.abs((before[it] and 255) - (after[it] and 255)) > 45 }
 }

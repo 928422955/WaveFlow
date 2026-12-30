@@ -1,0 +1,31 @@
+.library { height: 100vh; display: flex; position: relative; background: var(--canvas); --gutter: clamp(23px,3.1vw,50px); --orange: #ff9d31 }
+.browser { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative }
+.topbar { padding: 8px 16px 8px 20px; min-height: 36px; position: relative; z-index: 3 }
+.topbar strong { font-size: 15px; letter-spacing: -.01em; font-weight: 600 }
+.topbar svg { stroke-width: 1.75; width: 17px; height: 17px }
+.travel,.tools { gap: 0 }
+.travel { margin-left: -10px }
+.tools,.travel button,.glass { border-radius: 22px; box-shadow: var(--rim),0 3px 8px #0002; background: var(--glint),#ffffff09 }
+.tools button,.tools summary,.travel button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; cursor: pointer }
+.tools button,.tools summary { background: transparent }
+.tools>button,.tools summary { width: 44px; border-radius: 20px }
+.tools>button:hover:not(:disabled),.tools summary:hover,.tools details[open]>summary,.travel button:hover:not(:disabled) { background-color: #ffffff15 }
+.travel button+button { margin-left: 5px }
+.sort-menu { position: relative }
+.sort-menu .popover { right: -38px; width: 184px }
+.sort-menu .popover button { display: flex; padding-inline: 12px; justify-content: space-between; border-radius: 8px }
+.sort-menu .film-order { width: min(330px,70vw); display: flex; flex-direction: column }
+.film-rows { overflow-y: auto; font-size: 14px; padding-left: 12px }
+.film-rows .row { gap: 2px }
+.sort-menu .film-rows button { width: 32px; padding: 7px; flex-shrink: 0 }
+.film-rows button[aria-disabled=true] { opacity: .3; cursor: default }
+.film-rows svg { rotate: 90deg }
+@media (prefers-reduced-motion: no-preference) {
+  .film-move { transition: transform .2s var(--ease) }
+}
+.poster-sizing { display: flex; padding: 3px; border-radius: 18px; background: #0003; box-shadow: inset 0 0 0 1px var(--line) }
+.poster-sizing button { width: 34px; height: 30px; padding: 0; background: transparent; color: var(--muted); border-radius: 15px }
+.poster-sizing button[aria-pressed=false]:hover { background: #ffffff0e }
+.poster-sizing [aria-pressed=true] { background: #ffffff1a; color: var(--accent); box-shadow: var(--rim) }
+.poster-sizing span { display: grid; gap: 2px; width: 14px; height: 14px }
+.poster-sizing i { background: currentColor; border-radius: 1px }

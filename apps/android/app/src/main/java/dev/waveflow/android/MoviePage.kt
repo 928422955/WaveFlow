@@ -1,5 +1,7 @@
 package dev.waveflow.android
 
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.border
 import android.text.format.Formatter
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
@@ -17,11 +19,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -88,20 +89,24 @@ internal fun MoviePage(
     var heroHeight by remember { mutableIntStateOf(Int.MAX_VALUE) }
     var barHeight by remember { mutableIntStateOf(0) }
     val collapsed by remember(scroll) { derivedStateOf { scroll.value >= heroHeight - barHeight } }
-    Box(modifier.fillMaxSize().drawBehind {
-        drawRect(Brush.verticalGradient(listOf(tone?.value ?: Ink, Ink)))
-    }.navigationBarsPadding()) {
+    Box(modifier.fillMaxSize().background(Ink).navigationBarsPadding()) {
         Column(Modifier.fillMaxSize().testTag("movie-detail").frostedTop(glassHeight) {
             1f - (heroHeight - barHeight - scroll.value) / fadeDistance
-        }.verticalScroll(scroll).padding(bottom = 32.dp)) {
-            val size = if (hasArt) { Modifier.heightIn(max = 420.dp).aspectRatio(1.18f) } else { Modifier.height(218.dp) }
+        }.verticalScroll(scroll).drawBehind {
+            val start = heroHeight.toFloat()
+            if (start < size.height) {
+                drawRect(Brush.verticalGradient(listOf(tone?.value ?: Ink, Ink), startY = start,
+                    endY = minOf(size.height, start + 460.dp.toPx())))
+            }
+        }.padding(bottom = 32.dp)) {
+            val size = if (hasArt) { Modifier.heroFrame(detail = true) } else { Modifier.height(218.dp) }
             Box(Modifier.fillMaxWidth().then(size).onSizeChanged { heroHeight = it.height }.clipToBounds().background(Panel)) {
                 artwork(Modifier.matchParentSize().posterBounds().graphicsLayer { translationY = scroll.value * 0.24f })
                 Box(Modifier.matchParentSize().drawBehind {
                     val tint = tone?.value ?: Ink
                     drawRect(Brush.verticalGradient(
                         0f to Color.Black.copy(alpha = 0.46f), 0.32f to Color.Transparent,
-                        0.58f to tint.copy(alpha = 0.18f), 0.88f to tint.copy(alpha = 0.86f), 1f to tint,
+                        0.52f to tint.copy(alpha = 0.16f), 0.82f to tint.copy(alpha = 0.76f), 1f to tint,
                     ))
                 })
                 val heading = Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 10.dp)
@@ -147,6 +152,7 @@ internal fun MoviePage(
                 }
                 notice()
                 if (overview.isNotBlank()) {
+                    SheetDivider()
                     MovieSynopsis(overview)
                 }
             }
@@ -176,7 +182,7 @@ private fun MovieSynopsis(overview: String) {
     var overflow by remember(overview) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(top = 6.dp).animateContentSize()
         .clickable(enabled = overflow || expanded) { expanded = !expanded }) {
-        Text(overview, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp, lineHeight = 20.sp,
+        Text(overview, color = Color.White.copy(alpha = 0.82f), fontSize = 14.sp, lineHeight = 22.sp,
             maxLines = if (expanded) { Int.MAX_VALUE } else { 3 }, overflow = TextOverflow.Ellipsis,
             onTextLayout = { if (!expanded) { overflow = it.hasVisualOverflow } })
         if (overflow || expanded) {
@@ -188,7 +194,7 @@ private fun MovieSynopsis(overview: String) {
 
 /** 电影按小时与分钟展示，短片与剩余时长沿用分钟单位。 */
 @Composable
-private fun movieTime(seconds: Int): String {
+internal fun movieTime(seconds: Int): String {
     val minutes = (seconds + 59) / 60
     if (minutes < 60) {
         return stringResource(R.string.series_minutes, minutes)
@@ -199,8 +205,13 @@ private fun movieTime(seconds: Int): String {
 /** 次要操作与主播放按钮等高，禁用时保留原有位置。 */
 @Composable
 internal fun MovieAction(@DrawableRes icon: Int, @StringRes label: Int, enabled: Boolean = true, click: () -> Unit) {
-    IconButton(onClick = click, enabled = enabled, modifier = Modifier.size(48.dp).background(Panel, CircleShape)) {
-        Icon(painterResource(icon), stringResource(label), Modifier.size(23.dp), if (enabled) { Color.White } else { Muted })
+    IconButton(onClick = click, enabled = enabled, modifier = Modifier.size(48.dp).background(Color.White.copy(alpha = 0.08f), CircleShape)
+        .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)) {
+        Icon(painterResource(icon), stringResource(label), Modifier.size(21.dp), when {
+            !enabled -> Muted
+            icon == R.drawable.ic_starred -> Orange
+            else -> Color.White
+        })
     }
 }
 
@@ -226,7 +237,41 @@ internal fun MovieFacts(
     if (rows.isEmpty() && checkSize == null) {
         return
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).testTag("movie-facts")) {
-        MediaFacts(rows, checkSize = checkSize, checking = checking)
+    val title = stringResource(R.string.media_info)
+    val preview = listOf(R.string.resolution, R.string.video_codec, R.string.dynamic_range,
+        R.string.file_format, R.string.frame_rate, R.string.video_format).mapNotNull { label ->
+        rows.firstOrNull { it.first == label && it.second.length <= 18 }
+    }.take(3)
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    HorizontalDivider(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp), color = PanelLine)
+    Column(Modifier.fillMaxWidth().testTag("movie-facts").clickable { expanded = true }.padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            rows.firstOrNull { it.first == R.string.file_size }?.let { (_, value) ->
+                Text(value, color = Muted, fontSize = 12.sp)
+            }
+            Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(16.dp), Muted)
+        }
+        if (preview.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                for ((index, field) in preview.withIndex()) {
+                    if (index > 0) {
+                        VerticalDivider(Modifier.height(26.dp), color = PanelLine)
+                    }
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(field.second, color = Color.White, fontSize = 13.sp, lineHeight = 19.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(field.first), color = Muted, fontSize = 11.sp, lineHeight = 17.sp)
+                    }
+                }
+            }
+        }
+    }
+    if (expanded) {
+        WaveModalSheet(title, dismiss = { expanded = false }) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 10.dp)) {
+                MediaFacts(rows, compact = true, checkSize = checkSize, checking = checking)
+            }
+        }
     }
 }

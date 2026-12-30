@@ -137,9 +137,10 @@ internal fun ShelfFrame(
     val status = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val chips = if (filters == null) { 0.dp } else { 50.dp + 20.dp * (density.fontScale - 1f).coerceAtLeast(0f) }
     val compact = status + 52.dp
-    val travel = 40.dp
-    val distance = with(density) { (travel + chips).toPx() }
-    val scroll = remember(compact, distance) { ShelfScroll(compact + travel + chips, distance) }
+    val brand = title == R.string.brand_name && filters == null
+    val travel = if (brand) { 8.dp } else { 40.dp }
+    val distance = with(density) { if (brand) { 112.dp.toPx() } else { (travel + chips).toPx() } }
+    val scroll = remember(compact, distance, chips, travel) { ShelfScroll(compact + travel + chips, distance) }
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().frostedTop(compact) { scroll.fraction }) {
             content(scroll)
@@ -154,13 +155,13 @@ internal fun ShelfFrame(
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).graphicsLayer {
                     transformOrigin = TransformOrigin(0f, 0.5f)
-                    scaleX = 1f - 0.3f * scroll.fraction
+                    scaleX = 1f - (if (brand) { 0.12f } else { 0.3f }) * scroll.fraction
                     scaleY = scaleX
                 }.testTag("shelf-title"), verticalAlignment = Alignment.CenterVertically) {
-                    if (title == R.string.brand_name) {
-                        Icon(painterResource(R.drawable.wave_mark), null, Modifier.padding(end = 7.dp).size(29.dp), Orange)
+                    if (brand) {
+                        Icon(painterResource(R.drawable.wave_mark), null, Modifier.padding(end = 5.dp).size(23.dp), Orange)
                     }
-                    Text(stringResource(title), color = Color.White, fontSize = 29.sp, letterSpacing = (-0.8).sp,
+                    Text(stringResource(title), color = Color.White, fontSize = if (brand) { 20.sp } else { 26.sp }, letterSpacing = (-0.8).sp,
                         fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 actions()

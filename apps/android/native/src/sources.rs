@@ -75,6 +75,11 @@ pub(super) async fn home_items(
     }
     let user = identifier(&source.account)?;
     let resume = section == "Resume";
+    let fields = if resume {
+        "Overview,Genres,UserData,DateCreated,ProviderIds,MediaSources"
+    } else {
+        "Overview,Genres,UserData,DateCreated,ProviderIds"
+    };
     let route = match (&source.kind, resume) {
         (Kind::Jellyfin, true) => format!("UserItems/Resume?UserId={user}"),
         (Kind::Jellyfin, false) => format!("Items?UserId={user}"),
@@ -86,7 +91,7 @@ pub(super) async fn home_items(
         .timeout(Duration::from_secs(5))
         .query(&[
             ("EnableUserData", "true"),
-            ("Fields", "Overview,Genres,UserData,DateCreated,ProviderIds"),
+            ("Fields", fields),
             ("Limit", "48"),
         ]);
     let request = if resume {
@@ -284,14 +289,17 @@ fn home_item(item: &Value, section: &str) -> Option<super::HomeItem> {
         if remote.finished || remote.duration <= 0.0 {
             return 0;
         }
-        (100.0 * remote.position as f64 / remote.duration).clamp(0.0, 100.0) as i32
+        if remote.position == 0 {
+            return 0;
+        }
+        (100.0 * remote.position as f64 / remote.duration).clamp(1.0, 100.0) as i32
     });
     if resume
-        && (item["UserData"]["Played"] == true
-            || item["UserData"]["PlaybackPositionTicks"]
-                .as_u64()
-                .unwrap_or(0)
-                == 0)
+        && !feature.remote.as_ref().is_some_and(|remote| {
+            !remote.finished
+                && remote.position > 0
+                && (remote.duration <= 0.0 || (remote.position as f64) < remote.duration)
+        })
     {
         return None;
     }
@@ -301,7 +309,17 @@ fn home_item(item: &Value, section: &str) -> Option<super::HomeItem> {
     );
     let title = required(&item["Name"]).ok()?;
     let name = match item["SeriesName"].as_str() {
-        Some(show) if kind == "Episode" => format!("{show} · {title}"),
+        Some(show) if kind == "Episode" && !show.trim().is_empty() => {
+            match (
+                item["ParentIndexNumber"].as_u64(),
+                item["IndexNumber"].as_u64(),
+            ) {
+                (Some(season), Some(number)) => {
+                    format!("{show} · S{season:02}E{number:02} · {title}")
+                }
+                _ => format!("{show} · {title}"),
+            }
+        }
         _ => title.to_owned(),
     };
     let folder = kind == "Series";
@@ -704,6 +722,30 @@ pub(super) fn episode_media(body: &Value) -> Vec<super::EpisodeMedia> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    /// 续播必须定位到具体集和原片，过滤整剧、完播和无法归属的多版本断点。
+    #[test]
+    fn episode_resume_identity() {
+        let mut item = serde_json::json!({
+            "Id":"third", "Type":"Episode", "Name":"Chapter", "SeriesName":"Dark",
+            "ParentIndexNumber":3, "IndexNumber":3, "RunTimeTicks":36000000000_u64,
+            "MediaSources":[{"Id":"main"}], "UserData":{"PlaybackPositionTicks":180000000}
+        });
+        let episode = home_item(&item, "Resume").unwrap();
+        assert_eq!(episode.entry.key, "video:third");
+        assert_eq!(episode.entry.name, "Dark · S03E03 · Chapter");
+        assert_eq!(episode.entry.position, 18);
+        assert_eq!(episode.entry.version.as_deref(), Some("main"));
+        assert_eq!(episode.progress, 1);
+        item["Type"] = serde_json::json!("Series");
+        assert!(home_item(&item, "Resume").is_none());
+        item["Type"] = serde_json::json!("Episode");
+        item["UserData"]["Played"] = serde_json::json!(true);
+        assert!(home_item(&item, "Resume").is_none());
+        item["UserData"]["Played"] = serde_json::json!(false);
+        item["MediaSources"] = serde_json::json!([{"Id":"main"},{"Id":"other"}]);
+        assert!(home_item(&item, "Resume").is_none());
+    }
 
     /// 只接受合法字标标签，文件位置与其他资源类型不参与匹配。
     #[test]

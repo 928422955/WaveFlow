@@ -1,0 +1,31 @@
+.source-dock { margin: 8px 12px 12px; padding-top: 10px; border-top: 1px solid var(--line); gap: 3px }
+.source-dock>button { padding: 9px; background: transparent; color: #d4d4da }
+.source-dock>button:hover { background: #ffffff0d; color: white }
+.source-dock>button svg { stroke-width: 1.7 }
+.compact .source-dock { flex-direction: column }
+.compact .source-menu { flex: none }
+.compact .offline-chip { margin: 0 12px; font-size: 0; gap: 2px; padding-inline: 6px }
+.compact .offline-chip strong { font-size: 0 }
+.compact .source-menu .popover { bottom: 0; left: 44px }
+.source-menu { position: relative; flex: 1; min-width: 0 }
+.source-menu summary { display: flex; align-items: center; gap: 8px; padding: 9px; border-radius: 8px; cursor: pointer; overflow: hidden; white-space: nowrap }
+.source-menu summary:hover,.source-menu[open] summary { background: #ffffff0d }
+.source-menu summary svg:first-child { color: var(--orange) }
+.source-menu summary svg:last-child { margin-left: auto; width: 14px; color: var(--muted) }
+.source-menu .popover { bottom: 44px; left: 0; top: auto; background: #26262b; box-shadow: var(--rim),0 12px 28px #0004 }
+.source-menu .auth-choice { padding: 8px 11px; font-size: 14px; cursor: pointer }
+.popover { position: absolute; top: 40px; right: -28px; width: 246px; max-height: 62vh; overflow: auto; background: var(--menu); padding: 7px; border-radius: 16px; box-shadow: var(--lift); animation: arrive .17s var(--ease) }
+.popover button { justify-content: flex-start; text-align: left; width: 100%; background: transparent; gap: 10px; padding: 8px 11px; font-size: 14px; transition-property: color,scale }
+.popover>button:hover:not(:disabled) { background: #ffffff13 }
+.popover .choice-trigger svg:last-child { margin-left: auto }
+.source-entry { display: grid; grid-template-columns: minmax(0,1fr) 36px; border-radius: 9px }
+.source-entry button:hover:not(:disabled) { background: transparent }
+.source-entry:has([aria-current]) { background: var(--tint) }
+.source-entry [aria-current] { color: var(--accent) }
+.source-entry:hover button:first-child:not([aria-current]) { color: white }
+.source-entry .remove-source { padding: 0; justify-content: center; color: #ffffff75 }
+.source-entry .remove-source:is(:hover,:focus-visible) { color: #ff9f99 }
+#remove-title { overflow-wrap: anywhere }
+.popover svg { width: 17px; height: 17px; stroke-width: 1.65 }
+.popover small { display: block; margin: 4px 12px 8px }
+.popover hr { border: 0; border-top: 1px solid #ffffff14 }

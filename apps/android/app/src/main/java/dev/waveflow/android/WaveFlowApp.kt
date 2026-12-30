@@ -25,23 +25,24 @@ class WaveFlowApp : Application(), Configuration.Provider {
     private var screens = 0
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val network by lazy { mutableStateOf(connectivity.activeNetwork) }
-    internal val offline get() = network.value == null
+    internal val defaultNetwork get() = network.value
+    internal val offline get() = defaultNetwork == null
     internal val visible get() = screens > 0
     private val monitor = object : ConnectivityManager.NetworkCallback() {
-        /** 恢复网络后重新拉取片架，不恢复传输或播放。 */
+        /** 默认网络回调按顺序交付，不在切换中同步回查可能仍指向上一条网络的系统快照。 */
         override fun onAvailable(available: Network) {
             scope.launch {
-                if (network.value != available && connectivity.activeNetwork == available) {
+                if (visible && network.value != available) {
                     network.value = available
                     source.refreshHome(true)
                 }
             }
         }
 
-        /** 只有系统确实没有可用网络时才回落到本机内容。 */
+        /** 立即撤销丢失的默认网络，忽略已被新连接替代的旧回调。 */
         override fun onLost(lost: Network) {
             scope.launch {
-                if (network.value == lost && connectivity.activeNetwork == null) {
+                if (visible && network.value == lost) {
                     network.value = null
                     source.suspendNetwork()
                 }

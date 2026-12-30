@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,12 +43,12 @@ import uniffi.waveflow_mobile.LibraryEntry
 @Composable
 private fun SourceImage(source: MediaSource, entry: LibraryEntry, modifier: Modifier) {
     key(entry.key, entry.coverTag) {
-        val image by produceState<ImageBitmap?>(null) {
-            value = source.poster(entry)?.asImageBitmap()
+        val image by produceState(source.previewArt(entry, null)?.asImageBitmap()) {
+            source.poster(entry)?.let { value = it.asImageBitmap() }
         }
         val bitmap = image
         Box(
-            modifier.clip(RoundedCornerShape(12.dp))
+            modifier.clip(WaveStyle.poster)
                 .background(Brush.verticalGradient(listOf(Color(0xFF33333B), Panel))),
             contentAlignment = Alignment.Center,
         ) {

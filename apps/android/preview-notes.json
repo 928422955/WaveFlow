@@ -1,11 +1,20 @@
 {
   "zh": [
-    "合并媒体服务器返回的同一集重复条目，优先保留带观看进度和简介的记录，选集列表不再重复"
+    "首页栏目支持拖动排序，可单独设置显示或隐藏。",
+    "双击画面暂停或继续，长按临时加速。快进、后退秒数和长按倍速可分别设置。",
+    "调整字幕字号时可直接预览效果，搜索时过滤已确认损坏的字幕文件。",
+    "优化下载管理、选集面板和横屏播放控件。"
   ],
   "zh-Hant": [
-    "合併媒體伺服器回傳的同一集重複項目，優先保留含觀看進度和簡介的紀錄，選集清單不再重複"
+    "首頁欄目支援拖曳排序，可分別設定顯示或隱藏。",
+    "輕點兩下畫面暫停或繼續，長按暫時加速。快轉、倒轉秒數與長按倍速可分別設定。",
+    "調整字幕字級時可直接預覽效果，搜尋時過濾已確認損壞的字幕檔。",
+    "改善下載管理、選集面板和橫向播放控制項。"
   ],
   "en": [
-    "Merge duplicate episode entries and keep progress and synopsis details, so season lists no longer repeat."
+    "Drag to reorder home shelves and choose which ones to show.",
+    "Double-tap to pause or resume. Set separate skip intervals and a temporary speed for long presses.",
+    "Preview subtitle sizes in settings. Subtitle search now filters out files confirmed to be corrupt.",
+    "Updated download management, the episode picker and landscape playback controls."
   ]
 }

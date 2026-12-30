@@ -7,26 +7,95 @@ import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.core.view.descendants
 import androidx.lifecycle.Lifecycle
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import uniffi.waveflow_mobile.Original
 
 class PlaybackEndTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
+
+    /** 换集前下一集被截断时保留当前播放器，不跳过坏文件或自动打开后续集。 */
+    @Test
+    fun damagedNextEpisode() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
+        val host = screen.activity
+        val app = host.application as WaveFlowApp
+        screen.waitUntil(8_000) { !app.source.restoring }
+        val previous = app.preferences.autoplay
+        val season = UUID.randomUUID().toString()
+        val tasks = (1..3).map { number ->
+            val id = UUID.randomUUID().toString()
+            Download(id, "video:$id", "Local $number-${season.take(6)}", Original("hd", "HD", null, 0, null, emptyList()),
+                episode = Episode(season, number, 3, "Local season"))
+        }
+        val input = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
+        val data = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
+        val directory = File(app.filesDir, "downloads")
+        directory.mkdirs()
+        try {
+            runBlocking {
+                for (task in tasks) {
+                    val file = File(directory, task.id)
+                    file.writeBytes(data)
+                    app.library.downloaded(file, task)
+                }
+                app.refresh()
+            }
+            screen.runOnIdle { app.preferences.allowNext(true) }
+            screen.onNodeWithText(host.getString(R.string.library)).performClick()
+            screen.onNodeWithText(tasks.first().title).performClick()
+            screen.onNodeWithText(host.getString(R.string.play)).performClick()
+            val next = screen.onNodeWithContentDescription(host.getString(R.string.next_episode))
+            val nextLabel = screen.onNodeWithText(host.getString(R.string.next_episode))
+            screen.waitUntil(10_000) { next.isDisplayed() || nextLabel.isDisplayed() }
+            File(directory, tasks[1].id).writeBytes(data.copyOf(512))
+            if (next.isDisplayed()) {
+                next.performClick()
+            } else {
+                nextLabel.performClick()
+            }
+            val time = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
+            screen.waitUntil(5_000) { !next.isDisplayed() && !nextLabel.isDisplayed() && time.isDisplayed() }
+            time.performSemanticsAction(SemanticsActions.SetProgress) { it(58f) }
+            val replay = screen.onNodeWithContentDescription(host.getString(R.string.replay))
+            screen.waitUntil(8_000) { replay.isDisplayed() }
+            screen.onNodeWithTag("next-card").assertDoesNotExist()
+            screen.onNodeWithText(host.getString(R.string.next_unavailable)).assertExists()
+            screen.onNodeWithText(tasks.first().title).assertExists()
+            assertTrue(app.library.videos().filter { it.episode?.season == season && it.episode.number > 1 }
+                .all { it.played == 0L })
+            screen.onNodeWithContentDescription(host.getString(R.string.back)).performClick()
+        } finally {
+            screen.runOnIdle { app.preferences.allowNext(previous) }
+            runBlocking {
+                for (copy in app.library.videos().filter { it.episode?.season == season }) {
+                    app.library.forget(copy)
+                }
+                app.refresh()
+            }
+        }
+    }
 
     /** 专用模拟器上只播放临时样片，记录换集次数，不打开下一集或改动真实片库。 */
     @Test

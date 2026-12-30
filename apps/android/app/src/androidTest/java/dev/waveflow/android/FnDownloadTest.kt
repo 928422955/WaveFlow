@@ -96,7 +96,7 @@ class FnDownloadTest {
     }
 
     /** 暂停后断开连接并重建页面，不自动恢复旧账号传输。 */
-    private fun checkDisconnected(service: MockWebServer, title: String) {
+    private fun checkDisconnected(service: MockWebServer, title: String): SemanticsMatcher {
         val app = screen.activity.application as WaveFlowApp
         val source = app.source
         click(app.getString(R.string.pause_download))
@@ -108,10 +108,12 @@ class FnDownloadTest {
         screen.runOnIdle { source.disconnect() }
         screen.activityRule.scenario.recreate()
         screen.onNodeWithText(app.getString(R.string.manage_copies)).assertExists()
-        screen.onNodeWithText(app.getString(R.string.connect)).assertExists()
+        val reconnect = hasTestTag("download-action-${task.id}") and hasText(app.getString(R.string.connect))
+        screen.onNode(reconnect).assertExists()
         assertTrue(source.folder == null && !source.loading && !source.running)
         assertEquals(requests, service.requestCount)
         assertTrue(!source.matches(task))
+        return reconnect
     }
 
     /** 用回环桩的临时端口登录，不向测试报告输出表单内容。 */
@@ -154,7 +156,7 @@ class FnDownloadTest {
         }
     }
 
-    /** 切到蜂窝后手动重试须先确认；取消不解析原片、不传输视频，切网刷新片库不计入下载。 */
+    /** 切到蜂窝后手动重试不解析原片、不传输视频；恢复 Wi-Fi 后仍需主动继续。 */
     private fun checkCellular(part: File, resolutions: AtomicInteger, streams: AtomicInteger) {
         val context = screen.activity.applicationContext
         val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -177,21 +179,10 @@ class FnDownloadTest {
                 context.getString(R.string.retry)
             }
             click(action)
-            screen.waitUntil(5_000) {
-                screen.onAllNodesWithText(context.getString(R.string.cellular_title)).fetchSemanticsNodes().isNotEmpty()
-            }
-            click(context.getString(R.string.cancel))
-            SystemClock.sleep(1200)
+            screen.waitForIdle()
+            assertTrue(runCatching { WifiTransfer(context as WaveFlowApp).downloadNetwork() }.exceptionOrNull() is DownloadError)
             assertEquals(resolved, resolutions.get())
             assertEquals(downloaded, streams.get())
-            assertEquals(paused, part.length())
-            click(action)
-            click(context.getString(R.string.cellular_confirm))
-            screen.waitUntil(15_000) {
-                screen.onAllNodesWithText(context.getString(R.string.changed)).fetchSemanticsNodes().isNotEmpty()
-            }
-            assertEquals(resolved + 1, resolutions.get())
-            assertEquals(downloaded + 1, streams.get())
             assertEquals(paused, part.length())
         } finally {
             shell("svc wifi enable")
@@ -207,6 +198,20 @@ class FnDownloadTest {
     fun seasonWithGap() {
         val context = screen.activity.applicationContext
         val library = VideoLibrary(context)
+        val journey = context.getSharedPreferences("test_journey", Context.MODE_PRIVATE)
+        val priorCopies = journey.getStringSet("copies", emptySet()).orEmpty()
+        if (priorCopies.isNotEmpty() && InstrumentationRegistry.getArguments().getString("fixture") == "true") {
+            val previous = library.videos().filter { it.downloaded && it.uri.toString() in priorCopies }
+            runBlocking {
+                for (copy in previous) {
+                    val number = copy.episode?.number ?: continue
+                    if (copy.title.startsWith("Episode $number-") && copy.info.overview == "Offline synopsis $number") {
+                        library.forget(copy)
+                    }
+                }
+            }
+            journey.edit().remove("copies").commit()
+        }
         val bytes = fixture()
         val requests = CopyOnWriteArrayList<String>()
         val updates = CopyOnWriteArrayList<String>()
@@ -269,7 +274,9 @@ class FnDownloadTest {
                         MockResponse().setResponseCode(204)
                     }
                     path == "/Videos/ep2/second/Subtitles/4/Stream.srt" -> when (subtitleRequests.incrementAndGet()) {
-                        1, 2 -> MockResponse().setBody("1\n00:00:00,000 --> 00:00:59,000\nOffline subtitles\n")
+                        1 -> MockResponse().setBody("1\n00:00:00,000 --> 00:00:59,000\nOffline subtitles\n")
+                        2 -> MockResponse().setBody("WEBVTT\n\n00:00:00.000 --> 00:00:59.000\nUpdated subtitles\n")
+                        3 -> MockResponse().setBody("1\n00:00:00,000 --> 00:00:59,000\n\n")
                         else -> MockResponse().setResponseCode(503)
                     }
                     path.contains("/Subtitles/5/") -> MockResponse().setBody("<html>Login</html>")
@@ -355,13 +362,16 @@ class FnDownloadTest {
                 screen.onNodeWithContentDescription(context.getString(R.string.clear)).performClick()
                 screen.onNodeWithText(context.getString(R.string.search)).assertIsNotEnabled()
                 screen.onNodeWithContentDescription(context.getString(R.string.cancel)).performClick()
-                screen.onNodeWithTag("subtitle-action").assertExists()
+                screen.waitUntil(3_000) {
+                    screen.onAllNodesWithTag("subtitle-action").fetchSemanticsNodes().isNotEmpty()
+                }
                 screen.onNodeWithContentDescription(context.getString(R.string.dismiss)).performSemanticsAction(SemanticsActions.OnClick)
                 screen.onNodeWithContentDescription(context.getString(R.string.player_speed)).performClick()
-                screen.onNodeWithTag("inline-rates").assertExists()
+                screen.onNodeWithTag("rate-menu").assertExists()
+                screen.onNodeWithContentDescription(context.getString(R.string.tracks)).assertExists()
                 screen.onNodeWithTag("gesture-sheet").assertDoesNotExist()
                 click("1.5×")
-                screen.onNodeWithTag("inline-rates").assertDoesNotExist()
+                screen.onNodeWithTag("rate-menu").assertDoesNotExist()
                 screen.onNodeWithText("1.5×").assertExists()
                 screen.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
                 screen.waitUntil(8_000) { screen.onAllNodesWithTag("series-detail").fetchSemanticsNodes().isNotEmpty() }
@@ -386,18 +396,19 @@ class FnDownloadTest {
             click("#2  " + titles.getValue(2))
             screen.onNodeWithText(titles.getValue(2)).assertExists()
             val original = library.captions.files(copies[1].uri).single()
-            val expected = original.readBytes()
-            assertTrue(original.delete())
             screen.onNodeWithText(fetch).performScrollTo().performClick()
             screen.waitUntil(8_000) {
                 screen.onAllNodesWithText(context.getString(R.string.subtitles_saved)).fetchSemanticsNodes().isNotEmpty()
             }
-            assertArrayEquals(expected, original.readBytes())
+            val updated = library.captions.files(copies[1].uri).single()
+            assertEquals("0.eng.vtt", updated.name)
+            assertTrue(!original.exists() && updated.readText().contains("Updated subtitles"))
+            val expected = updated.readBytes()
             click(fetch)
             screen.waitUntil(8_000) {
                 screen.onAllNodesWithText(context.getString(R.string.subtitles_failed)).fetchSemanticsNodes().isNotEmpty()
             }
-            assertArrayEquals(expected, original.readBytes())
+            assertArrayEquals(expected, library.captions.files(copies[1].uri).single().readBytes())
             assertEquals(3, subtitleRequests.get())
             assertEquals(listOf("ep1:hd", "ep2:second", "ep4:hd"), requests.toList())
             val totalRequests = service.requestCount
@@ -419,7 +430,8 @@ class FnDownloadTest {
                 click("#1  " + titles.getValue(1))
                 val first = library.videos().single { it.title == titles[1] }
                 assertTrue(first.played > 0)
-                click(context.getString(if (first.position > 0) { R.string.resume } else { R.string.replay }))
+                assertTrue(!first.finished)
+                click(context.getString(if (first.position > 0) { R.string.resume } else { R.string.play }))
                 screen.waitUntil(10_000) {
                     screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -464,7 +476,7 @@ class FnDownloadTest {
                 ), updates.toList())
                 assertTrue(library.videos().single { it.title == titles[1] }.position in 19..29)
                 if (InstrumentationRegistry.getArguments().getString("keepSeason") == "true") {
-                    retain = context.getSharedPreferences("test_journey", Context.MODE_PRIVATE).edit()
+                    retain = journey.edit()
                         .putStringSet("copies", copies.map { it.uri.toString() }.toSet()).commit()
                     assertTrue(retain)
                 }
@@ -493,6 +505,7 @@ class FnDownloadTest {
         val service = MockWebServer()
         val streams = AtomicInteger()
         val resolutions = AtomicInteger()
+        val paths = CopyOnWriteArrayList<String>()
         val title = "Offline sample ${System.nanoTime() % 100000}"
         val original = """{"Id":"film","Type":"Movie","MediaSources":[
             {"Id":"hd","Name":"HD","Container":"mp4","Size":${bytes.size}},
@@ -502,6 +515,7 @@ class FnDownloadTest {
             /** 模拟版本变化返回整片，只有新下载的后续请求允许正确续传。 */
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = requireNotNull(request.requestUrl)
+                paths.add(url.encodedPath)
                 if (url.encodedPath == "/Users/AuthenticateByName") {
                     val account = if (request.body.readUtf8().contains("guest")) { "guest" } else { "tester" }
                     return MockResponse().setBody("""{"User":{"Id":"$account"},"AccessToken":"test-only"}""")
@@ -570,7 +584,7 @@ class FnDownloadTest {
             login(service.port, "tester")
             click("Test Cinema")
             screen.waitUntil(8_000) { screen.onAllNodesWithTag("source_poster", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-            val beforeSearch = service.requestCount
+            val beforeSearch = paths.size
             val filter = screen.onNode(hasSetTextAction())
             filter.performTextReplacement("not-in-this-folder")
             screen.onNodeWithText(context.getString(R.string.results_empty)).assertExists()
@@ -581,14 +595,18 @@ class FnDownloadTest {
             screen.onNodeWithText("drAMA 2024").assertExists()
             click(title)
             screen.waitUntil(8_000) { screen.onAllNodesWithText("Film overview").fetchSemanticsNodes().isNotEmpty() }
-            assertEquals(beforeSearch + 2, service.requestCount)
+            val expectedDetails = List(2) { "/Users/tester/Items/film" }
+            assertEquals(expectedDetails, paths.drop(beforeSearch).filterNot { it == "/v/" })
+            assertEquals(0, streams.get())
             screen.onNodeWithTag("movie-play").assertExists()
             screen.onNodeWithText("MP4").assertExists()
             screen.onNodeWithContentDescription(context.getString(R.string.play_edition)).performClick()
             click("#2 Large")
             screen.onNodeWithText("MKV").assertExists()
             screen.onNodeWithText("MP4").assertDoesNotExist()
-            assertEquals(beforeSearch + 2, service.requestCount)
+            assertEquals(expectedDetails, paths.drop(beforeSearch).filterNot { it == "/v/" })
+            assertEquals(0, resolutions.get())
+            assertEquals(0, streams.get())
             screen.onNodeWithContentDescription(context.getString(R.string.originals)).performClick()
             screen.waitUntil(10_000) { screen.onAllNodesWithText("#2 Large").fetchSemanticsNodes().isNotEmpty() }
             screen.onNodeWithText("#2 Large").assertIsNotEnabled()
@@ -611,17 +629,17 @@ class FnDownloadTest {
                 }
                 val interrupted = attempt == 0 && InstrumentationRegistry.getArguments().getString("dropWifi") == "true"
                 if (attempt == 1) {
-                    checkDisconnected(service, title)
+                    val reconnect = checkDisconnected(service, title)
                     val saved = downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }
                     val length = saved.length()
-                    click(context.getString(R.string.connect))
+                    screen.onNode(reconnect).performClick()
                     click(context.getString(R.string.fn_title))
                     login(service.port, "guest", reconnecting = true)
                     screen.onNodeWithText(context.getString(R.string.download_continue)).assertDoesNotExist()
                     assertEquals(3, streams.get())
-                    click(context.getString(R.string.connect))
+                    screen.onNode(reconnect).performClick()
                     click(context.getString(R.string.disconnect))
-                    click(context.getString(R.string.connect))
+                    screen.onNode(reconnect).performClick()
                     click(context.getString(R.string.fn_title))
                     login(service.port, "tester", reconnecting = true)
                     assertEquals(length, saved.length())
@@ -636,8 +654,11 @@ class FnDownloadTest {
                 val part = downloads.listFiles().orEmpty().single { it !in previousParts && it.extension == "part" }
                 val saved = part.length()
                 assertTrue(library.videos().none { it.uri !in existing })
-                if (!interrupted) {
-                    click(context.getString(R.string.download_continue))
+                val resume = context.getString(R.string.download_continue)
+                if (screen.onAllNodesWithText(resume).fetchSemanticsNodes().isNotEmpty()) {
+                    click(resume)
+                } else {
+                    click(context.getString(R.string.retry))
                 }
                 screen.waitUntil(10_000) {
                     screen.onAllNodesWithText(context.getString(R.string.changed)).fetchSemanticsNodes().isNotEmpty()

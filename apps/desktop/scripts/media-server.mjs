@@ -298,7 +298,7 @@ async function handleQuality(request,response,url,fixture) {
     fixture.resetRequest=body
     fixture.resetRates??=[]
     fixture.resetRates.push(body.quality.bitrate)
-    if (body.quality.bitrate===900000) {
+    if (body.quality.bitrate===fixture.rejectedRate) {
       response.end(JSON.stringify({code:0,data:{result:'fail',updateM3u8:false}}))
       return
     }
@@ -437,6 +437,10 @@ async function handleFn(request,response,url,played,fixture) {
   }
   if (['/Users/demo/Items','/Users/demo/Views','/Shows/show/Seasons','/Shows/show/Episodes'].includes(url.pathname)) {
     fixture.directoryRequests++
+    if (fixture.movieGroups) {
+      fixture.directoryTrace??=[]
+      fixture.directoryTrace.push([server,url.pathname,url.searchParams.get('StartIndex')])
+    }
   }
   switch(url.pathname) {
     case '/Users/demo/Items/Resume':
@@ -487,6 +491,10 @@ async function handleFn(request,response,url,played,fixture) {
       return
     case '/Users/demo/Items/film':
       fixture.detailRequests++
+      if (fixture.holdDetails) {
+        response.once('close',()=>{fixture.detailCancelled=true})
+        return
+      }
       if (fixture.failMovieDetail) {
         response.writeHead(503).end()
         return
@@ -496,10 +504,27 @@ async function handleFn(request,response,url,played,fixture) {
         MediaSources:[{Id:'stream-A',DisplayTitle:'Original'},{Id:'stream-B',DisplayTitle:'Director cut'}]}))
       return
     case '/Users/demo/Views':
+      fixture.rootReads=(fixture.rootReads??0)+1
       response.end(JSON.stringify({Items:[{Id:'library',Type:'CollectionFolder',Name:'Home'}]}))
       return
     case '/Users/demo/Items': {
       const params=url.searchParams
+      const home=fixture.home?.[server??'fn']
+      if (home && params.get('ParentId')==='library') {
+        home.reads++
+        await home.gate?.ready
+        const start=Number(params.get('StartIndex')??0)
+        const limit=Number(params.get('Limit')??200)
+        if (start>0 && home.tail) {
+          await home.tail.ready
+          if (home.failTail) {
+            response.writeHead(503).end()
+            return
+          }
+        }
+        response.end(JSON.stringify({Items:home.entries.slice(start,start+limit),TotalRecordCount:home.entries.length}))
+        return
+      }
       if (params.get('ParentId')!=='library' || !params.has('Limit')) {
         response.writeHead(400).end()
         return
@@ -797,13 +822,18 @@ export async function startMediaServer(networkFile,qualityDir) {
     fixture.tasks=new Map()
     fixture.hd=process.env.WAVEFLOW_QUALITY_HD==='1'
     fixture.sizes=new Map(fixture.hd?[[3000000,'1280x720'],[6000000,'1920x1080']]:[[600000,'640x360'],[1500000,'854x480']])
+    if (fixture.compatibleHls) {
+      fixture.sizes.set(900000,'640x360')
+    }
     fixture.profiles=Array.from(fixture.sizes,([bitrate,size])=>({resolution:size.split('x')[1]+'p',bitrate}))
     if (fixture.hd) {
       const original=join(qualityDir,'original.mkv')
       execFileSync('ffmpeg',['-v','error','-y','-i',fileURLToPath(movie),'-map','0','-vf','scale=2560:1440','-c','copy','-c:v','libx264','-preset','ultrafast','-g','48',original])
       fixture.editionFiles={'stream-A':original}
-    } else {
-      fixture.profiles.push({resolution:'360p',bitrate:900000})
+    }
+    if (!fixture.hd && !fixture.compatibleHls && process.env.WAVEFLOW_ADAPTIVE!=='1') {
+      fixture.rejectedRate=500000
+      fixture.profiles.push({resolution:'360p',bitrate:fixture.rejectedRate})
     }
     for (const [bitrate,size] of fixture.sizes) {
       const base='quality-'+bitrate+'-'
@@ -837,6 +867,16 @@ export async function startMediaServer(networkFile,qualityDir) {
       void handleDav(request,response,url.pathname,fixture)
       return
     }
+    if (fixture.home && url.searchParams.get('tag')==='replacement') {
+      fixture.failedReplacement=true
+      response.writeHead(404).end()
+      return
+    }
+    if (fixture.brokenShowPoster && url.pathname==='/Items/show/Images/Primary') {
+      fixture.showPosterFailed=true
+      response.writeHead(404).end()
+      return
+    }
     if (url.pathname.includes('/Images/') && fixture.offline) {
       fixture.offlineImages=(fixture.offlineImages??0)+1
       response.writeHead(503).end()
@@ -845,10 +885,14 @@ export async function startMediaServer(networkFile,qualityDir) {
     if (url.pathname.includes('/Images/') && url.searchParams.get('tag') && (request.headers['x-emby-token']==='test-only' || request.headers.authorization?.includes('Token="test-only"'))) {
       if (fixture.posters) {
         const stats=fixture.posters
+        stats.started??=performance.now()
         stats.paths.push(url.pathname)
         stats.active++
         stats.peak=Math.max(stats.peak,stats.active)
-        response.once('close',()=>{stats.active--})
+        response.once('close',()=>{
+          stats.active--
+          stats.finished=performance.now()
+        })
         setTimeout(()=>response.writeHead(200,{'Content-Type':'image/jpeg'}).end(poster),40)
         return
       }

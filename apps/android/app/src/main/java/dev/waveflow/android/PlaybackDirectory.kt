@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +22,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -107,13 +107,13 @@ internal fun PlaybackDirectory(
                 }
             }
             direction?.let { icon ->
-                IconButton(onClick = { scope.launch { browsing.animateScrollToItem(active) } }) {
-                    Icon(painterResource(icon), stringResource(R.string.locate_playing), Modifier.size(22.dp), Orange)
+                LocalIconButton(icon, R.string.locate_playing, tint = Orange, background = false) {
+                    scope.launch { browsing.animateScrollToItem(active) }
                 }
             }
             if (longList) {
-                IconButton(onClick = { query = "" }) {
-                    Icon(painterResource(R.drawable.ic_search), stringResource(R.string.search), Modifier.size(21.dp), Color.White)
+                LocalIconButton(R.drawable.ic_search, R.string.search, background = false) {
+                    query = ""
                 }
             }
         }
@@ -148,9 +148,15 @@ internal fun PlaybackDirectory(
                     row.title
                 }
             }
+            val shape = RoundedCornerShape(14.dp)
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(13.dp))
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
                     .background(if (current) { Orange.copy(alpha = 0.12f) } else { Color.Transparent })
+                    .border(
+                        1.dp,
+                        if (current) { Orange.copy(alpha = 0.24f) } else { Color.Transparent },
+                        shape,
+                    )
                     .semantics { selected = current }.clickable { choose(index) }
                     .padding(horizontal = 12.dp, vertical = 9.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -184,10 +190,13 @@ private fun DirectorySearch(query: String, chapters: Boolean, change: (String) -
     val requester = remember { FocusRequester() }
     val hint = stringResource(if (chapters) { R.string.find_chapter } else { R.string.find_episode })
     LaunchedEffect(requester) { requester.requestFocus() }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = back) {
-            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(22.dp), Color.White)
-        }
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        LocalIconButton(R.drawable.ic_back, R.string.back, background = false, click = back)
+        val shape = RoundedCornerShape(14.dp)
         BasicTextField(
             value = query, onValueChange = { if (it.length <= 100) { change(it) } },
             singleLine = true, cursorBrush = SolidColor(Orange),
@@ -195,7 +204,10 @@ private fun DirectorySearch(query: String, chapters: Boolean, change: (String) -
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
             modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = hint }
-                .background(Ink, RoundedCornerShape(14.dp)).padding(12.dp),
+                .heightIn(min = 48.dp).clip(shape)
+                .background(PanelQuiet)
+                .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
+                .padding(horizontal = 14.dp, vertical = 13.dp),
             decorationBox = { field ->
                 Box {
                     if (query.isEmpty()) {
@@ -206,8 +218,9 @@ private fun DirectorySearch(query: String, chapters: Boolean, change: (String) -
             },
         )
         if (query.isNotEmpty()) {
-            IconButton(onClick = { change(""); requester.requestFocus() }) {
-                Icon(painterResource(R.drawable.ic_close), stringResource(R.string.clear), Modifier.size(16.dp), Muted)
+            LocalIconButton(R.drawable.ic_close, R.string.clear, tint = Muted, background = false) {
+                change("")
+                requester.requestFocus()
             }
         }
     }
