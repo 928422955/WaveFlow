@@ -57,7 +57,7 @@ WaveFlow 为自托管媒体库提供一套轻量、完整的跨平台播放体�
     </td>
     <td width="50%" valign="top">
       <h3>原片本机解码</h3>
-      <p>视频交给本机 libmpv 直接播放，不依赖服务器转码。Windows 支持 D3D11VA 硬件解码、HDR 输出和 HDR 转 SDR；Android 使用 libmpv 与 MediaCodec 硬件解码。</p>
+      <p>视频交给本机 libmpv 直接播放，不依赖服务器转码。Windows 支持 D3D11VA 硬件解码、HDR 输出、HDR 转 SDR 和蓝光原盘；Android 使用 libmpv 与 MediaCodec 硬件解码。</p>
     </td>
   </tr>
   <tr>
@@ -156,11 +156,12 @@ Windows 可在「设置 → 软件更新」中手动检查更新。自动下载�
 | 类别 | 格式 |
 | :--- | :--- |
 | 视频文件 | MKV、MP4、MOV、AVI、WebM、M4V、TS、M2TS、MTS、FLV、WMV、MPG、MPEG |
+| 蓝光原盘 | BDMV 文件夹、M2TS、ISO |
 | 视频编码（已测试） | H.264、HEVC Main 10（4K）、AV1、VP9、MPEG-2 |
 | 音频编码（已测试） | FLAC、Opus、AC-3、E-AC-3 |
 | 外挂字幕 | SRT、ASS、SSA、VTT、SUP、IDX |
 
-Windows 支持 D3D11VA 硬件解码、软件解码、HDR 输出和 HDR 转 SDR。能否使用硬件解码取决于显卡、驱动和视频编码。按 <kbd>Shift</kbd> + <kbd>I</kbd> 可查看解码方式、丢帧数和网络缓冲状态。
+Windows 支持 D3D11VA 硬件解码、软件解码、HDR 输出和 HDR 转 SDR。能否使用硬件解码取决于显卡、驱动和视频编码。按 <kbd>Shift</kbd> + <kbd>I</kbd> 可查看解码方式、丢帧数和网络缓冲状态。「设置」中还可以调整音频输出设备、声道与透传、自动去隔行、去色带、高质量放大和网络缓冲。
 
 </details>
 

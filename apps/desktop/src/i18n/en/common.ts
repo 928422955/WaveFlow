@@ -17,6 +17,9 @@ export default {
   subFile:'Load subtitle file',
   episodeNo:'Episode {number}',
   subLanguage:'Subtitle language',
+  subFormat:'Subtitle format',
+  allFormats:'All formats',
+  noFormat:'No matching {format} subtitles',
   noTracks:'No embedded subtitles',
   error:{
       differentAccount:'Sign in with the original account. Add a new source for another account.',

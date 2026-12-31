@@ -1,4 +1,5 @@
 import { computed, reactive, ref, shallowRef } from 'vue'
+import { channelChoices, modeChoices, soundProfiles } from '@/shared/media/audioRoute'
 import { useI18n } from 'vue-i18n'
 import { seekSeconds } from '@/features/settings/model/settings'
 import { useMiniWindow } from './useMiniWindow'
@@ -41,6 +42,8 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     recoveryVersion:undefined as string|undefined,
     generation:0,
     timer:undefined as number|undefined,
+    retryTimer:undefined as number|undefined,
+    pollNow:()=>{},
     observer:undefined as ResizeObserver|undefined,
     insetObserver:undefined as ResizeObserver|undefined,
     lastInset:-1,
@@ -141,7 +144,7 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     return subtitleProfile(name+' '+cut,mediaFps.value)
   })
   const full=ref(false)
-  const {mini,changing,toggleMini}=useMiniWindow()
+  const {mini,detached,changing,toggleMini}=useMiniWindow()
   const miniLabel=computed(()=>t(mini.value?'exitMini':'miniWindow'))
   const idle=ref(false)
   const resumeAt=ref(0)
@@ -226,14 +229,16 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const sdrTransfer=ref<'auto'|'off'>(localStorage.getItem('sdrTransfer')==='off'?'off':'auto')
   const adjustments=['brightness','contrast','saturation'] as const
   const colors=ref({brightness:0,contrast:0,saturation:0})
-  const stereo=ref(localStorage.getItem('stereo')==='true')
-  const nightMode=ref(localStorage.getItem('nightMode')==='true')
-  const profiles=['original','voice','bass','level']
-  const soundProfile=ref(profiles.find(name=>name===localStorage.getItem('soundProfile'))??'original')
-  const soundOptions=computed(()=>profiles.map(value=>({value,label:t('sound_'+value)})))
+  const channels=ref('auto')
+  const stereo=computed(()=>channels.value==='stereo')
+  const nightMode=ref(false)
+  const outputMode=ref('shared')
+  const modeOptions=computed(()=>modeChoices(t))
+  const soundProfile=ref('original')
+  const soundOptions=computed(()=>soundProfiles.map(value=>({value,label:t('sound_'+value)})))
   const hdrOptions=computed(()=>[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}])
   const transferOptions=computed(()=>[{value:'auto',label:t('transferAuto')},{value:'off',label:t('transferDirect')}])
-  const channelOptions=computed(()=>[{value:'auto',label:t('followSystem')},{value:'stereo',label:t('stereo')}])
+  const channelOptions=computed(()=>channelChoices(t))
   const adjustmentFailed=ref(false)
   const {detailed,diagnosticsDue,resetDiagnostics,diagnosticRows}=usePlaybackDiagnostics(names,()=>seekClock.value.serial)
   const contextOptions=computed(()=>{
@@ -300,14 +305,14 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     systemMedia,syncEnabled,needsLogin,syncBlocked,menuOpen,contextOpen,nearTop,tab,styling,dialogue,
     syncAnchor,onlinePanel,editingDefaults,editingColors,colorButton,colorBack,loopStart,loopEnd,
     saveIntroButton,looping,capturing,captureNotice,title,versions,version,mediaFps,subtitleVersion,full,mini,
-    changing,toggleMini,miniLabel,idle,resumeAt,scrubbing,scale,subPosition,subPreset,presetOptions,
+    changing,toggleMini,detached,miniLabel,idle,resumeAt,scrubbing,scale,subPosition,subPreset,presetOptions,
     subtitleItem,nextEpisode,seekClock,recoveryTimeline,playbackPaused,showPlay,timelineDuration,canSeek,
     currentPosition,bookmarks,bookmarked,bookmarksFull,bookmarkFailed,updateBookmark,activeChapter,ready,
     hovering,hoverTime,beginDrag,endDrag,abortDrag,resetDrag,isDragging,canHide,immersive,headerVisible,
     timeline,audio,subtitles,primarySubtitle,selectedSub,bitmapSub,displayedSub,selectedAudio,device,outputs,
     deviceOptions,secondaryOptions,secondaryValue,currentAudioProfile,editScope,scopeOptions,preferenceRows,
     configure,resetScope,changeSpeed,speeds,profileKey,preferredAudio,preferredSub,hasFileAudio,
-    preferredSpeed,aspect,aspectOptions,sdr,sdrTransfer,adjustments,colors,stereo,nightMode,soundProfile,
+    preferredSpeed,aspect,aspectOptions,sdr,sdrTransfer,adjustments,colors,stereo,channels,nightMode,soundProfile,outputMode,modeOptions,
     soundOptions,hdrOptions,transferOptions,channelOptions,adjustmentFailed,detailed,diagnosticsDue,
     resetDiagnostics,diagnosticRows,contextOptions,automaticQuality,renditions,rendition,qualityStatus,
     qualityFailure,resolution,windowApi,autoplay,sleepMode,sleepOptions,secondsLeft,countdownMs,setSleep,

@@ -14,9 +14,11 @@ export function usePlaybackRecovery(model:PlaybackState,
   /** 网络流丢失时保留有效断点；切片、退出及手动操作均使旧定时器失效。 */
   function reconnect(revision:number) {
     const point=runtime.recovery.point
-    if (!point || revision!==runtime.generation || runtime.closing) {
+    if (!point || revision!==runtime.generation || runtime.closing || runtime.retryTimer!==undefined) {
       return
     }
+    window.clearTimeout(runtime.timer)
+    runtime.timer=undefined
     runtime.recoveryVersion=version.value??runtime.recoveryVersion
     if (!recoveryTimeline.value) {
       recoveryTimeline.value=new RecoveryTimeline(timelineDuration.value,seekClock.value.target??point.position,Date.now(),point.paused)
@@ -30,7 +32,8 @@ export function usePlaybackRecovery(model:PlaybackState,
       failure.value='error.network'
       return
     }
-    runtime.timer=window.setTimeout(()=>{
+    runtime.retryTimer=window.setTimeout(()=>{
+      runtime.retryTimer=undefined
       if (revision===runtime.generation && !runtime.closing) {
         void start(runtime.recoveryVersion,point,undefined,true)
       }

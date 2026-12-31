@@ -11,15 +11,16 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::RequestBuilder;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
 pub struct Relay {
+    timing: Arc<FirstByte>,
     pub address: String,
     revision: Option<Arc<OpeningRevision>>,
     _shutdown: watch::Sender<()>,
@@ -51,8 +52,15 @@ impl OpeningRevision {
     }
 }
 
+#[derive(Default)]
+struct FirstByte {
+    requested: OnceLock<Instant>,
+    received: OnceLock<Option<Duration>>,
+}
+
 #[derive(Clone)]
 struct Upstream {
+    timing: Arc<FirstByte>,
     request: Arc<Mutex<RequestBuilder>>,
     closed: watch::Receiver<()>,
     opening: Arc<Mutex<Option<Opening>>>,
@@ -399,8 +407,12 @@ async fn forward(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .take();
         if let Some(opening) = opening {
+            let _ = source.timing.received.set(None);
             return opening.response(source, expected.is_some());
         }
+    }
+    if method == Method::GET {
+        source.timing.requested.get_or_init(Instant::now);
     }
     let upstream = fetch(request, &method).await?;
     if let Some(revision) = &source.revision
@@ -443,12 +455,35 @@ async fn forward(
     }
     let body = match method {
         Method::HEAD => Body::empty(),
-        _ => Transfer::body(source, upstream, expected.map_or(0, |range| range.0)),
+        _ => {
+            let timing = source.timing.clone();
+            let body = Transfer::body(source, upstream, expected.map_or(0, |range| range.0));
+            if timing.received.get().is_some() {
+                body
+            } else {
+                Body::from_stream(body.into_data_stream().inspect_ok(move |chunk| {
+                    if !chunk.is_empty()
+                        && let Some(start) = timing.requested.get()
+                    {
+                        timing.received.get_or_init(|| Some(start.elapsed()));
+                    }
+                }))
+            }
+        }
     };
     response.body(body).map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 impl Relay {
+    /// 从原片 GET 到首个非空响应体；预取命中不伪造一次网络耗时。
+    pub fn first_byte_ms(&self) -> Option<u64> {
+        self.timing
+            .received
+            .get()
+            .and_then(Option::as_ref)
+            .map(|delay| delay.as_millis() as u64)
+    }
+
     /// 预取地址失效或首段不再匹配时，通知播放器丢弃本次预取并重新解析。
     pub fn stale_opening(&self) -> bool {
         self.revision
@@ -485,9 +520,11 @@ impl Relay {
             listener.local_addr().map_err(|_| "network")?
         );
         let (shutdown, mut closed) = watch::channel(());
+        let timing = Arc::new(FirstByte::default());
         let router = Router::new()
             .route(&path, get(forward))
             .with_state(Upstream {
+                timing: timing.clone(),
                 request: Arc::new(Mutex::new(source)),
                 opening: Arc::new(Mutex::new(opening)),
                 revision: revision.clone(),
@@ -501,6 +538,7 @@ impl Relay {
                 .await;
         });
         Ok(Self {
+            timing,
             address,
             revision,
             _shutdown: shutdown,

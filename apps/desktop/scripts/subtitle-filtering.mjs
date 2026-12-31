@@ -8,8 +8,9 @@ const valid=Buffer.from('[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: La
 /** 仅生成合成编号和官方格式的候选，实际下载由调试进程限定在本机回环。 */
 function candidate(id,name,duration=0) {
   const cid=id.toString(16).padStart(13,'0').padEnd(40,'A')
-  return {cid,name,ext:'ass',languages:[],duration,
-    url:'https://subtitle.v.geilijiasu.com/'+cid.slice(0,2)+'/'+cid.slice(2,4)+'/'+cid+'.ass'}
+  const ext=name.split('.').at(-1).toLowerCase()
+  return {cid,name,ext,languages:[],duration,
+    url:'https://subtitle.v.geilijiasu.com/'+cid.slice(0,2)+'/'+cid.slice(2,4)+'/'+cid+'.'+ext}
 }
 
 /** 第一轮同名一好一坏；后续分别覆盖正文损坏、可重试传输和取消在途检查。 */
@@ -22,6 +23,7 @@ function matches(term) {
     case 'Cancel': return [candidate(8,'Cancel.chs.ass')]
     case 'Immediate': return [candidate(9,'Immediate.chs.ass',30000),candidate(10,'Pending.chs.ass')]
     case 'Broken': return [candidate(11,'Broken.chs.ass',30000)]
+    case 'Mixed': return [candidate(12,'Mixed.chs.srt',30000),candidate(13,'Mixed.chs.ass',30000),candidate(14,'Mixed.eng.srt',30000)]
     case 'Many': return Array.from({length:27},(_,index)=>candidate(20+index,'Many.'+index+'.chs.ass'))
     default: return []
   }
@@ -110,6 +112,27 @@ export async function verifyFiltering({by,page,until,snapshot,server,checks}) {
   checks.push('subtitle-head-and-cancel')
 
   const before=await tracks()
+  await search('Mixed')
+  await idle()
+  assert.equal(await rows.count(),2)
+  for (const format of ['srt','ass']) {
+    await by('sub-format').click()
+    await by('sub-format-'+format).click()
+    assert.equal(await rows.count(),1)
+    assert.equal(await rows.first().getAttribute('title'),'Mixed.chs.'+format)
+  }
+  await by('sub-language').click()
+  await by('sub-language-en').click()
+  await by('no-format').waitFor()
+  assert.equal(await rows.count(),0)
+  await by('sub-format').click()
+  await by('sub-format-all').click()
+  assert.equal(await rows.first().getAttribute('title'),'Mixed.eng.srt')
+  await by('sub-language').click()
+  await by('sub-language-zh').click()
+  assert.deepEqual(server.downloads,[2])
+  assert.deepEqual(await tracks(),before)
+  checks.push('subtitle-language-format')
   await search('Many')
   await idle()
   assert.equal(server.headers.filter(id=>id>=20).length,24)

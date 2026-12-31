@@ -27,7 +27,8 @@
 .player button:where(:not(.accent,:disabled)):hover { background: #ffffff17 }
 .player button[aria-pressed=true] { color: var(--accent) }
 .player header :is(.now-playing,.player-tools,.frame-buttons) { gap: 0; border-radius: 22px; background: var(--glass); box-shadow: var(--rim),0 4px 14px #0003; backdrop-filter: var(--frost) }
-.now-playing { min-width: 0; max-width: 52% }
+.now-playing { min-width: 0; max-width: calc(50% - 44px) }
+.player-clock { position: absolute; left: 50%; transform: translateX(-50%); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; text-shadow: 0 1px 5px #000b }
 .player header .row>button { width: 38px; height: 38px; border-radius: 50% }
 .controls-enter-active, .controls-leave-active { transition: opacity .18s var(--ease),transform .28s var(--settle) }
 .controls-enter-from, .controls-leave-to { opacity: 0; transform: translateY(-5px) }

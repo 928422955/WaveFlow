@@ -72,6 +72,13 @@ pub async fn preview_frame(
         if generation != state.generation.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
+        if session
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.conserve())
+        {
+            return Err("deferred".into());
+        }
         session.preview.request((position, reply))?;
     }
     let bytes = response.await.map_err(|_| "cancelled")??;

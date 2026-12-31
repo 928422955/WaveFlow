@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build as buildRenderer } from 'vite'
 
 const root=new URL('../../../',import.meta.url)
+const renderCases=['4k-silent','4k-audio','4k-both','sd-base','sd-deband','sd-upscale','sd-both']
 const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.toUpperCase().startsWith('WAVEFLOW_')))
 env.CARGO_TARGET_DIR=resolve(fileURLToPath(root),process.env.WAVEFLOW_TEST_TARGET_DIR || 'target/isolated')
 env.WAVEFLOW_TEST_PORT='1431'
@@ -39,6 +40,7 @@ const p0=[
   ['quality-dual',{WAVEFLOW_QUALITY:'1',WAVEFLOW_QUALITY_DUAL:'1'}],
   ['loading',{WAVEFLOW_LOADING:'1'}],
   ['color-levels',{WAVEFLOW_COLOR_LEVELS:'1'}],
+  ['decode-matrix',{WAVEFLOW_DECODE_MATRIX:'1'}],
   ['quality-hd',{WAVEFLOW_QUALITY:'1',WAVEFLOW_QUALITY_HD:'1'}],
   ['fn-hls',{WAVEFLOW_QUALITY:'1',WAVEFLOW_FN_HLS:'1'}],
   ['reopen',{WAVEFLOW_REOPEN:'1'}],
@@ -65,12 +67,14 @@ const p1=[
   ['seasons',{WAVEFLOW_SEASON_CHECK:'1'}],
   ['next-opening',{WAVEFLOW_BENCH_NEXT:'opening'}],
   ['next-recovery',{WAVEFLOW_BENCH_NEXT:'recovery'}],
+  ['playback-perf',{WAVEFLOW_PLAYBACK_PERF:'1'}],
   ['tools',{WAVEFLOW_TOOLS:'1'}]
 ]
 const fourSources={WAVEFLOW_BENCH_LIBRARY:'1',WAVEFLOW_BENCH_POSTERS:'1',WAVEFLOW_BENCH_SOURCES:'4'}
 const batches=new Map([
   ['--performance',[
     ['four-source',fourSources],
+    ...[0,5000,10000].map(shared=>['distribution-'+shared,{...fourSources,WAVEFLOW_BENCH_VARIETY:String(shared)}]),
     ['lifecycle',{WAVEFLOW_BENCH_SWITCH:'1',WAVEFLOW_BENCH_LIFECYCLE:'1'}]
   ]],
   ['smoke',[...smokeP0,...smokeP1]],['--p0',p0],['--p1',p1],['--all',[...p0,...p1]]
@@ -79,9 +83,9 @@ const batch=process.argv[2]??'smoke'
 const directory=new URL('.local/regression/',root)
 const suites=await selectCases(batch,process.argv.slice(3))
 if (!suites) {
-  throw new Error('Expected --p0, --p1, --all, --retry, --only, --compare, --compare-build or --performance')
+  throw new Error('Expected --p0, --p1, --all, --retry, --only, --startup, --render, --compare, --compare-build or --performance')
 }
-const report=new URL(batch.replace(/^--/,'')+'.json',directory)
+const report=new URL(batch==='--render' && process.argv.length>4?'render-selected.json':batch.replace(/^--/,'')+'.json',directory)
 const results={started:new Date().toISOString(),pending:suites.map(([name])=>name),completed:[]}
 
 /** 两侧分别构建到实验目录，保留片库计时点，隔离配置在应用启动前关闭自动更新。 */
@@ -119,11 +123,51 @@ async function buildSample(source,experiment,series) {
 
 /** 对照组与当前版本共用原生程序和采样驱动，每轮交替顺序，避免把预热差异归因于源码。 */
 async function selectCases(mode,args) {
+  if (mode==='--distribution-before' && args.length===1) {
+    return batches.get('--performance').filter(([name])=>name.startsWith('distribution-')).map(([name,options])=>[
+      name,{...options,WAVEFLOW_TEST_ROOT:resolve(args[0]),WAVEFLOW_BENCH_SERIES:'before'}
+    ])
+  }
   if (mode==='--retry') {
     return retryCases()
   }
+  if (mode==='--startup' || mode==='--render') {
+    const [rounds='3',...selected]=args
+    const profiles=mode==='--startup'
+      ?['startup','startup-built','startup-file','startup-drag']
+      :['startup-launch','startup-built','startup-audio',...renderCases]
+    if (!/^(?:[1-9]|10)$/.test(rounds) || selected.some(name=>mode!=='--render' || !profiles.includes(name))) {
+      throw new Error('Expected '+mode+' [1-10]'+(mode==='--render'?' ['+profiles.join(' ')+']':''))
+    }
+    const scenarios=await selectCases('--only',selected.length?selected:profiles)
+    const runs=[]
+    for (let round=1;round<=Number(rounds);round++) {
+      for (const [name,options] of scenarios) {
+        runs.push([name+'-'+round,options])
+      }
+      scenarios.reverse()
+    }
+    return runs
+  }
   if (mode==='--only') {
     const cases=new Map([...p0,...p1,...batches.get('--performance')])
+    cases.set('buffer',{WAVEFLOW_BUFFER_TEST:'1'})
+    cases.set('startup',{WAVEFLOW_BUFFER_TEST:'startup'})
+    const builtPlayer={
+      WAVEFLOW_BENCH_BUILT:'1',WAVEFLOW_BENCH_SERIES:'startup',
+      WAVEFLOW_TEST_ROOT:fileURLToPath(new URL('../dist/',import.meta.url))
+    }
+    cases.set('startup-built',{...builtPlayer,WAVEFLOW_BUFFER_TEST:'startup'})
+    cases.set('startup-file',{...builtPlayer,WAVEFLOW_BUFFER_TEST:'file'})
+    cases.set('startup-drag',{...builtPlayer,WAVEFLOW_BUFFER_TEST:'drag'})
+    cases.set('startup-audio',{...builtPlayer,WAVEFLOW_BUFFER_TEST:'audio'})
+    cases.set('startup-launch',{...builtPlayer,WAVEFLOW_BUFFER_TEST:'launch'})
+    for (const profile of renderCases) {
+      cases.set(profile,{...builtPlayer,WAVEFLOW_BUFFER_TEST:profile})
+    }
+    if (process.env.WAVEFLOW_TEST_DISC) {
+      cases.set('disc',{WAVEFLOW_TEST_DISC:resolve(process.env.WAVEFLOW_TEST_DISC)})
+    }
     if (!args.length || args.some(name=>!cases.has(name))) {
       throw new Error('Specify known desktop regression names')
     }
@@ -171,7 +215,7 @@ function checkpoint() {
 }
 
 /** 只编译一次；各场景串行独占测试端口，单项断言失败不跳过后续回归。 */
-function regression() {
+function regression(cacheRoot) {
   mkdirSync(directory,{recursive:true})
   checkpoint()
   if (!suites.length) {
@@ -188,14 +232,33 @@ function regression() {
   for (const [name,options] of suites) {
     const start=Date.now()
     console.log(JSON.stringify({batch,name}))
+    const measure=batch==='--startup' || batch==='--render'
+    const cache=cacheRoot?resolve(cacheRoot,name.replace(/-\d+$/,'')):undefined
+    const before=cache?cacheFiles(cache):0
     const run=spawnSync(process.execPath,['scripts/e2e.mjs'],{
-      cwd:new URL('apps/desktop/',root),env:{...env,...options},stdio:'inherit'
+      cwd:new URL('apps/desktop/',root),env:{...env,...options,WAVEFLOW_TEST_CACHE:cache},
+      stdio:measure?['ignore','pipe','inherit']:'inherit',encoding:'utf8'
     })
-    if (run.status!==0) {
+    const entry={name,ms:Date.now()-start,code:run.status??1}
+    if (cache) {
+      entry.shaderFiles=[before,cacheFiles(cache)]
+      if (entry.shaderFiles[1]===0 || (!name.endsWith('-1') && !before)) {
+        console.error('Missing persistent shader cache for '+name)
+        entry.code=1
+      }
+    }
+    if (measure && run.stdout) {
+      process.stdout.write(run.stdout)
+      if (run.status===0) {
+        const {checks}=JSON.parse(run.stdout.trim().split('\n').at(-1))
+        entry.samples=checks.filter(check=>typeof check==='object')
+      }
+    }
+    if (entry.code!==0) {
       failed.push(name)
     }
     results.pending.shift()
-    results.completed.push({name,ms:Date.now()-start,code:run.status??1})
+    results.completed.push(entry)
     checkpoint()
     if (run.signal || run.error) {
       throw run.error??new Error(name+': '+run.signal)
@@ -205,4 +268,20 @@ function regression() {
   return failed.length?1:0
 }
 
-process.exitCode=regression()
+function cacheFiles(cache) {
+  mkdirSync(cache,{recursive:true})
+  return readdirSync(cache,{recursive:true,withFileTypes:true}).filter(file=>file.isFile()).length
+}
+
+let cacheRoot
+try {
+  if (batch==='--render') {
+    mkdirSync(env.CARGO_TARGET_DIR,{recursive:true})
+    cacheRoot=mkdtempSync(resolve(env.CARGO_TARGET_DIR,'render-cache-'))
+  }
+  process.exitCode=regression(cacheRoot)
+} finally {
+  if (cacheRoot && dirname(cacheRoot)===env.CARGO_TARGET_DIR) {
+    rmSync(cacheRoot,{recursive:true,force:true,maxRetries:2})
+  }
+}

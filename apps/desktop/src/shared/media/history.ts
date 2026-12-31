@@ -35,15 +35,21 @@ export async function clearHistory() {
   }
 }
 
+/** 首次开片时可并行查询；重连须等新地址可用后再取进度，避免漏掉断网期间的更新。 */
+export async function resumeDetails(item:Selection) {
+  await pending
+  return invoke<Details>('item_details',{id:item.id,key:item.key}).catch(()=>undefined)
+}
+
 /** 新版记录来自 SQLite；旧版断点和单独打开的本机文件从原键回退。 */
-export async function readPosition(item:Selection,version?:string,multi=false,account?:SavedTitle[],recovering=false):Promise<{position:number,unavailable?:boolean,remoteUpdated?:number}> {
+export async function readPosition(item:Selection,version?:string,multi=false,account?:SavedTitle[],recovering=false,prepared?:ReturnType<typeof resumeDetails>):Promise<{position:number,unavailable?:boolean,remoteUpdated?:number}> {
   const legacy=Number(localStorage.getItem(playbackKey('position',item.id,item.key,version)))
   if (!item.id) {
     return {position:legacy}
   }
   await pending
   if (version && item.key.startsWith('video:')) {
-    const request=invoke<Details>('item_details',{id:item.id,key:item.key}).catch(()=>undefined)
+    const request=prepared??resumeDetails(item)
     const [local,details]=await Promise.all([
       invoke<SavedTitle|null>('saved_progress',{id:item.id,key:item.key,version}).catch(()=>null),
       Promise.race([request,new Promise<undefined>(resolve=>window.setTimeout(()=>resolve(undefined),1200))])

@@ -66,6 +66,7 @@ export function qualityRate(entry:Quality,options:Quality[]=[]) {
 }
 
 export interface QualitySample {
+  conserve?:boolean
   cache:number
   buffering:boolean
   bytesPerSecond:number
@@ -148,7 +149,8 @@ export class QualityMonitor {
     }
     this.previous={time:now,dropped:sample.decoderDropped}
     const throughput=sample.bytesPerSecond*8/Math.max(0.1,sample.speed)
-    const slow=sample.cache<1.5 && throughput>0 && throughput<sample.currentRate
+    const low=sample.cache/Math.max(0.25,sample.speed)<(sample.conserve?5:1.5)
+    const slow=low && throughput>0 && throughput<sample.currentRate
     const dropping=prior && sample.decoderDropped-prior.dropped>=elapsed*0.004
     this.network=sample.buffering || slow?this.network+1:0
     this.decoder=dropping?this.decoder+1:0

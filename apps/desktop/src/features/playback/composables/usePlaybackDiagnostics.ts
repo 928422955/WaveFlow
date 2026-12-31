@@ -44,8 +44,8 @@ export function usePlaybackDiagnostics(names:Ref<Intl.DisplayNames>,seekSerial:(
     const fill=rate===undefined?'':rate.toFixed(1)+'×'
     if (!detailed.value) {
       const frameRate=signal.fps?Number(signal.fps.toFixed(3))+' fps':''
-      const transfer=signal.transfer.toLowerCase()
-      const range=['pq','hlg'].includes(transfer)?'HDR '+transfer.toUpperCase():''
+      const mapped=signal.dynamicRange && ['srgb','bt.1886','gamma2.2'].includes(signal.targetTransfer)
+      const range=mapped?signal.dynamicRange+' → SDR':signal.dynamicRange
       const primary=[snap.width+' × '+snap.height,frameRate,snap.codec.toUpperCase(),range].filter(Boolean).join('  ·  ')
       const sound=[audioTrack?.codec?.toUpperCase(),signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz'].filter(Boolean).join('  ·  ')
       const timing=[snap.decoder==='no'?t('soft'):snap.decoder,t('frameLoss')+' '+(snap.decoderDropped+snap.dropped),
@@ -65,22 +65,35 @@ export function usePlaybackDiagnostics(names:Ref<Intl.DisplayNames>,seekSerial:(
     add(speedLabel,speed)
     if (signal.network || signal.cacheEnd!==null) {
       add('bufferSpeed',fill)
-      add('buffer',buffered,signal.cacheEnd!==null && signal.cacheEnd>=0?clock(signal.cacheEnd):'')
+      const usage=signal.forwardBytes!=null && signal.bufferBytes?
+        Math.round(signal.forwardBytes/1048576)+' / '+Math.round(signal.bufferBytes/1048576)+' MiB':''
+      add('buffer',buffered,usage,signal.cacheEnd!==null && signal.cacheEnd>=0?clock(signal.cacheEnd):'')
+      if (signal.network && signal.stalls!=null) {
+        add('stallCount',String(signal.stalls))
+      }
+    }
+    if (signal.startup?.frameMs!=null) {
+      const startup=signal.startup
+      add('frameReady',startup.frameMs+' ms',startup.firstByteMs!=null?'TTFB '+startup.firstByteMs+' ms':'')
     }
     rows.push([t('video'),''])
     add('resolution',snap.width+' × '+snap.height,snap.codec.toUpperCase())
     add('bitrate',streamRate(signal.videoBitrate))
     add('rate',signal.fps && Number(signal.fps.toFixed(3))+' fps',signal.displayHz && signal.displayHz.toFixed(2)+' Hz')
     add('fpsEstimate',signal.estimatedFps && signal.estimatedFps.toFixed(2)+' fps')
-    add('signal',signal.primaries,signal.transfer,signal.pixelFormat,colorRange(signal.inputLevels))
-    add('targetColor',signal.targetPrimaries,signal.sdrShader?'sRGB':signal.targetTransfer,colorRange(signal.outputLevels))
-    add('decode',snap.decoder==='no'?t('soft'):snap.decoder,snap.renderer)
+    add('signal',signal.dynamicRange,signal.primaries,signal.transfer,signal.pixelFormat,colorRange(signal.inputLevels))
+    const display=signal.displayHdr==null?'':signal.displayHdr?'Windows HDR':'Windows SDR'
+    add('targetColor',signal.targetPrimaries,signal.sdrShader?'sRGB':signal.targetTransfer,colorRange(signal.outputLevels),display)
+    add('decode',snap.decoder==='no'?t('soft'):snap.decoder,snap.renderer,signal.deinterlacing?t('deinterlace'):'')
+    if (signal.deband || signal.upscaler==='ewa_lanczossharp') {
+      add('pictureProcessing',signal.deband?t('reduceBanding'):'',signal.upscaler==='ewa_lanczossharp'?'EWA LanczosSharp':'')
+    }
     add('frameLoss',snap.decoderDropped+' / '+snap.dropped)
     if (audioTrack) {
       rows.push([t('audio'),''])
       add('audioInput',audioTrack.codec?.toUpperCase(),signal.audioChannels,signal.audioRate && signal.audioRate/1000+' kHz')
       add('bitrate',streamRate(signal.audioBitrate))
-      add('output',signal.audioOutput,signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz',signal.nightMode?t('nightMode'):'')
+      add('output',signal.audioOutput,signal.outputFormat?.startsWith('spdif-')?signal.outputFormat:signal.speakers,signal.sampleRate && signal.sampleRate/1000+' kHz',signal.nightMode?t('nightMode'):'')
       add('sync',snap.avsync===null?'—':Math.round(snap.avsync*1000)+' ms')
     }
     for (const track of snap.tracks.filter(entry=>entry.kind==='sub' && entry.selected)) {

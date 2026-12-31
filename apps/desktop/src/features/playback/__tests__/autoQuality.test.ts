@@ -82,6 +82,14 @@ describe('自动画质',()=>{
     expect(sample(new QualityMonitor(),0,6,{display:600})).toEqual([low])
     expect(sample(new QualityMonitor(),0,6,{currentRate:500000})).toEqual([])
   })
+  it('低缓存且连续带宽不足时提前降档，单次波动或读取空闲不算',()=>{
+    const monitor=new QualityMonitor()
+    expect(sample(monitor,0,3,{cache:4})).toEqual([])
+    expect(sample(monitor,3,2,{cache:4,conserve:true})).toEqual([])
+    expect(sample(monitor,5,4,{cache:4,conserve:true,bytesPerSecond:0})).toEqual([])
+    expect(sample(monitor,9,3,{cache:4,conserve:true})).toEqual([medium])
+  })
+
   it('短时抖动、缓存充足、请求空闲或间断采样不触发转码',()=>{
     const monitor=new QualityMonitor()
     expect(sample(monitor,0,2)).toEqual([])

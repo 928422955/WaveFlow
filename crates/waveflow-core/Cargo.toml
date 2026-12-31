@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = ["desktop"]
+mobile-streaming = []
 desktop = [
     "dep:axum", "dep:encoding_rs", "dep:futures-util", "dep:keyring",
     "dep:imagesize", "dep:libloading", "dep:regex", "dep:rusqlite", "dep:walkdir", "serde_json/raw_value",

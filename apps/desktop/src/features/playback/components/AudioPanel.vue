@@ -7,7 +7,7 @@ import { usePlaybackUi } from '../composables/playbackContext'
 const ui=usePlaybackUi('audio')
 const {
   audio,selectedAudio,action,trackLabel,t,soundOptions,soundProfile,menuOpen,adjust,nightMode,
-  editingDefaults,deviceOptions,device,stereo,channelOptions,adjustAudio,state,value
+  editingDefaults,deviceOptions,device,channels,channelOptions,outputMode,modeOptions,adjustAudio,state,value
 }=ui
 </script>
 
@@ -30,7 +30,15 @@ const {
     </div>
     <button class="row" data-testid="audio-defaults" @click="editingDefaults=true"><span class="spacer">{{t('playbackDefaults')}}</span><ChevronRight/></button>
     <div class="row"><small class="spacer">{{t('outputDevice')}}</small><ChoiceMenu test-id="audio-device" :options="deviceOptions" :label="t('outputDevice')" :model-value="device" @opened="menuOpen=$event" @update:model-value="adjust('audioDevice',$event)"/></div>
-    <div class="row"><small class="spacer">{{t('channelMode')}}</small><ChoiceMenu test-id="channels" :label="t('channelMode')" :model-value="stereo?'stereo':'auto'" :options="channelOptions" @opened="menuOpen=$event" @update:model-value="adjust('stereo',$event==='stereo')"/></div>
+    <div v-if="device.startsWith('wasapi/')" class="row">
+      <small class="spacer">{{t('outputMode')}}</small>
+      <ChoiceMenu test-id="output-mode" :label="t('outputMode')" :model-value="outputMode" :options="modeOptions" @opened="menuOpen=$event" @update:model-value="adjust('mode',$event)"/>
+    </div>
+    <div class="row">
+      <small class="spacer">{{t('channelMode')}}</small>
+      <span v-if="soundProfile==='headphones'">{{t('stereo')}}</span>
+      <ChoiceMenu v-else test-id="channels" :label="t('channelMode')" :model-value="channels" :options="channelOptions" @opened="menuOpen=$event" @update:model-value="adjust('channels',$event)"/>
+    </div>
     <div class="row sound-delay">
       <label class="spacer" for="sound-offset">{{t('audioDelay')}}</label>
       <button data-testid="audio-minus" :aria-label="t('earlierAudio')" @click="adjustAudio((state?.audioDelay??0)-0.1)">−</button>

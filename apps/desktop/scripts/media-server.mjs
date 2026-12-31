@@ -546,9 +546,11 @@ async function handleFn(request,response,url,played,fixture) {
           }
         }
         const count=Math.min(limit,10000-start)
+        const shared=Number(process.env.WAVEFLOW_BENCH_VARIETY??10000)
+        const source=fixture.archive?(server==='emby'?2:3):server==='emby'?1:0
         const items=Array.from({length:count},(_,index)=>({
-          Id:'film'+(start+index),Name:'Film '+(9999-start-index),Type:'Movie',ProductionYear:2026,
-          ProviderIds:{Tmdb:start+index+1},ImageTags:fixture.posters?{Primary:'cover'+(start+index)}:undefined
+          Id:'film'+(start+index),Name:'Film '+(9999-start-index)+(start+index>=shared?' · '+source:''),Type:'Movie',ProductionYear:2026,
+          ProviderIds:{Tmdb:start+index+1+(start+index>=shared?source*10000:0)},ImageTags:fixture.posters?{Primary:'cover'+(start+index)}:undefined
         }))
         response.end(JSON.stringify({Items:items,TotalRecordCount:10000}))
         fixture.directoryEnd=performance.now()

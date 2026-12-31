@@ -130,6 +130,32 @@ it('只重算有变更的作品，撤销进度和收藏后恢复默认来源，�
   }
 })
 
+it('大库让出绘制帧后再检查请求，取消期间不发布半份索引',async()=>{
+  const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
+  const library=useMovieLibrary(sources,shallowRef(sources.value[0]),shallowRef([]),
+    shallowRef(new Set<string>()),shallowRef(new Set<string>()))
+  const large=movie('first',null,123)
+  large.item.name='a'.repeat(2*1024*1024)
+  const replacement=movie('second',null,456)
+  const encode=(hit:typeof large)=>new TextEncoder().encode(JSON.stringify([[hit],0,0])).buffer
+  vi.mocked(invoke).mockResolvedValueOnce(encode(large)).mockResolvedValueOnce(encode(replacement))
+  let release:FrameRequestCallback|undefined
+  vi.stubGlobal('requestAnimationFrame',(callback:FrameRequestCallback)=>{release=callback})
+  try {
+    const pending=library.load()
+    await vi.waitFor(()=>expect(release).toBeDefined())
+    expect(library.works.value).toHaveLength(0)
+    library.invalidate(true)
+    await library.load()
+    release!(0)
+    await pending
+    expect(library.works.value.map(work=>work.recommended)).toEqual([replacement])
+  } finally {
+    vi.unstubAllGlobals()
+    vi.mocked(invoke).mockReset()
+  }
+})
+
 it('同长度换库后迟到的旧响应不能覆盖新目录，旧索引仍指向原来的文件',async()=>{
   const sources=shallowRef<Source[]>(['first','second'].map(id=>({id,name:id,kind:'emby',endpoint:''})))
   const library=useMovieLibrary(sources,shallowRef(sources.value[0]),shallowRef([]),

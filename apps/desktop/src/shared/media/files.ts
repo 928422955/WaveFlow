@@ -1,16 +1,35 @@
 import { type Item, type Selection, type Indexed } from './types'
 
 export const naturalOrder=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'})
-export const videoExtensions=['mkv','mp4','mov','avi','webm','m4v','ts','m2ts','flv','wmv','mts','mpg','mpeg']
+export const videoExtensions=['mkv','mp4','mov','avi','webm','m4v','ts','m2ts','flv','wmv','mts','mpg','mpeg','iso','bdmv','mpls']
 export const subtitleExtensions=['srt','ass','ssa','vtt','sup','idx']
+
+/** 原盘只接收标准索引与五位编号的播放列表，实际路径由原生端复核。 */
+function fileName(path:string) {
+  const parts=path.split(/[\\/]/)
+  const name=parts.at(-1)??''
+  const extension=name.split('.').pop()?.toLowerCase()??''
+  switch (extension) {
+    case 'bdmv':
+      return /^index\.bdmv$/i.test(name) && parts.at(-2)?.toLowerCase()==='bdmv'?parts.at(-3):undefined
+    case 'mpls':
+      return /^\d{5}\.mpls$/i.test(name) && parts.at(-2)?.toLowerCase()==='playlist' && parts.at(-3)?.toLowerCase()==='bdmv'?parts.at(-4):undefined
+    default:
+      return videoExtensions.includes(extension)?name:undefined
+  }
+}
 
 /** 文件选择器与拖放共用临时播放队列，不把单个视频的父目录添加为来源。 */
 export function fileQueue(paths:string[]):Selection[] {
-  const files=[...new Set(paths)]
-  if (!files.length || files.some(path=>!videoExtensions.includes(path.split('.').pop()?.toLowerCase()??''))) {
-    return []
+  const entries:Selection[]=[]
+  for (const key of new Set(paths)) {
+    const name=fileName(key)
+    if (!name) {
+      return []
+    }
+    entries.push({key,id:null,name})
   }
-  return files.map(key=>({key,id:null,name:key.split(/[\\/]/).at(-1)??key}))
+  return entries
 }
 
 

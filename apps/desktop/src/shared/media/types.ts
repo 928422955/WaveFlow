@@ -93,7 +93,7 @@ export interface Track {
   forced:boolean
 }
 
-export type SourceSubtitle=Pick<Track,'title'|'lang'|'forced'>
+export type SourceSubtitle=Pick<Track,'title'|'lang'|'forced'> & {format?:string}
 export interface CachedSubtitle {
   provider?:'open'|'remote'|'xunlei'
   path?:string
@@ -103,7 +103,11 @@ export interface CachedSubtitle {
 }
 
 export interface Snapshot {
+  sourceFps?:number
+  conserve?:boolean
+  frameReady?:boolean
   audioRevision?:number
+  bitstream?:boolean
   network?:boolean
   staleOpening?:boolean
   syncFailed?:boolean
@@ -116,12 +120,36 @@ export interface Snapshot {
     audioRate:number|null
     cacheEnd:number|null
     cacheSeconds:number|null
+    bufferBytes?:number|null
+    forwardBytes?:number|null
+    stalls?:number
+    recoverySeconds?:number
+    startup?:{
+      viewMs:number
+      beforePlayMs:number
+      engineReused:boolean
+      sessionWaitMs:number
+      engineMs:number
+      dispatchMs:number
+      decodedMs:number|null
+      videoConfigMs:number|null
+      resolveMs:number
+      firstByteMs:number|null
+      loadedMs:number|null
+      frameMs:number|null
+      clockMs:number|null
+    }
     network:boolean
     transcoding:boolean
     fps:number|null
     estimatedFps:number|null
     displayHz:number|null
     targetTransfer:string
+    dynamicRange?:string
+    upscaler?:string
+    deband?:boolean
+    deinterlacing?:boolean
+    displayHdr?:boolean|null
     targetPrimaries:string
     inputLevels?:string
     outputLevels?:string
@@ -139,6 +167,7 @@ export interface Snapshot {
     transfer:string
     sdrShader?:boolean
     audioOutput:string
+    outputFormat?:string
     speakers:string
     sampleRate:number|null
     bytesPerSecond:number|null

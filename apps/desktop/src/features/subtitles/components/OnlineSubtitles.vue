@@ -5,10 +5,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { subtitleDirectory } from '@/features/settings/model/settings'
 import { ArrowLeft, Eye, LoaderCircle, Search, X } from 'lucide-vue-next'
 import SubtitleTranscript from './SubtitleTranscript.vue'
+import SubtitleFormatMenu from './SubtitleFormatMenu.vue'
 import { useXunleiSearch } from '../composables/useXunleiSearch'
 import { reviewed, reviewScope, rateSubtitle } from '../model/subtitleReviews'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
-import { languageName, type CachedSubtitle, type Details, type Selection } from '@/shared/media/domain'
+import { languageName, subtitleFormat, type CachedSubtitle, type Details, type Selection } from '@/shared/media/domain'
 
 import { aggregateSubtitles, episodeTags, matchesEpisode, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, subtitleTerm, type SubtitleProfile, type SubtitleHit as Candidate } from '../model/subtitleSearch'
 
@@ -37,6 +38,7 @@ let revision=0
 const notice=ref('')
 const applyError=ref('')
 const language=ref(searchLanguage(props.preferred,locale.value))
+const format=ref('all')
 const remote=ref<Candidate[]>([])
 const fetchingRemote=ref(false)
 const requestedEpisode=computed(()=>episodeTags(lastQuery.value)[0]??episode.value)
@@ -47,9 +49,14 @@ const languages=computed(()=>{
   const codes=new Set(['zh','zh-Hant','en','ja','ko',...aggregate.value.flatMap(item=>item.codes)])
   return [...Array.from(codes,value=>({value,label:displayLanguage(value)})),{value:'all',label:t('all')}]
 })
-const visibleResults=computed(()=>aggregate.value.filter(item=>language.value==='all'||item.codes.includes(language.value)))
+const languageResults=computed(()=>aggregate.value.filter(item=>language.value==='all'||item.codes.includes(language.value)))
+const visibleResults=computed(()=>format.value==='all'?languageResults.value:
+  languageResults.value.filter(item=>subtitleFormat(item.name)===format.value))
 const displayedResults=computed(()=>visibleResults.value.slice(0,limit.value).map(item=>({...item,...subtitleDisplay(item)})))
 const visibleFiles=computed(()=>files.value.filter(file=>{
+  if (format.value!=='all' && subtitleFormat(file.name)!==format.value) {
+    return false
+  }
   const codes=subtitleLanguages('',file.name)
   return matchesEpisode(file.name,requestedEpisode.value) && (!codes.length || language.value==='all' || codes.includes(language.value))
 }))
@@ -119,7 +126,7 @@ function publishDomestic(title:string,entries:Candidate[]) {
   if (entries.length) {
     matched.value=title
   }
-  if (hadMatches && !visibleResults.value.length && language.value!=='all') {
+  if (format.value==='all' && hadMatches && !visibleResults.value.length && language.value!=='all') {
     language.value='all'
     return
   }
@@ -377,9 +384,11 @@ onBeforeUnmount(()=>{
   revision++
   remoteRevision++
 })
-watch(language,(current,previous)=>{
+watch([format,language],()=>{
   applyError.value=''
   limit.value=24
+})
+watch(language,(current,previous)=>{
   if (current!=='all' && serverLanguage(current)!==serverLanguage(previous)) {
     remote.value=[]
     void searchRemote(revision)
@@ -408,7 +417,14 @@ watch(language,(current,previous)=>{
       <div v-else-if="applying || !aggregate.length && (notice || busy)" class="sub-status" role="status">
         <LoaderCircle v-if="busy || applying"/>{{busy || applying?t('loading'):t(notice)}}
       </div>
-      <div v-if="selected" class="sub-results">
+      <div v-if="selected || aggregate.length || lastQuery && !busy" class="row sub-filter">
+        <small class="cut spacer" :title="matched">{{matched}}</small>
+        <small v-if="selected">{{visibleFiles.length}}</small>
+        <small v-else-if="visibleResults.length">{{limit<visibleResults.length?limit+' / ':''}}{{visibleResults.length}}</small>
+        <SubtitleFormatMenu v-model="format" test-id="sub-format"/>
+        <ChoiceMenu v-if="languages.length>1" v-model="language" compact test-id="sub-language" :options="languages" :label="t('subLanguage')"/>
+      </div>
+      <div v-if="selected" :key="format+language" class="sub-results">
         <small v-if="!visibleFiles.length" role="status">{{t('noSub')}}</small>
         <div v-for="file in visibleFiles" :key="file.index" class="sub-hit">
           <button :disabled="applying" class="candidate" :title="file.name" @click="choose(selected,file)"><span class="cut">{{file.name}}</span></button>
@@ -416,13 +432,9 @@ watch(language,(current,previous)=>{
         </div>
       </div>
       <template v-else-if="aggregate.length || lastQuery && !busy">
-        <div class="row sub-filter">
-          <small class="cut spacer" :title="matched">{{matched}}</small>
-          <small v-if="visibleResults.length">{{limit<visibleResults.length?limit+' / ':''}}{{visibleResults.length}}</small>
-          <ChoiceMenu v-if="languages.length>1" v-model="language" compact test-id="sub-language" :options="languages" :label="t('subLanguage')"/>
-        </div>
-        <div v-if="aggregate.length && !visibleResults.length" class="sub-status" data-testid="no-language" role="status">{{busy?t('loading'):t('noLanguage')}}</div>
-        <div v-if="visibleResults.length" :key="language" class="sub-results">
+        <div v-if="aggregate.length && !languageResults.length" class="sub-status" data-testid="no-language" role="status">{{busy?t('loading'):t('noLanguage')}}</div>
+        <div v-else-if="languageResults.length && !visibleResults.length" class="sub-status" data-testid="no-format" role="status">{{busy?t('loading'):t('noFormat',{format:format.toUpperCase()})}}</div>
+        <div v-if="visibleResults.length" :key="format+language" class="sub-results">
           <div v-for="result in displayedResults" :key="(result.provider??'assrt')+result.id" class="sub-hit">
             <button data-testid="sub-result" :data-languages="result.codes.join(' ')" :data-provider="result.provider??(result.path?'local':'assrt')" :disabled="applying" class="candidate" :title="result.name" @click="choose(result)">
               <span class="row"><span class="cut spacer">{{result.title}}</span><small v-if="result.format" class="sub-format">{{result.format}}</small></span>

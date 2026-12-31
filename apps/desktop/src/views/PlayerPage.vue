@@ -9,5 +9,5 @@ const {
 </script>
 
 <template>
-  <Player v-if="playing" :ref="playback.player" :item="playing" :intent="intent" :queue="queue" :account="shelf" :dragging="dragging" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" @renew="renewPlayback" />
+  <Player v-if="playing" :ref="playback.player" :item="playing" :intent="intent" :queue="queue" :account="shelf" :dragging="dragging" @detach="playback.detachPlayer" @close="leavePlayer" @change="intent=undefined;playing=$event" @storage-error="fail('storage')" @renew="renewPlayback" />
 </template>

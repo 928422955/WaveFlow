@@ -532,7 +532,7 @@ fn media_info(item: &Value, source: &Value) -> MediaInfo {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Version {
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", feature = "mobile-streaming"))]
     #[serde(skip)]
     pub(crate) hls: Option<crate::fnos::playback::HlsOffer>,
     #[serde(skip)]
@@ -591,7 +591,7 @@ pub(crate) fn choose_version<'a>(
                 .map(|value| format!(" · {value}p"))
                 .unwrap_or_default();
             Version {
-                #[cfg(feature = "desktop")]
+                #[cfg(any(feature = "desktop", feature = "mobile-streaming"))]
                 hls: crate::fnos::playback::HlsOffer::from_source(source),
                 size: source["Size"].as_u64().filter(|size| *size > 0),
                 info: None,
@@ -617,7 +617,6 @@ pub struct Sidecar {
     pub title: String,
     pub lang: String,
     pub forced: bool,
-    #[serde(skip)]
     format: String,
     #[serde(skip)]
     urls: Vec<Url>,
@@ -779,6 +778,10 @@ pub fn media(path: &Path) -> bool {
 
 /// 桌面本地片库允许 STRM；不扩展 WebDAV、系统打开和视频解码器的文件白名单。
 pub(crate) fn local_media(path: &Path) -> bool {
+    #[cfg(feature = "desktop")]
+    if crate::disc::candidate(path) {
+        return true;
+    }
     media(path)
         || cfg!(feature = "desktop")
             && path
@@ -791,6 +794,16 @@ fn local_target(root: &str, key: &str) -> Result<Target> {
     let path = local_path(root, key)?;
     if !local_media(&path) || !path.is_file() {
         return Err("invalid".into());
+    }
+    #[cfg(feature = "desktop")]
+    if crate::disc::candidate(&path) {
+        if let Some(folder) = crate::disc::root(&path) {
+            let source = Path::new(root).canonicalize().map_err(|_| "missing")?;
+            if !folder.starts_with(source) {
+                return Err("invalid".into());
+            }
+        }
+        return Ok(Target::File(path.to_string_lossy().into_owned()));
     }
     if media(&path) {
         return Ok(Target::File(path.to_string_lossy().into_owned()));
@@ -1750,7 +1763,7 @@ pub(crate) fn local_path(root: &str, key: &str) -> Result<std::path::PathBuf> {
 fn local_items(root: &str, key: &str) -> Result<Vec<Item>> {
     let directory = local_path(root, key)?;
     let mut items = Vec::new();
-    for entry in fs::read_dir(directory).map_err(|_| "missing")?.flatten() {
+    for entry in fs::read_dir(&directory).map_err(|_| "missing")?.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -1759,6 +1772,21 @@ fn local_items(root: &str, key: &str) -> Result<Vec<Item>> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = Path::new(key).join(&name);
+        #[cfg(feature = "desktop")]
+        if kind.is_dir() && crate::disc::index(&entry.path()).is_some() {
+            let title = directory
+                .file_name()
+                .unwrap_or_else(|| "Blu-ray".as_ref())
+                .to_string_lossy();
+            items.push(Item {
+                feature: None,
+                key: child.join("index.bdmv").to_string_lossy().into_owned(),
+                name: title.into_owned(),
+                folder: false,
+                detail: "Blu-ray".into(),
+            });
+            continue;
+        }
         items.push(Item {
             feature: None,
             key: child.to_string_lossy().into_owned(),
@@ -2180,6 +2208,27 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items[0].folder);
         assert!(local_items(root, "..").is_err());
+    }
+
+    /// 原盘根目录作为来源时也应能直接选片，不允许从 BDMV 内部越出来源根。
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn disc_source() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().to_str().unwrap();
+        let bdmv = folder.path().join("BDMV");
+        fs::create_dir_all(bdmv.join("PLAYLIST")).unwrap();
+        fs::create_dir_all(bdmv.join("STREAM")).unwrap();
+        fs::write(bdmv.join("index.bdmv"), b"INDX0200").unwrap();
+        let items = local_items(root, "").unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].folder);
+        assert_eq!(items[0].detail, "Blu-ray");
+        assert!(matches!(
+            local_target(root, &items[0].key),
+            Ok(Target::File(_))
+        ));
+        assert!(local_target(bdmv.to_str().unwrap(), "index.bdmv").is_err());
     }
 
     /// 只允许本地单行 HTTP 直链；扫描不展开文件，拒绝播放列表、认证信息和越界路径。

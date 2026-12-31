@@ -3,7 +3,7 @@ import { type Quality } from './autoQuality'
 import { type SavedTitle, type Selection, type Snapshot } from '@/shared/media/domain'
 
 export type PlaybackProps={item:Selection,queue:Selection[],account:SavedTitle[],dragging?:'video'|'subtitle',intent?:'resume'|'restart'}
-export type PlaybackEmit=((event:'close')=>void)&((event:'storageError')=>void)&((event:'renew')=>void)&((event:'change',item:Selection)=>void)
+export type PlaybackEmit=((event:'close')=>void)&((event:'storageError')=>void)&((event:'renew')=>void)&((event:'change',item:Selection)=>void)&((event:'detach',enabled:boolean)=>void)
 export type Panel='picture'|'speed'|'stats'|'tracks'|'contents'
 export type PlaybackClock=Pick<Snapshot,'position'|'duration'|'ended'>
 export type PlaybackCarry={position:number;paused:boolean;audio?:string;qualityId?:string;subHidden?:boolean;picture?:boolean}
@@ -17,7 +17,7 @@ export interface PlaybackCallbacks {
   rememberSubtitle(id:number):void
   submitControl(type:PlaybackControl,value:number|boolean):Promise<void>
   subtitleNotice(id:number,secondary?:boolean):void
-  adjust(type:'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'sdrTransfer'|'stereo'|'nightMode'|'soundProfile'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null):Promise<boolean>
+  adjust(type:'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'sdrTransfer'|'channels'|'mode'|'nightMode'|'soundProfile'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null):Promise<boolean>
   remember():void
   start(requested?:string,carry?:PlaybackCarry,quality?:Quality,retry?:boolean):Promise<void>
   applySource(index:number,automatic?:boolean,secondary?:boolean):Promise<number|undefined>

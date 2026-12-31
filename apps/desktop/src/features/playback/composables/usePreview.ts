@@ -81,7 +81,11 @@ export function usePreview(session:Ref<number>,time:Ref<number|undefined>) {
       if (hover===hoverId && target.value!==undefined && !cache.has(target.value)) {
         frame.value=url
       }
-    } catch {
+    } catch (error) {
+      if (error==='deferred' && revision===current) {
+        nextAt=performance.now()+900
+        return
+      }
       if (url) {
         URL.revokeObjectURL(url)
       }

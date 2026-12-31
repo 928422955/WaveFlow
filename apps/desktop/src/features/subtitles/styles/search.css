@@ -1,6 +1,8 @@
 .search-page { min-height: 0; display: flex; flex-direction: column; gap: 7px }
 .search-page>:not(.sub-results,.track-root) { flex: none }
 .online-panel .panel-head,.sub-filter { padding-left: 8px }
+.sub-filter { gap: 6px }
+.sub-filter .spacer { min-width: 0 }
 .online-panel .sub-search { height: 38px; padding-inline: 11px 5px; background: #0003; box-shadow: inset 0 0 0 1px #ffffff1a,inset 0 2px 5px #0002; border-radius: 13px; gap: 7px; margin-block: 1px 3px }
 .sub-search>svg { color: #fffb; width: 16px }
 .online-panel .sub-search:focus-within { box-shadow: inset 0 0 0 1px var(--accent) }

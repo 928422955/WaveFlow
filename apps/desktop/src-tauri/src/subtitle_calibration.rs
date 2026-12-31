@@ -1,6 +1,11 @@
 use super::{Control, Desktop, Result, Session, Snapshot};
 use serde::Deserialize;
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::SystemTime,
+};
 use tauri::State;
 use tempfile::NamedTempFile;
 use waveflow_core::subtitles::{Shift, retime, transcript};
@@ -9,6 +14,38 @@ pub(super) struct Calibration {
     active: i32,
     file: NamedTempFile,
     steps: Vec<Shift>,
+    original: Option<Identity>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Identity {
+    File(PathBuf, u64, SystemTime),
+    Sidecar(Vec<String>, u64),
+}
+
+/// 本地及缓存字幕需同时匹配完整路径、长度和修改时间；不可读时不沿用旧时间轴。
+fn file_identity(path: &Path) -> Option<Identity> {
+    let metadata = path.metadata().ok()?;
+    Some(Identity::File(
+        path.to_owned(),
+        metadata.len(),
+        metadata.modified().ok()?,
+    ))
+}
+
+/// 服务端字幕每次下载的临时路径不同，只认同一资源及相同正文。
+fn sidecar_identity(sidecar: &super::Sidecar, path: &Path) -> Option<Identity> {
+    let urls: Vec<_> = sidecar
+        .candidates()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if urls.is_empty() {
+        return None;
+    }
+    let mut digest = DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut digest);
+    Some(Identity::Sidecar(urls, digest.finish()))
 }
 
 #[derive(Deserialize)]
@@ -20,6 +57,68 @@ pub(super) enum Edit {
 }
 
 impl Session {
+    /// 自动切档前再次验证校准对应的文件，临时服务端轨道和已替换的文件不自动重开。
+    pub(super) fn timelines_recoverable(&self) -> bool {
+        self.calibrations.iter().all(|(track, current)| {
+            matches!(current.original, Some(Identity::File(..)))
+                && current.original == self.subtitle_identity(*track)
+                && current.file.path().is_file()
+        })
+    }
+
+    /// 仅在同一剪辑切档时转交临时文件；旧内核的轨号不能复用。
+    pub(super) fn take_timelines(&mut self) -> Vec<Calibration> {
+        let mut pending = std::mem::take(&mut self.pending_timelines);
+        pending.extend(self.calibrations.drain().map(|(_, current)| current));
+        pending.retain(|entry| entry.original.is_some());
+        pending
+    }
+
+    /// 原轨已按正常流程重新选中；副本挂载失败时仍保留可用原轨。
+    pub(super) fn restore_timeline(
+        &mut self,
+        track: i32,
+        title: &str,
+        lang: &str,
+        secondary: bool,
+    ) {
+        if self.pending_timelines.is_empty() {
+            return;
+        }
+        let Some(identity) = self.subtitle_identity(track) else {
+            return;
+        };
+        let Some(index) = self
+            .pending_timelines
+            .iter()
+            .position(|entry| entry.original.as_ref() == Some(&identity))
+        else {
+            return;
+        };
+        let mut current = self.pending_timelines.swap_remove(index);
+        let (Some(player), Some(path)) = (self.player.as_mut(), current.file.path().to_str())
+        else {
+            return;
+        };
+        let attached = if secondary {
+            player.attach_secondary(path, title, lang)
+        } else {
+            player.attach_named(path, title, lang)
+        };
+        if let Ok(active) = attached {
+            current.active = active;
+            self.calibrations.insert(track, current);
+        }
+    }
+
+    /// 按会话中的来源映射识别原始字幕，不通过片名、语言或展示标题猜测。
+    fn subtitle_identity(&self, track: i32) -> Option<Identity> {
+        if let Some((index, (_, file))) = self.files.iter().find(|(_, (id, _))| *id == track) {
+            return sidecar_identity(self.sidecars.get(*index)?, file.path());
+        }
+        file_identity(&self.original_subtitle(track).ok()?)
+    }
+
     /// 仅从当前会话查找原始文件；重算不使用已舍入的临时副本。
     fn original_subtitle(&self, track: i32) -> Result<PathBuf> {
         self.external
@@ -108,6 +207,7 @@ impl Session {
                 entry.kind == "sub" && entry.external && entry.id == track && entry.selected
             })
             .ok_or("cancelled")?;
+        let original = self.subtitle_identity(track);
         let player = self.player.as_mut().ok_or("playback")?;
         let next = if let Some(file) = file {
             let active = player.attach_named(
@@ -119,6 +219,7 @@ impl Session {
                 active,
                 file,
                 steps,
+                original,
             })
         } else {
             player.control(Control::Subtitle(track))?;
@@ -166,7 +267,9 @@ pub(super) async fn subtitle_calibrate(
             .unwrap_or_default();
         match edit {
             Edit::Apply(step) => {
-                if steps.is_empty() && session.calibrations.len() >= 8 {
+                if steps.is_empty()
+                    && session.calibrations.len() + session.pending_timelines.len() >= 8
+                {
                     return Err("tooLarge".into());
                 }
                 steps.push(step);
@@ -198,4 +301,38 @@ pub(super) async fn subtitle_calibrate(
     }
     session.install_timeline(track, steps, Some(file))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 即使复用了同一个数字轨号，字幕替换和停止播放后也不能恢复旧校准。
+    #[test]
+    fn changed_file_and_stopped_session_are_isolated() {
+        let source = NamedTempFile::new().unwrap();
+        let mut session = Session::default();
+        session.external.insert(source.path().to_owned(), 3);
+        let copy = NamedTempFile::new().unwrap();
+        let path = copy.path().to_owned();
+        session.calibrations.insert(
+            3,
+            Calibration {
+                active: 4,
+                file: copy,
+                steps: Vec::new(),
+                original: file_identity(source.path()),
+            },
+        );
+        assert!(session.timelines_recoverable());
+        std::fs::write(source.path(), b"replacement").unwrap();
+        assert!(!session.timelines_recoverable());
+        session.pending_timelines = session.take_timelines();
+        assert_eq!(session.pending_timelines.len(), 1);
+        session.restore_timeline(3, "same.srt", "", false);
+        assert_eq!(session.pending_timelines.len(), 1);
+        session.stop().unwrap();
+        assert!(!path.exists());
+        assert!(session.pending_timelines.is_empty());
+    }
 }

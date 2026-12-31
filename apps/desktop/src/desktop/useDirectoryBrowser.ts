@@ -11,7 +11,7 @@ export function useDirectoryBrowser(workspace:DesktopWorkspace,choose:(item:Item
   const {
     active,trail,singleLibrary,seasons,items,search,loading,failure,accountProgress,shelf,offline,expired,
     deferredSource,disconnected,smart,scanning,indexed,invalidateMovies,filtered,fail,directoryCache,updates,
-    stopChecking,past,future,begin,cancelScrape,cancelDav,metadataError,invalidate,detail,playing
+    stopChecking,past,future,begin,cancelScrape,cancelDav,metadataError,invalidate,detail,foreground:playing
   }=workspace
   const read=directoryReads(async(id,key,show)=>{
     let timer:number|undefined

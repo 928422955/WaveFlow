@@ -48,6 +48,26 @@ pub struct Quality {
 }
 
 impl Quality {
+    /// 只接受服务端可表达的档位，拒绝空分辨率和零码率。
+    pub fn new(resolution: String, bitrate: u64) -> Result<Self> {
+        let quality = Self {
+            resolution,
+            bitrate,
+        };
+        if quality.short_edge().is_none() || quality.bitrate == 0 {
+            return Err("qualityUnavailable".into());
+        }
+        Ok(quality)
+    }
+
+    pub fn resolution(&self) -> &str {
+        &self.resolution
+    }
+
+    pub fn bitrate(&self) -> u64 {
+        self.bitrate
+    }
+
     /// 将服务端的档位名称换算成短边上限，保留原始名称用于请求。
     pub(super) fn short_edge(&self) -> Option<u16> {
         let label = self.resolution.to_ascii_lowercase();
@@ -241,6 +261,34 @@ struct TrackChoice {
 }
 
 impl Output {
+    /// 原生播放器只提供已解析的轨道索引与序号，外挂字幕继续留在本机。
+    pub fn from_tracks(
+        duration: f64,
+        audio_index: Option<u32>,
+        audio_ordinal: u32,
+        subtitle_index: Option<u32>,
+        subtitle_ordinal: u32,
+        subtitle_enabled: bool,
+        stereo: bool,
+        sdr: bool,
+    ) -> Self {
+        let audio = Some(TrackChoice {
+            index: audio_index,
+            ordinal: audio_ordinal as usize,
+        });
+        let subtitle = subtitle_enabled.then(|| TrackChoice {
+            index: subtitle_index,
+            ordinal: subtitle_ordinal as usize,
+        });
+        Self {
+            duration,
+            audio,
+            subtitle,
+            stereo,
+            sdr,
+        }
+    }
+
     /// 仅映射原片内封轨。外挂字幕继续交给本机渲染，避免使用转码后的轨号反查原片。
     pub fn from_snapshot(snapshot: &Snapshot, stereo: bool, sdr: bool) -> Self {
         let selected = |kind: &str| {

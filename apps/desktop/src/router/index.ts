@@ -8,10 +8,12 @@ interface DesktopPages {
   settings:DesktopPage
 }
 
+export const loadPlayerPage=()=>import('@/views/PlayerPage.vue')
+
 const pages:DesktopPages={
   library:()=>import('@/views/LibraryPage.vue'),
   detail:()=>import('@/views/MediaDetailPage.vue'),
-  player:()=>import('@/views/PlayerPage.vue'),
+  player:loadPlayerPage,
   settings:()=>import('@/views/SettingsView.vue')
 }
 

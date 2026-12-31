@@ -1,5 +1,5 @@
 import { nextTick } from 'vue'
-import { readPosition } from '@/shared/media/history'
+import { readPosition, resumeDetails } from '@/shared/media/history'
 import { bufferLimit } from '@/features/settings/model/settings'
 import { StreamRecovery } from '../model/recovery'
 import { restoreAudio } from '../model/preferences'
@@ -11,6 +11,7 @@ import type { PlaybackState } from './usePlaybackState'
 import type { usePlaybackCommands } from './usePlaybackCommands'
 import { playbackRequest } from '../services/playback'
 import type { PlaybackCarry, PlaybackCallbacks } from '../model/session'
+import { nearEnd, snapshotInterval } from '../model/polling'
 
 /** 启动媒体并串行轮询，忽略已关闭或被替换的会话。 */
 export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof usePlaybackCommands>,
@@ -23,13 +24,29 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     syncEnabled,syncBlocked,menuOpen,contextOpen,loopStart,loopEnd,capturing,captureNotice,versions,version,
     mediaFps,resumeAt,scrubbing,subPreset,seekClock,recoveryTimeline,currentPosition,ready,resetDrag,audio,
     selectedSub,selectedAudio,resetScope,profileKey,preferredAudio,preferredSub,hasFileAudio,preferredSpeed,
-    aspect,sdr,sdrTransfer,adjustments,stereo,nightMode,soundProfile,adjustmentFailed,diagnosticsDue,
+    aspect,sdr,sdrTransfer,adjustments,adjustmentFailed,diagnosticsDue,
     resetDiagnostics,diagnosticRows,automaticQuality,renditions,rendition,qualityStatus,advance,resetAdvance,
-    progressKey
+    progressKey,immersive,detached
   }=model
+  let disc=false
+  let retryMain=false
+  let earlyDetails:ReturnType<typeof resumeDetails>|undefined
+  let startupDeadline=0
+
+  /** 版本确定后再选取断点，避免原盘加载时读取错误播放列表的记录。 */
+  function applyVersions(choices:typeof versions.value) {
+    versions.value=choices
+    resetScope()
+    if (version.value) {
+      localStorage.setItem(playbackKey('version',props.item.id,props.item.key),version.value)
+    }
+    positionRequest=readPosition(props.item,version.value,choices.length>1,props.account,!!recoveryTimeline.value,earlyDetails)
+    earlyDetails=undefined
+  }
 
   /** 轮询不重叠，切片或退出后丢弃迟到快照，所有时钟数据来自 mpv。 */
   async function poll(revision:number) {
+    runtime.timer=undefined
     if (revision!==runtime.generation || runtime.closing) {
       return
     }
@@ -38,13 +55,17 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
       const controlSerial=commands.capture()
       const waiting=seekClock.value.target!==undefined
       const canReport=syncEnabled.value && !syncBlocked.value && ready.value && !resumeAt.value && !waiting && scrubbing.value===undefined
-      const qualityDue=automaticQuality.value && !panel.value && performance.now()>=runtime.nextQualitySample
-      const details=!ready.value || (panel.value==='stats' && diagnosticsDue()) || qualityDue
-      const snap=await playbackRequest('snapshot',{details,syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && runtime.reportSeek})
+      const qualityDue=ready.value && automaticQuality.value && !panel.value && performance.now()>=runtime.nextQualitySample
+      const details=(panel.value==='stats' && diagnosticsDue()) || qualityDue
+      const targetReady=ready.value && !resumeAt.value && !waiting?playbackId.value:undefined
+      const snap=await playbackRequest('snapshot',{opening:!ready.value,details,targetReady,displayInfo:details && panel.value==='stats',syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && runtime.reportSeek})
       if (revision!==runtime.generation || runtime.closing) {
         return
       }
       commands.reconcile(controlSerial,snap,state.value)
+      if (targetReady && snap.frameReady && !snap.seeking && !snap.buffering && (snap.position>0 || snap.paused)) {
+        startupDeadline=0
+      }
       if (snap.staleOpening) {
         const carry=ready.value?{position:currentPosition.value,paused:!!state.value?.paused}:runtime.switching
         void start(version.value,carry)
@@ -56,8 +77,13 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         return
       }
       if (snap.failed) {
+        if (retryMain && !ready.value) {
+          retryMain=false
+          void start('')
+          return
+        }
         if (rendition.value) {
-          const carry=runtime.switching??{position:currentPosition.value,paused:!!state.value?.paused}
+          const carry=runtime.switching??{position:currentPosition.value,paused:!!state.value?.paused,qualityId:'direct',subHidden:!state.value?.subEnabled}
           void start(version.value,carry)
           qualityStatus.value='unavailable'
           return
@@ -98,7 +124,14 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         wake()
       }
       if (snap.loaded && !ready.value) {
-        mediaFps.value=snap.signal?.fps
+        if (disc) {
+          const playlists=await playbackRequest('disc_playlists',{generation:playbackId.value})
+          if (revision!==runtime.generation || runtime.closing) {
+            return
+          }
+          applyVersions(playlists)
+        }
+        mediaFps.value=snap.sourceFps??snap.signal?.fps
         localIntro.value=customIntro(localStorage.getItem(progressKey('intro')),snap.duration)
         void playbackRequest('chapters',{generation:playbackId.value}).then(entries=>{
           if (revision===runtime.generation) {
@@ -170,25 +203,6 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
             return
           }
         }
-        const soundOffset=Number(localStorage.getItem(progressKey('audioDelay')))
-        if (audio.value.length && localStorage.getItem('soundProfile')!==null) {
-          await adjust('soundProfile',soundProfile.value)
-          if (revision!==runtime.generation) {
-            return
-          }
-        }
-        if (localStorage.getItem('nightMode')!==null && audio.value.length) {
-          await adjust('nightMode',nightMode.value)
-          if (revision!==runtime.generation) {
-            return
-          }
-        }
-        if (soundOffset) {
-          await action('audioDelay',soundOffset)
-        }
-        if (revision!==runtime.generation) {
-          return
-        }
         const delay=Number(localStorage.getItem(progressKey('delay')))
         if (delay) {
           await action('delay',delay)
@@ -196,23 +210,29 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         if (revision===runtime.generation && localStorage.getItem('mute')==='true') {
           await action('mute',true)
         }
-        for (const name of ['volume','speed','scale','subPosition']) {
-          if (revision!==runtime.generation) {
-            return
-          }
+        if (revision!==runtime.generation || runtime.closing) {
+          return
+        }
+        await Promise.all(['volume','speed','scale','subPosition'].map(async name=>{
           const stored=name==='speed'?preferredSpeed():localStorage.getItem(name)
           if (stored!==null) {
             await action(name,Number(stored))
           }
-        }
+        }))
         if (revision!==runtime.generation) {
           return
+        }
+        if (audio.value.length) {
+          await commands.restoreOutput()
+          if (revision!==runtime.generation || runtime.closing) {
+            return
+          }
         }
         const intent=initialIntent
         initialIntent=undefined
         const carry=runtime.switching
         runtime.switching=undefined
-        const target=recoveryTimeline.value?.resolve(last.position,last.remoteUpdated)??carry?.position
+        const target=recoveryTimeline.value?.resolve(last.position,last.remoteUpdated)??(disc?undefined:carry?.position)
         const stayPaused=recoveryTimeline.value?.paused??carry?.paused
         recoveryTimeline.value=undefined
         resumeAt.value=target!==undefined?Math.min(target,Math.max(0,snap.duration-0.1)):intent==='restart'?0:runtime.lastPosition
@@ -241,7 +261,13 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         remember()
       }
       if (revision===runtime.generation && !runtime.closing) {
-        runtime.timer=window.setTimeout(()=>poll(revision),!snap.loaded?16:!waiting && seekClock.value.target===undefined?250:50)
+        runtime.timer=window.setTimeout(()=>poll(revision),snapshotInterval({
+          loaded:snap.loaded,
+          opening:performance.now()<startupDeadline && !resumeAt.value,
+          waiting:waiting || seekClock.value.target!==undefined,
+          hidden:immersive.value || detached.value,
+          nearEnd:nearEnd(snap)
+        }))
       }
     } catch {
       if (revision===runtime.generation) {
@@ -250,11 +276,27 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     }
   }
 
+  /** 控制栏重新出现时立即取一次最新状态，避免沿用降频期间的位置。 */
+  runtime.pollNow=()=>{
+    if (runtime.closing || runtime.timer===undefined) {
+      return
+    }
+    window.clearTimeout(runtime.timer)
+    void poll(runtime.generation)
+  }
+
   let positionRequest:ReturnType<typeof readPosition>
   let initialIntent=props.intent
 
   /** 播放请求标记代次，防止旧网络请求覆盖当前影片。 */
   async function start(requested?:string,carry?:PlaybackCarry,quality?:Quality,retry=false) {
+    const started=performance.getEntriesByName('waveflow:open','mark').at(-1)?.startTime??performance.now()
+    const viewMs=Math.round(performance.now()-started)
+    performance.clearMarks('waveflow:open')
+    earlyDetails=syncEnabled.value && !retry && !carry && !recoveryTimeline.value?resumeDetails(props.item):undefined
+    if (!carry) {
+      initialIntent=props.intent
+    }
     notice.value?.clear()
     if (!retry) {
       runtime.recovery=new StreamRecovery()
@@ -262,6 +304,7 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
       runtime.recoveryVersion=undefined
     }
     const preparedFor:[number,Quality]|undefined=quality?[playbackId.value,quality]:undefined
+    const qualityFrom=!quality && carry?.qualityId && playbackId.value?playbackId.value:undefined
     runtime.switching=carry
     if (!carry?.picture) {
       rendition.value=undefined
@@ -287,10 +330,14 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     resetDiagnostics()
     commands.resetCommands()
     const versionKey=playbackKey('version',props.item.id,props.item.key)
-    const preferred=requested??props.item.version??localStorage.getItem(versionKey)
+    const explicitPlaylist=props.item.key.toLowerCase().endsWith('.mpls')
+    const preferred=requested??props.item.version??(explicitPlaylist?null:localStorage.getItem(versionKey))
     versions.value=[]
     mediaFps.value=undefined
     window.clearTimeout(runtime.timer)
+    window.clearTimeout(runtime.retryTimer)
+    runtime.timer=undefined
+    runtime.retryTimer=undefined
     resetSnapshot()
     ready.value=false
     runtime.lastInset=-1
@@ -332,10 +379,23 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         return
       }
       const bufferMib=bufferLimit(localStorage.getItem('bufferMib'))
-      const [sessionId,choices,transcoding]=await playbackRequest('play',{id:props.item.id,key:props.item.key,version:preferred,hold:true,preparedFor,bufferMib})
+      const decoder=localStorage.getItem('decoder')
+      const presentation={
+        decoder:decoder==='software'||decoder==='compatible'?decoder:'auto',
+        softSubtitles:localStorage.getItem('softSubtitles')==='on',
+        hqUpscale:localStorage.getItem('hqUpscale')==='on',
+        reduceBanding:localStorage.getItem('reduceBanding')==='on',
+        disableDeinterlace:localStorage.getItem('autoDeinterlace')==='off'
+      }
+      const beforePlayMs=Math.round(performance.now()-started)
+      const [sessionId,choices,transcoding,isDisc]=await playbackRequest('play',{id:props.item.id,key:props.item.key,version:preferred,hold:true,preparedFor,qualityFrom,bufferMib,viewMs,beforePlayMs,presentation})
       if (revision===runtime.generation) {
-        versions.value=choices
-        resetScope()
+        startupDeadline=performance.now()+2000
+        disc=isDisc
+        retryMain=disc && !!preferred?.startsWith('mpls:')
+        if (!disc) {
+          applyVersions(choices)
+        }
         if (transcoding) {
           rendition.value=quality
         }
@@ -345,10 +405,6 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         if (carry?.picture) {
           qualityStatus.value='ready'
         }
-        if (version.value) {
-          localStorage.setItem(versionKey,version.value)
-        }
-        positionRequest=readPosition(props.item,version.value,choices.length>1,props.account,!!recoveryTimeline.value)
         playbackId.value=sessionId
         for (const key of adjustments) {
           const saved=Number(localStorage.getItem(key))
@@ -359,21 +415,11 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         if (revision!==runtime.generation) {
           return
         }
-        const output=localStorage.getItem('audioDevice')
-        if (output) {
-          const action={type:'audioDevice',value:output}
-          await playbackRequest('control',{action,generation:sessionId}).catch(()=>{
-            return playbackRequest('control',{action:{type:'audioDevice',value:'auto'},generation:sessionId}).catch(()=>{})
-          })
-        }
         if (localStorage.getItem('sdr')!==null && revision===runtime.generation) {
           await adjust('sdr',sdr.value)
         }
         if (localStorage.getItem('sdrTransfer')!==null && revision===runtime.generation) {
           await adjust('sdrTransfer',sdrTransfer.value)
-        }
-        if (localStorage.getItem('stereo')!==null && revision===runtime.generation) {
-          await adjust('stereo',stereo.value)
         }
         await poll(revision)
       }

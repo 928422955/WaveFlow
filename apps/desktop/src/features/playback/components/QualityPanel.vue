@@ -82,6 +82,7 @@ const currentQuality=computed(()=>{
   }
   return qualityLabel(versions.value.find(entry=>entry.active),state.value)
 })
+const versionLabel=computed(()=>t(props.version?.startsWith('mpls:')?'discPlaylists':'version'))
 const versionOptions=computed(()=>versions.value.map(entry=>{
   const quality=qualityLabel(entry)
   return {value:entry.id,label:quality?quality+'  ·  '+entry.title.replace(/ · \d+p$/,''):entry.title}
@@ -137,8 +138,8 @@ function chooseBitrate(value:string) {
     <small v-if="qualityStatus==='denied'" role="status" data-testid="quality-denied">{{t('qualityDenied')}}</small>
     <small v-if="qualityStatus==='incompatible'" role="status" data-testid="quality-incompatible">{{t('qualityIncompatible')}}</small>
     <small v-if="qualityStatus==='rejected'" role="status" data-testid="quality-rejected">{{t('qualityRejected')}}</small>
-    <ChoiceMenu v-if="versions.length>1" test-id="versions" :options="versionOptions" :model-value="version" :label="t('version')" @update:model-value="emit('version',$event)" @opened="emit('opened',$event)">
-      <span class="spacer">{{t('version')}}</span>
+    <ChoiceMenu v-if="versions.length>1" test-id="versions" :options="versionOptions" :model-value="version" :label="versionLabel" @update:model-value="emit('version',$event)" @opened="emit('opened',$event)">
+      <span class="spacer">{{versionLabel}}</span>
     </ChoiceMenu>
   </div>
 </template>

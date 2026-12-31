@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import { LogicalSize, PhysicalPosition, type PhysicalSize } from '@tauri-apps/api/dpi'
 import { currentMonitor, getCurrentWindow } from '@tauri-apps/api/window'
+import { playbackRequest } from '../services/playback'
 
 interface Placement {
   position:PhysicalPosition
@@ -13,6 +14,7 @@ interface Placement {
 export function useMiniWindow() {
   const desktop=getCurrentWindow()
   const mini=ref(false)
+  const detached=ref(false)
   const changing=ref(false)
   let placement:Placement|undefined
 
@@ -61,10 +63,22 @@ export function useMiniWindow() {
     changing.value=true
     try {
       if (mini.value) {
+        if (detached.value) {
+          await playbackRequest('picture_in_picture',{enabled:false})
+          mini.value=false
+          detached.value=false
+          return
+        }
         await restore()
         return
       }
-      await enter()
+      try {
+        await playbackRequest('picture_in_picture',{enabled:true})
+        mini.value=true
+        detached.value=true
+      } catch {
+        await enter()
+      }
     } catch {
       await restore()
       throw new Error('miniWindow')
@@ -73,5 +87,5 @@ export function useMiniWindow() {
     }
   }
 
-  return {mini,changing,toggleMini}
+  return {mini,detached,changing,toggleMini}
 }

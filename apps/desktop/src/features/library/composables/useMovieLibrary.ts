@@ -191,11 +191,23 @@ export function moviePosters(works:MovieWork[],search:string):Card[] {
   return visibleItems(cards,'')
 }
 
+/** 在重计算之间让出一次绘制机会，最小化后没有动画帧时仍可完成索引。 */
+function yieldLibraryFrame() {
+  return new Promise<void>(resolve=>{
+    const timeout=setTimeout(resolve,80)
+    requestAnimationFrame(()=>{
+      clearTimeout(timeout)
+      setTimeout(resolve,0)
+    })
+  })
+}
+
 /** 按本机索引构建跨源映射。目录变更后按需重读，导航和切换片源不重复查询。 */
 export function useMovieLibrary(sources:Ref<Source[]>,active:Ref<Source|undefined>,saved:Ref<SavedTitle[]>,
   offline:Ref<Set<string>>,expired:Ref<Set<string>>) {
-  const groups=shallowRef<MovieGroup[]>([])
-  const positions=computed(()=>filePositions(groups.value))
+  const index=shallowRef({groups:[] as MovieGroup[],positions:new Map<string,number>()})
+  const groups=computed(()=>index.value.groups)
+  const positions=computed(()=>index.value.positions)
   const progress=computed(()=>movieProgress(saved.value))
   const episodes=computed(()=>showProgress(progress.value))
   const signals=computed(()=>shelfSignals(groups.value,positions.value,saved.value,progress.value,episodes.value))
@@ -251,7 +263,7 @@ export function useMovieLibrary(sources:Ref<Source[]>,active:Ref<Source|undefine
   function invalidate(clear=false) {
     request=undefined
     if (clear) {
-      groups.value=[]
+      index.value={groups:[],positions:new Map()}
     }
   }
 
@@ -262,18 +274,43 @@ export function useMovieLibrary(sources:Ref<Source[]>,active:Ref<Source|undefine
     }
     if (!request) {
       const start=performance.now()
-      const current=invoke<ArrayBuffer>('movie_library',{shared:true}).then(bytes=>{
+      const current=invoke<ArrayBuffer>('movie_library',{shared:true}).then(async bytes=>{
         if (request===current) {
           const received=performance.now()
           const [hits,waitMs,indexMs]=JSON.parse(new TextDecoder().decode(bytes)) as [LibraryRow[],number,number]
           const parsed=performance.now()
-          groups.value=libraryGroups(hits)
+          const large=bytes.byteLength>=2*1024*1024 && typeof requestAnimationFrame==='function'
+          if (large && parsed-received>=10) {
+            await yieldLibraryFrame()
+            if (request!==current) {
+              return
+            }
+          }
+          const grouping=performance.now()
+          const grouped=libraryGroups(hits)
+          const groupedAt=performance.now()
+          if (large && groupedAt-received>=12) {
+            await yieldLibraryFrame()
+            if (request!==current) {
+              return
+            }
+          }
+          const mapping=performance.now()
+          const files=filePositions(grouped)
+          const mappedAt=performance.now()
+          if (large) {
+            await yieldLibraryFrame()
+            if (request!==current) {
+              return
+            }
+          }
+          index.value={groups:grouped,positions:files}
           if (import.meta.env.DEV) {
             const end=performance.now()
             performance.clearMarks('waveflow:library')
             performance.mark('waveflow:library',{detail:{
               waitMs,indexMs,ipcMs:Math.round(received-start)-waitMs-indexMs,decodeMs:Math.round(parsed-received),
-              bytes:bytes.byteLength,groupMs:Math.round(end-parsed),end
+              bytes:bytes.byteLength,groupMs:Math.round(groupedAt-grouping),mapMs:Math.round(mappedAt-mapping),end
             }})
           }
         }

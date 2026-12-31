@@ -11,7 +11,7 @@ const shell=provideDesktop()
 <template>
   <AppTooltip/>
   <RouterView v-slot="{Component}">
-    <KeepAlive include="LibraryPage">
+    <KeepAlive :include="shell.playing.value?['LibraryPage','PlayerPage']:['LibraryPage']">
       <component :is="Component"/>
     </KeepAlive>
   </RouterView>

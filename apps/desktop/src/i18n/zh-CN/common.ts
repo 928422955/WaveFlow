@@ -17,6 +17,9 @@ export default {
   subFile:'载入字幕文件',
   episodeNo:'第 {number} 集',
   subLanguage:'字幕语言',
+  subFormat:'字幕格式',
+  allFormats:'全部格式',
+  noFormat:'没有匹配的 {format} 字幕',
   noTracks:'没有内嵌字幕',
   error:{
       differentAccount:'请使用原账号登录。其他账号请另加媒体源。',

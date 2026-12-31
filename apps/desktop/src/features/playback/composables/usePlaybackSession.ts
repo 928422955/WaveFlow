@@ -1,4 +1,5 @@
-import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onMounted, watch } from 'vue'
+import { usePipControls } from './usePipControls'
 import { usePlaybackState } from './usePlaybackState'
 import { usePlaybackProgress } from './usePlaybackProgress'
 import { usePlaybackCommands } from './usePlaybackCommands'
@@ -66,13 +67,16 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     menuOpen,setSleep,capturing,captureNotice,adjustmentFailed,saveIntroButton,speeds,adjustments,colors,
     colorBack,renditions,automaticQuality,versions,version,qualityStatus,aspectOptions,aspect,hdrOptions,sdr,
     transferOptions,sdrTransfer,colorButton,menuOffset,editingColors,quickMenu,audio,selectedAudio,trackLabel,
-    soundOptions,soundProfile,nightMode,editingDefaults,deviceOptions,device,stereo,channelOptions,subtitles,
+    soundOptions,soundProfile,nightMode,editingDefaults,deviceOptions,device,channels,channelOptions,outputMode,modeOptions,subtitles,
     displayedSub,subtitleEntries,matching,checkingSource,sourceError,serverSubs,applying,mountedSubs,online,
     styling,bitmapSub,subPreset,scale,subPosition,primarySubtitle,presetOptions,dialogue,secondaryOptions,
     secondaryValue,subtitleItem,subtitleVersion,preferredSub,syncAnchor,notice,editScope,scopeOptions,
     preferenceRows,configure,tab,onlinePanel,systemMedia,matchStatus,playbackPaused,idle,contextOpen,
     contextOptions,waitingForFrame,needsLogin,nextEpisode,countdownMs,cancelNext,undoIntro,skip,skipLabels
   }=model
+
+  const stopDetached=usePipControls(model,{switchMini,toggle,leave})
+  onActivated(()=>{void resize()})
 
   /** 优先释放原生窗口与会话，再恢复片库界面。 */
   async function leave() {
@@ -88,6 +92,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     runtime.closing=true
     ++runtime.generation
     window.clearTimeout(runtime.timer)
+    window.clearTimeout(runtime.retryTimer)
     const [,clock,fullscreen]=await Promise.all([
       playbackRequest('surface',{bounds:null}),
       playbackRequest('control',{action:{type:'stop'},generation:playbackId.value||undefined}),
@@ -147,6 +152,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     runtime.observer?.disconnect()
     runtime.insetObserver?.disconnect()
     window.clearTimeout(runtime.timer)
+    window.clearTimeout(runtime.retryTimer)
     window.removeEventListener('keydown',keydown)
     window.removeEventListener('beforeunload',remember)
     window.removeEventListener('blur',abortDrag)
@@ -157,7 +163,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
       mini,systemMedia,matchStatus,state,playbackPaused,full,immersive,pointerWake,idle,wake,contextOpen,ready,
       shortcuts,contextOptions,setContext,toggle,fullscreen,action,leave,contextPanel,selectContext,surfaceDown,
       surfaceClick,wheelVolume,waitingForFrame,headerVisible,failure,needsLogin,retryPlayback,secondsLeft,
-      nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,attachPath,
+      nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,attachPath,stopDetached,
       remember,viewport,notice
     },
     panels:{
@@ -197,7 +203,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
       },
       audio:{
         audio,selectedAudio,action,trackLabel,t,soundOptions,soundProfile,menuOpen,adjust,nightMode,
-        editingDefaults,deviceOptions,device,stereo,channelOptions,adjustAudio,state,value
+        editingDefaults,deviceOptions,device,channels,channelOptions,outputMode,modeOptions,adjustAudio,state,value
       },
       subtitle:{
         subtitles,displayedSub,chooseSubtitle,t,subtitleEntries,removeSubtitle,matching,checkingSource,

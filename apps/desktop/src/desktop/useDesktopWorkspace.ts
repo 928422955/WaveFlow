@@ -1,4 +1,4 @@
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { invoke } from '@tauri-apps/api/core'
@@ -14,6 +14,7 @@ import { useCatalog } from '@/features/library/composables/useCatalog'
 import type LibraryDialog from '@/features/library/components/LibraryDialog.vue'
 import { useLibraryIndex } from '@/features/library/composables/useLibraryIndex'
 import { usePageHistory } from '@/router/pageHistory'
+import { loadPlayerPage } from '@/router'
 import { useLibrarySync } from '@/features/library/composables/useLibrarySync'
 import { useMetadata } from '@/features/library/composables/useMetadata'
 import { useEpisodeQueue } from '@/features/playback/composables/useEpisodeQueue'
@@ -81,6 +82,24 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
   const removing=ref(false)
   const erase=ref<InstanceType<typeof LibraryDialog>>()
   const playing=ref<Selection>()
+  let preparing=false
+  function preparePlayback() {
+    if (preparing) {
+      return
+    }
+    preparing=true
+    void invoke('prepare_player').catch(()=>{preparing=false})
+  }
+
+  watch(playing,item=>{
+    performance.clearMarks('waveflow:open')
+    if (item) {
+      performance.mark('waveflow:open')
+      preparePlayback()
+    }
+  },{flush:'sync'})
+  const detached=ref(false)
+  const foreground=computed(()=>detached.value?undefined:playing.value)
   const player=ref<InstanceType<typeof Player>>()
   const cinema=ref<InstanceType<typeof Cinema>>()
   const intent=ref<'resume'|'restart'>()
@@ -108,7 +127,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
   const {past,future}=history
   let navigation=0
   watch(()=>!!detail.value,selected=>{
-    if (!selected && !playing.value && (router.currentRoute.value.name==='detail' || router.currentRoute.value.name==='detailSettings')) {
+    if (!selected && !foreground.value && (router.currentRoute.value.name==='detail' || router.currentRoute.value.name==='detailSettings')) {
       void history.replace(settingsOpen.value?'settings':'library',lastSection,false).catch(fail)
     }
   })
@@ -120,7 +139,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
     useLibraryIndex(catalog,{playing,begin,updates,invalidate,connectionIssue,
       completed:(id,success)=>{completed(id,success)},clearError:()=>{metadataError.value=''}})
   const {finder,menu,sortMenu,dragging,pickFile}=
-    useDesktopInput({active,playing,player,settingsOpen,search,openFiles,travel,toggleSettings})
+    useDesktopInput({active,playing:foreground,player,settingsOpen,search,openFiles,travel,toggleSettings,preparePlayback})
   const {correction,editing,editName,editYear,editError,correcting,metadata,metadataKey,metadataSource,metadataSaving,
     metadataEnabled,metadataProvider,metadataError,editTitle,saveCorrection,showMetadata,configureMetadata}=
     useMetadata({active,indexed,smart,trail,grouped,cancelScrape,invalidateMovies,invalidate,localPage,enrich,enableLibrary})
@@ -142,14 +161,38 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
     return source.kind==='dav' && localStorage.getItem('davIndexed:'+source.id)==='true'
   }
   const queue=useEpisodeQueue({playing,restoredQueue,active,trail,items,seasons,filtered,seasonPage,grouped})
+  /** 独立小窗继续使用原片队列，切换片库目录只改变主窗口的浏览上下文。 */
+  function detachPlayer(enabled:boolean) {
+    if (enabled && !restoredQueue.value) {
+      restoredQueue.value=queue.value
+    }
+    detached.value=enabled
+  }
   const {progressCursors,progressGate,detailGate,syncProgress,refreshDetail,refreshProgress,loadDetail}=useLibrarySync({
-    active,sources,expired,playing,shelf,shelfReady,unified,personal,needsLogin,detail,detailLoading,
+    active,sources,expired,playing:foreground,shelf,shelfReady,unified,personal,needsLogin,detail,detailLoading,
     trail,filtered,accountProgress,episodeKey:()=>cinema.value?.episode?.key,revision:()=>navigation
   })
 
-  watch(active,source=>{
-    if (source && !playing.value) {
-      void invoke('prepare_player').catch(()=>{})
+  let preload:number|undefined
+  watch(()=>Boolean(sources.value.length || editor.value?.open),available=>{
+    if (!available || !window.requestIdleCallback) {
+      return
+    }
+    preload=window.requestIdleCallback(()=>{
+      if (!playing.value) {
+        void loadPlayerPage().catch(()=>{})
+      }
+    })
+  },{once:true,flush:'post'})
+  onScopeDispose(()=>{
+    if (preload!==undefined) {
+      window.cancelIdleCallback(preload)
+    }
+  })
+
+  watch(()=>Boolean(active.value || sources.value.length || dragging.value==='video'),available=>{
+    if (available) {
+      preparePlayback()
     }
   },{once:true})
 
@@ -166,7 +209,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
     })
   })
 
-  watch(playing,(item,previous)=>{
+  watch(foreground,(item,previous)=>{
     if (!!item!==!!previous) {
       void history.replace(item?'player':'library',undefined,!!detail.value).catch(error=>{
         if (item && playing.value===item) {
@@ -195,7 +238,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
 
   /** 新分支剪掉前进历史；单库和首季的自动跳转不额外入栈。 */
   function pushPage(target:'library'|'detail'='library') {
-    if (!settingsOpen.value && !playing.value) {
+    if (!settingsOpen.value && !foreground.value) {
       void history.push(target).catch(fail)
     }
     navigation++
@@ -225,7 +268,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
 
   /** 前进后退只走桌面路由，播放和设置期间不穿透到片库。 */
   function travel(direction:number) {
-    if (!playing.value && !settingsOpen.value) {
+    if (!foreground.value && !settingsOpen.value) {
       return history.travel(direction).catch(fail)
     }
   }
@@ -266,7 +309,7 @@ export function useDesktopWorkspace(actions:WorkspaceActions) {
   },{immediate:true})
 
   return {
-    revision:()=>navigation,active,trail,singleLibrary,seasons,items,search,loading,failure,accountProgress,shelf,offline,expired,
+    revision:()=>navigation,foreground,detachPlayer,active,trail,singleLibrary,seasons,items,search,loading,failure,accountProgress,shelf,offline,expired,
     deferredSource,disconnected,smart,scanning,indexed,invalidateMovies,filtered,fail,directoryCache,updates,
     stopChecking,past,future,begin,cancelScrape,cancelDav,metadataError,sources,saved,shelfReady,movies,
     filmQueue,queueGate,erase,playing,restoredQueue,shelfGate,progressCursors,progressGate,section,detail,

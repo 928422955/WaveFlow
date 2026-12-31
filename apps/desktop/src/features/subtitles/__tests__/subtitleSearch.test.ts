@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { restoredEpisodes, selectionFor } from '@/shared/media/domain'
+import { restoredEpisodes, selectionFor, subtitleFormat } from '@/shared/media/domain'
 import { autoSubtitleCandidate, aggregateSubtitles, searchLanguage, serverLanguage, subtitleDisplay, subtitleGroup, subtitleIdentity, subtitleLanguages, subtitleProfile, subtitleTerm } from '../model/subtitleSearch'
+
+it('筛选优先认实际轨道格式，文件名只认最后一个扩展名',()=>{
+  expect(subtitleFormat('电影.srt.AsS ')).toBe('ass')
+  expect(subtitleFormat('电影.SRT')).toBe('srt')
+  expect(subtitleFormat('简中.ass','subrip')).toBe('srt')
+  expect(subtitleFormat('简中','ASS')).toBe('ass')
+  for (const name of ['SRT字幕','电影.ass.zip','电影.vtt','电影.ssa','电影']) {
+    expect(subtitleFormat(name)).toBe('other')
+  }
+})
 
 it('个人评价不越过季集和版本约束，不合适的候选仍可手选但不会自动挂载',()=>{
   const item={id:'test',key:'film',name:'Harbour'}

@@ -1,4 +1,5 @@
 import { watch } from 'vue'
+import { audioRoute, outputKey } from '@/shared/media/audioRoute'
 import { availableOutput } from '@/features/settings/model/settings'
 import { createPlaybackControls, type PlaybackControl } from '../model/playbackControls'
 import { CircleAlert, Captions, CaptionsOff, SkipBack, SkipForward, Volume2, VolumeX, Gauge } from 'lucide-vue-next'
@@ -13,11 +14,12 @@ export function usePlaybackCommands(model:PlaybackState,
   const {rememberSubtitle}=callbacks
   const {
     runtime,t,viewport,state,failure,panel,notice,externalSubs,playbackId,tab,subPreset,ready,audio,
-    subtitles,device,outputs,profileKey,preferredAudio,aspect,sdr,sdrTransfer,colors,stereo,nightMode,
+    subtitles,device,outputs,profileKey,preferredAudio,aspect,sdr,sdrTransfer,colors,channels,outputMode,nightMode,
     soundProfile,adjustmentFailed,rendition,progressKey,trackLabel
   }=model
 
   let controlQueues=playbackControls()
+  let outputQueue=Promise.resolve()
 
   /** 仅当前播放代次允许发送指令及保存结果。 */
   function playbackControls() {
@@ -34,6 +36,7 @@ export function usePlaybackCommands(model:PlaybackState,
     if (revision!==runtime.generation || runtime.closing || !playbackId.value) {
       return
     }
+    const endpoint=device.value
     await playbackRequest('control',{action:{type,value},generation:playbackId.value})
     if (revision!==runtime.generation || runtime.closing) {
       return
@@ -47,6 +50,8 @@ export function usePlaybackCommands(model:PlaybackState,
         localStorage.setItem(type,String(value))
         break
       case 'audioDelay':
+        localStorage.setItem(endpoint==='auto'?progressKey(type):outputKey(endpoint,'delay'),String(value))
+        break
       case 'delay':
         localStorage.setItem(progressKey(type),String(value))
         break
@@ -197,8 +202,59 @@ export function usePlaybackCommands(model:PlaybackState,
     }
   }
 
+  /** 同一会话依次执行设备、音效和声道操作，后一个动作读取前一个确认后的端点和配置。 */
+  function applyOutput(target?:string,key?:string,value?:string) {
+    const session=playbackId.value
+    const choice=++runtime.outputChoice
+    const pending=outputQueue.then(async()=>{
+      if (!session || session!==playbackId.value || runtime.closing) {
+        return false
+      }
+      const applied=await writeOutput(session,target??device.value,key,value)
+      return applied && choice===runtime.outputChoice
+    })
+    outputQueue=pending.then(()=>{},()=>{})
+    return pending
+  }
+
+  /** 设备偏好只在内核提交成功后写入，临时掉线不清空首选设备。 */
+  async function writeOutput(session:number,target:string,key?:string,value?:string) {
+    const stored=key?outputKey(target,key):undefined
+    const route=audioRoute(target,name=>name===stored?value??null:localStorage.getItem(name),progressKey('audioDelay'))
+    await playbackRequest('control',{generation:session,action:{type:'audioRoute',value:route}})
+    if (session!==playbackId.value || runtime.closing) {
+      return false
+    }
+    device.value=target
+    channels.value=route.channels
+    outputMode.value=route.mode
+    soundProfile.value=route.profile
+    nightMode.value=route.night
+    if (key==='audioDevice') {
+      localStorage.setItem('audioDevice',target)
+    }
+    if (stored && value!==undefined && key!=='audioDevice') {
+      localStorage.setItem(stored,value)
+    }
+    adjustmentFailed.value=false
+    return true
+  }
+
+  /** 开片在音轨和倍速确定后恢复输出，设备断开时退回系统。 */
+  async function restoreOutput() {
+    const session=playbackId.value
+    const target=localStorage.getItem('audioDevice')||'auto'
+    try {
+      await applyOutput(target)
+    } catch {
+      if (session===playbackId.value && !runtime.closing) {
+        await applyOutput('auto').catch(()=>{adjustmentFailed.value=true})
+      }
+    }
+  }
+
   /** 非必要的画面、声道和 OSD 操作失败时保留播放，不进入开片失败页。 */
-  async function adjust(type:'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'sdrTransfer'|'stereo'|'nightMode'|'soundProfile'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null) {
+  async function adjust(type:'audioDevice'|'secondarySubtitle'|'subPreset'|'aspect'|'sdr'|'sdrTransfer'|'channels'|'mode'|'nightMode'|'soundProfile'|'diagnostics'|'previousSubtitle'|'nextSubtitle'|'loopRange',value?:string|boolean|number|[string,string][]|[number,number]|null) {
     const revision=runtime.generation
     if (!playbackId.value || runtime.closing) {
       return false
@@ -206,7 +262,10 @@ export function usePlaybackCommands(model:PlaybackState,
     try {
       const payload=type==='diagnostics'?{height:viewport.value?.clientHeight??720,rows:value}:value
       if (type==='audioDevice') {
-        runtime.outputChoice++
+        return await applyOutput(String(value),type)
+      }
+      if (['channels','mode','soundProfile','nightMode'].includes(type)) {
+        return await applyOutput(undefined,type,String(value))
       }
       await playbackRequest('control',{action:{type,value:payload},generation:playbackId.value})
       if (revision!==runtime.generation) {
@@ -214,10 +273,6 @@ export function usePlaybackCommands(model:PlaybackState,
       }
       adjustmentFailed.value=false
       switch (type) {
-        case 'audioDevice':
-          device.value=String(value)
-          localStorage.setItem(type,device.value)
-          break
         case 'subPreset':
           subPreset.value=String(value)
           if (value==='standard') {
@@ -227,12 +282,6 @@ export function usePlaybackCommands(model:PlaybackState,
           localStorage.setItem(type,String(value))
           break
         case 'aspect': aspect.value=String(value); break
-        case 'stereo': stereo.value=Boolean(value); localStorage.setItem(type,String(value)); break
-        case 'nightMode': nightMode.value=Boolean(value); localStorage.setItem(type,String(value)); break
-        case 'soundProfile':
-          soundProfile.value=String(value)
-          localStorage.setItem(type,soundProfile.value)
-          break
         case 'sdr': sdr.value=Boolean(value); localStorage.setItem(type,String(value)); break
         case 'sdrTransfer': sdrTransfer.value=value==='off'?'off':'auto'; localStorage.setItem(type,sdrTransfer.value); break
       }
@@ -261,9 +310,9 @@ export function usePlaybackCommands(model:PlaybackState,
     void submitControl('audioDelay',offset)
   }
 
-  watch([()=>panel.value==='tracks' && tab.value==='audio',playbackId,()=>state.value?.audioRevision],([visible,session,revision],_,onCleanup)=>{
+  watch([()=>panel.value==='tracks' && tab.value==='audio',playbackId,()=>state.value?.audioRevision,ready],([visible,session,revision],_,onCleanup)=>{
     const preference=localStorage.getItem('audioDevice')
-    if (!session || revision===undefined || !visible && (!preference || preference==='auto')) {
+    if (!session || !ready.value || revision===undefined || !visible && (!preference || preference==='auto')) {
       return
     }
     const choice=runtime.outputChoice
@@ -274,13 +323,9 @@ export function usePlaybackCommands(model:PlaybackState,
         return
       }
       outputs.value=list
-      device.value=availableOutput(value,list)
       const target=availableOutput(preference,list)
-      if (target!==value) {
-        await playbackRequest('control',{generation:session,action:{type:'audioDevice',value:target}})
-        if (current && choice===runtime.outputChoice) {
-          device.value=target
-        }
+      if (target!==value || target!==device.value) {
+        await applyOutput(target)
       }
     }).catch(()=>{
       if (current) {
@@ -292,7 +337,9 @@ export function usePlaybackCommands(model:PlaybackState,
   /** 重新打开影片时替换控制队列，旧请求由播放代次隔离。 */
   function resetCommands() {
     controlQueues=playbackControls()
+    outputQueue=Promise.resolve()
+    runtime.outputChoice++
   }
 
-  return {submitControl,action,subtitleNotice,adjust,adjustAudio,resetCommands,capture:()=>controlQueues.capture(),reconcile:(...args:Parameters<typeof controlQueues.reconcile>)=>controlQueues.reconcile(...args)}
+  return {submitControl,action,subtitleNotice,adjust,adjustAudio,restoreOutput,resetCommands,capture:()=>controlQueues.capture(),reconcile:(...args:Parameters<typeof controlQueues.reconcile>)=>controlQueues.reconcile(...args)}
 }

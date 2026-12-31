@@ -1,6 +1,8 @@
 #[cfg(feature = "desktop")]
 pub mod catalog;
 #[cfg(feature = "desktop")]
+pub mod disc;
+#[cfg(feature = "desktop")]
 pub mod fnos;
 #[cfg(feature = "desktop")]
 pub use fnos::playback as fn_quality;

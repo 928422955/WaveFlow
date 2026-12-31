@@ -66,6 +66,7 @@ export function createDesktop() {
     intent.value=undefined
     queueGate()
     playing.value=undefined
+    workspace.detachPlayer(false)
     restoredQueue.value=undefined
     if (restoreAfterPlayback) {
       restoreAfterPlayback=false
@@ -118,9 +119,9 @@ export function createDesktop() {
   })
 
   return {
-    shell:{editor},
+    shell:{editor,playing},
     library:{
-      settingsOpen,menu,dragging,playing,starting,loading,failure,editor,active,needsLogin,showEditor,refreshSource,
+      settingsOpen,menu,dragging,playing:workspace.foreground,starting,loading,failure,editor,active,needsLogin,showEditor,refreshSource,
       scanning,davProgress,cancelDav,scraping,scrapeProgress,pickFile,sources,unavailable,disconnected,retrying,
       personal,unified,movieLoading,movies,cinema,movieCards,filtered,rootTrail,trail,seasons,smart,search,
       singleLibrary,filmCards,updates,layout,showDetail,openShow,section,posterSize,detail,detailLoading,openSection,
@@ -139,7 +140,7 @@ export function createDesktop() {
       sortMode,scanning,loading,retrying,refreshSource,playing,settingsTab
     },
     playback:{
-      playing,player,intent,queue,shelf,dragging,leavePlayer,fail,renewPlayback
+      playing,player,intent,queue,shelf,dragging,leavePlayer,fail,renewPlayback,detachPlayer:workspace.detachPlayer
     },
     settings:{
       settingsTab,toggleSettings,posterSize,posterSizes,layout,unified,saved,erase,failure,showEditor

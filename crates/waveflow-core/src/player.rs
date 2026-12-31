@@ -1,3 +1,10 @@
+#[cfg(debug_assertions)]
+mod measurement;
+mod output;
+pub use output::AudioRoute;
+mod presentation;
+pub use presentation::Presentation;
+
 use crate::Result;
 use libloading::Library;
 use serde::{Deserialize, Serialize};
@@ -117,13 +124,47 @@ pub struct Chapter {
     pub time: f64,
 }
 
+/// 开片各阶段只记录耗时，不记录路径、请求参数或片名。
+#[derive(Default, Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Startup {
+    pub view_ms: u64,
+    pub before_play_ms: u64,
+    pub engine_reused: bool,
+    pub session_wait_ms: u64,
+    pub engine_ms: u64,
+    pub dispatch_ms: u64,
+    pub decoded_ms: Option<u64>,
+    pub video_config_ms: Option<u64>,
+    pub resolve_ms: u64,
+    pub first_byte_ms: Option<u64>,
+    pub loaded_ms: Option<u64>,
+    pub frame_ms: Option<u64>,
+    pub clock_ms: Option<u64>,
+}
+
+/// 只解析当前解码位置之后的压缩包，不把回退区也算作前向缓冲。
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CacheInfo {
+    pub fw_bytes: Option<u64>,
+    pub idle: Option<bool>,
+    pub eof: Option<bool>,
+}
+
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Signal {
     #[cfg(debug_assertions)]
-    pub subtitle_style: [String; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render: Option<measurement::RenderSample>,
     #[cfg(debug_assertions)]
+    pub subtitle_style: [String; 4],
     pub buffer_bytes: Option<u64>,
+    pub forward_bytes: Option<u64>,
+    pub stalls: u32,
+    pub recovery_seconds: u8,
+    pub startup: Startup,
     pub container: String,
     pub file_size: Option<u64>,
     pub video_bitrate: Option<f64>,
@@ -138,6 +179,15 @@ pub struct Signal {
     pub estimated_fps: Option<f64>,
     pub display_hz: Option<f64>,
     pub target_transfer: String,
+    pub dynamic_range: String,
+    pub display_hdr: Option<bool>,
+    pub decode_policy: String,
+    pub upscaler: String,
+    pub deband: bool,
+    pub deinterlace: String,
+    pub deinterlacing: bool,
+    pub subtitle_peak: String,
+    pub bitmap_peak: String,
     pub target_primaries: String,
     pub input_levels: String,
     pub output_levels: String,
@@ -155,6 +205,7 @@ pub struct Signal {
     pub transfer: String,
     pub sdr_shader: bool,
     pub audio_output: String,
+    pub output_format: String,
     pub speakers: String,
     pub sample_rate: Option<u32>,
     pub bytes_per_second: Option<u64>,
@@ -163,6 +214,10 @@ pub struct Signal {
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_fps: Option<f64>,
+    pub conserve: bool,
+    pub frame_ready: bool,
     pub network: bool,
     pub stale_opening: bool,
     pub sync_failed: bool,
@@ -188,6 +243,7 @@ pub struct Snapshot {
     pub sub_enabled: bool,
     pub secondary_subtitle: i32,
     pub audio_revision: u32,
+    pub bitstream: bool,
     pub tracks: Vec<Track>,
     pub codec: String,
     pub decoder: String,
@@ -230,15 +286,22 @@ pub enum SoundProfile {
     #[default]
     Original,
     Voice,
+    Headphones,
     Bass,
     Level,
 }
 
 impl SoundProfile {
+    /// 这两种处理随解码后的声道布局变化，其余预设可直接沿用。
+    fn layout_dependent(self) -> bool {
+        matches!(self, Self::Voice | Self::Headphones)
+    }
+
     /// 固定参数并预留增益空间，不接受任意滤镜表达式。
     fn filter(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Original => None,
+            Self::Headphones => Some(("@waveflow-headphones", "aformat=channel_layouts=stereo")),
             Self::Voice => Some((
                 "@waveflow-voice",
                 "volume=-3dB,equalizer=f=2200:t=q:w=0.8:g=3",
@@ -250,7 +313,7 @@ impl SoundProfile {
 
     /// 读取实际滤镜链，不依赖界面保存的偏好。
     fn current(filters: &str) -> Self {
-        for profile in [Self::Voice, Self::Bass, Self::Level] {
+        for profile in [Self::Voice, Self::Headphones, Self::Bass, Self::Level] {
             if profile
                 .filter()
                 .is_some_and(|(name, _)| filters.contains(&format!("{name}:")))
@@ -289,9 +352,7 @@ pub enum Control {
     Audio(i32),
     Delay(f64),
     AudioDelay(f64),
-    Stereo(bool),
-    NightMode(bool),
-    SoundProfile(SoundProfile),
+    AudioRoute(AudioRoute),
     Aspect(Aspect),
     Sdr(bool),
     SdrTransfer(SdrTransfer),
@@ -309,20 +370,60 @@ pub enum Control {
     Stop,
 }
 
+#[derive(Clone, Default)]
+struct MediaFacts {
+    width: u32,
+    height: u32,
+    codec: String,
+    decoder: String,
+    renderer: String,
+}
+
+impl MediaFacts {
+    fn read(player: &Player) -> Self {
+        Self {
+            width: player.read("width").parse().unwrap_or_default(),
+            height: player.read("height").parse().unwrap_or_default(),
+            codec: player.read("video-format"),
+            decoder: player.read("hwdec-current"),
+            renderer: player.read("current-vo"),
+        }
+    }
+}
+
 pub struct Player {
+    #[cfg(debug_assertions)]
+    initialization: measurement::Initialization,
+    restarted: bool,
+    frame_seen: bool,
     subtitle_defaults: Option<[String; 4]>,
     diagnostics: bool,
     tracks: Option<Vec<Track>>,
+    media_facts: Option<MediaFacts>,
     track_change: Option<Instant>,
     audio_revision: u32,
+    route: AudioRoute,
+    output_check: Option<(Instant, Option<i32>)>,
+    mix_graph: &'static str,
     fullscreen_request: bool,
     api: Api,
     handle: usize,
-    loaded: bool,
+    loaded_at: Option<Instant>,
+    video_config_at: Option<Instant>,
     failed: bool,
     map_sdr: bool,
     sdr_transfer: SdrTransfer,
     display_shader: String,
+    curve_applied: bool,
+}
+
+fn shader_directory(directory: &Path) -> Option<&str> {
+    if !directory.is_absolute() {
+        return None;
+    }
+    let path = directory.to_str()?;
+    std::fs::create_dir_all(directory).ok()?;
+    Some(path)
 }
 
 /// 写入 SDR 显示曲线着色器并返回路径；写入失败时返回空串，播放不附加曲线转换。
@@ -428,24 +529,46 @@ impl Preview {
 impl Player {
     /// 初始化单个原生窗口的播放实例；空窗口仅供无头集成测试。
     pub fn new(path: &Path, window: Option<usize>) -> Result<Self> {
+        Self::with_shader_cache(path, window, None)
+    }
+
+    pub fn with_shader_cache(
+        path: &Path,
+        window: Option<usize>,
+        cache: Option<&Path>,
+    ) -> Result<Self> {
+        #[cfg(debug_assertions)]
+        let started = Instant::now();
         let api = Api::load(path)?;
+        #[cfg(debug_assertions)]
+        let library_ms = started.elapsed().as_millis();
         let handle = unsafe { (api.create)() } as usize;
         if handle == 0 {
             return Err("engineInit".into());
         }
         let mut player = Self {
+            #[cfg(debug_assertions)]
+            initialization: measurement::Initialization::default(),
+            restarted: false,
+            frame_seen: false,
             subtitle_defaults: None,
             diagnostics: false,
             tracks: None,
+            media_facts: None,
             track_change: None,
             audio_revision: 0,
+            route: AudioRoute::default(),
+            output_check: None,
+            mix_graph: "",
             fullscreen_request: false,
             api,
             handle,
-            loaded: false,
+            loaded_at: None,
+            video_config_at: None,
             failed: false,
             map_sdr: false,
             sdr_transfer: SdrTransfer::Auto,
+            curve_applied: false,
             display_shader: String::new(),
         };
         for (key, value) in [
@@ -485,8 +608,12 @@ impl Player {
                 ("gpu-context", "d3d11"),
                 ("d3d11-sync-interval", "0"),
                 ("hwdec", "auto-safe"),
+                ("hwdec-software-fallback", "3"),
             ] {
                 player.write(player.api.option, key, value)?;
+            }
+            if let Some(directory) = cache.and_then(shader_directory) {
+                let _ = player.write(player.api.option, "gpu-shader-cache-dir", directory);
             }
             player.write(player.api.option, "wid", &hwnd.to_string())?;
             player.display_shader = prepare_display_shader();
@@ -494,17 +621,39 @@ impl Player {
             player.write(player.api.option, "vo", "null")?;
             player.write(player.api.option, "ao", "null")?;
         }
+        #[cfg(debug_assertions)]
+        let initializing = Instant::now();
         checked(unsafe { (player.api.initialize)(player.handle as Handle) })?;
+        #[cfg(debug_assertions)]
+        let initialize_ms = initializing.elapsed().as_millis();
         checked(unsafe {
             (player.api.observe)(player.handle as Handle, 1, c"track-list".as_ptr(), 0)
         })?;
         if window.is_some() {
+            for key in [
+                c"video-target-params/gamma",
+                c"video-target-params/primaries",
+                c"video-params/gamma",
+                c"video-params/primaries",
+            ] {
+                checked(unsafe {
+                    (player.api.observe)(player.handle as Handle, 3, key.as_ptr(), 1)
+                })?;
+            }
             checked(unsafe {
                 (player.api.observe)(player.handle as Handle, 2, c"audio-device-list".as_ptr(), 0)
             })?;
             player.run(&["define-section","waveflow",
                 "MBTN_LEFT_DBL script-message wf-fullscreen\nWHEEL_UP add volume 5\nWHEEL_DOWN add volume -5","force"])?;
             player.run(&["enable-section", "waveflow"])?;
+        }
+        #[cfg(debug_assertions)]
+        {
+            player.initialization = measurement::Initialization {
+                library_ms,
+                initialize_ms,
+                init_ms: started.elapsed().as_millis(),
+            };
         }
         Ok(player)
     }
@@ -543,14 +692,46 @@ impl Player {
         checked(unsafe { (self.api.command)(self.handle as Handle, pointers.as_ptr()) })
     }
 
-    /// 网络预读只接受三个内存档位；本地片源和未知设置恢复默认上限。
-    pub fn buffer_limit(&self, mib: Option<u16>) -> Result<()> {
-        let limit = match mib {
-            Some(32) => "32MiB",
-            Some(256) => "256MiB",
-            _ => "96MiB",
-        };
-        self.write(self.api.set, "demuxer-max-bytes", limit)
+    /// 仅调整压缩包预算与耗尽后的恢复时间，不设置首播或定位的等待门槛。
+    pub fn buffer_limit(&self, mib: u16, wait: u8) -> Result<()> {
+        if !(32..=768).contains(&mib) || !(1..=8).contains(&wait) {
+            return Err("invalid".into());
+        }
+        self.write(self.api.set, "demuxer-max-bytes", &format!("{mib}MiB"))?;
+        self.write(self.api.set, "cache-pause-wait", &wait.to_string())
+    }
+
+    /// 播放重启也可能由纯音频触发，首画面还需确认当前解码帧存在。
+    fn video_frame_ready(&mut self) -> bool {
+        if self.loaded_at.is_none() || !self.restarted {
+            return false;
+        }
+        if !self.frame_seen {
+            self.frame_seen = self.read("video-frame-info").starts_with('{');
+            if self.frame_seen {
+                self.media_facts = None;
+            }
+        }
+        self.frame_seen
+    }
+
+    /// 新旧内核没有对应字段时保持未知，不用缓存上限推断实际占用。
+    pub fn cache_info(&self) -> CacheInfo {
+        serde_json::from_str(&self.read("demuxer-cache-state")).unwrap_or_default()
+    }
+
+    /// 优先使用完整文件的平均码率，无法获知大小时回退到音视频包速率。
+    pub fn input_bitrate(&self, duration: f64) -> f64 {
+        if duration > 0.
+            && let Ok(size) = self.read("file-size").parse::<u64>()
+            && size > 0
+        {
+            return size as f64 * 8. / duration;
+        }
+        ["video-bitrate", "audio-bitrate"]
+            .iter()
+            .filter_map(|key| self.read(key).parse::<f64>().ok())
+            .sum()
     }
 
     /// 清理旧事件后替换媒体，加载完成以引擎事件为准。
@@ -562,10 +743,13 @@ impl Player {
     pub fn open_with_pause(&mut self, location: &str, paused: bool) -> Result<()> {
         self.drain();
         self.tracks = None;
+        self.media_facts = None;
         self.track_change = None;
         self.fullscreen_request = false;
+        self.control(Control::Pause(paused))?;
         self.control(Control::Aspect(Aspect::Fit))?;
         self.control(Control::LoopRange(None))?;
+        self.reset_output()?;
         self.control(Control::AudioDelay(0.0))?;
         self.write(self.api.set, "sub-margin-y-offset", "0")?;
         self.write(self.api.set, "sub-delay", "0")?;
@@ -574,9 +758,11 @@ impl Player {
         self.write(self.api.set, "secondary-sid", "no")?;
         self.write(self.api.set, "secondary-sub-visibility", "yes")?;
         self.write(self.api.set, "sid", "auto")?;
-        self.control(Control::Pause(paused))?;
         self.load_video(location)?;
-        self.loaded = false;
+        self.restarted = false;
+        self.frame_seen = false;
+        self.loaded_at = None;
+        self.video_config_at = None;
         self.failed = false;
         Ok(())
     }
@@ -597,7 +783,7 @@ impl Player {
 
     /// 导出当前解码帧，不包含字幕、诊断文字或播放器界面。
     pub fn export_frame(&self, target: &Path) -> Result<()> {
-        if !self.loaded || self.failed {
+        if self.loaded_at.is_none() || self.failed {
             return Err("playback".into());
         }
         self.run(&[
@@ -646,6 +832,20 @@ impl Player {
 
     /// 仅替换内核已自动发现的同名外挂，先挂新轨再移除原轨，失败时保留原选择。
     pub fn index_sidecar(&mut self, original: &Path, indexed: &Path) -> Result<i32> {
+        let normalize = |path: &str| -> String {
+            let trimmed = path.trim_end_matches(['\r', '\n']);
+            let stripped = if cfg!(windows) {
+                trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if cfg!(windows) {
+                stripped.to_lowercase()
+            } else {
+                stripped.to_string()
+            }
+        };
+        let original_key = normalize(original.to_str().ok_or("invalid")?);
         let count = self
             .read("track-list/count")
             .parse::<usize>()
@@ -658,12 +858,7 @@ impl Player {
                     return None;
                 }
                 let path = field("external-filename");
-                if Path::new(&path) != original
-                    && !(cfg!(windows)
-                        && original
-                            .to_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&path)))
-                {
+                if normalize(&path) != original_key {
                     return None;
                 }
                 Some((field("id").parse::<i32>().ok()?, field("lang")))
@@ -686,8 +881,10 @@ impl Player {
                 let _ = self.write(self.api.set, "sid", &old_id.to_string());
             }
             let _ = self.run(&["sub-remove", &id.to_string()]);
+            self.tracks = None;
             return Err(error);
         }
+        self.tracks = None;
         if selected {
             self.track_change = Some(Instant::now());
         }
@@ -695,18 +892,33 @@ impl Player {
     }
 
     /// 只替换播放器管理的音效，失败时恢复原预设并保留其他滤镜。
-    fn sound_profile(&self, profile: SoundProfile) -> Result<()> {
+    fn sound_profile(&self, profile: SoundProfile, mix: &str) -> Result<()> {
         let previous = SoundProfile::current(&self.read("af"));
-        if previous == profile {
+        if previous == profile && !profile.layout_dependent() {
             return Ok(());
         }
         if let Some((label, _)) = previous.filter() {
             self.run(&["af", "remove", label])?;
         }
-        if let Some((label, graph)) = profile.filter()
+        let next = profile.filter().map(|(label, filter)| {
+            (
+                label,
+                if profile.layout_dependent() {
+                    mix
+                } else {
+                    filter
+                },
+            )
+        });
+        if let Some((label, graph)) = next
             && let Err(error) = self.run(&["af", "add", &format!("{label}:lavfi=[{graph}]")])
         {
             if let Some((old, filter)) = previous.filter() {
+                let filter = if previous.layout_dependent() && !self.mix_graph.is_empty() {
+                    self.mix_graph
+                } else {
+                    filter
+                };
                 self.run(&["af", "add", &format!("{old}:lavfi=[{filter}]")])?;
             }
             return Err(error);
@@ -772,6 +984,14 @@ impl Player {
             self.track_change = Some(Instant::now());
             self.tracks = None;
         }
+        if matches!(action, Control::Volume(_)) {
+            self.local_volume()?;
+        }
+        if matches!(action, Control::Mute(true) | Control::AudioDevice(_))
+            || matches!(action, Control::Speed(speed) if speed != 1.0)
+        {
+            self.pcm()?;
+        }
         let set = |key: &str, value: &str| self.write(self.api.set, key, value);
         match action {
             Control::Pause(value) => set("pause", if value { "yes" } else { "no" }),
@@ -805,18 +1025,33 @@ impl Player {
                     }
                     self.drain_for(0.004);
                 }
-                self.run(&["seek", &value.max(0.0).to_string(), "absolute+exact"])
+                self.drain();
+                self.run(&["seek", &value.max(0.0).to_string(), "absolute+exact"])?;
+                self.restarted = false;
+                self.frame_seen = false;
+                Ok(())
             }
             Control::Volume(value) => set("volume", &value.clamp(0.0, 100.0).to_string()),
-            Control::Mute(value) => set("mute", if value { "yes" } else { "no" }),
-            Control::Speed(value) => set("speed", &value.clamp(0.25, 4.0).to_string()),
-            Control::AudioDelay(value) => set("audio-delay", &value.clamp(-10.0, 10.0).to_string()),
-            Control::NightMode(enabled) => self.night_mode(enabled),
-            Control::SoundProfile(profile) => self.sound_profile(profile),
-            Control::Stereo(enabled) => set(
-                "audio-channels",
-                if enabled { "stereo" } else { "auto-safe" },
-            ),
+            Control::Mute(value) => {
+                set("mute", if value { "yes" } else { "no" })?;
+                if !value {
+                    self.resume_bitstream()?;
+                }
+                Ok(())
+            }
+            Control::Speed(value) => {
+                set("speed", &value.clamp(0.25, 4.0).to_string())?;
+                if value == 1.0 {
+                    self.resume_bitstream()?;
+                }
+                Ok(())
+            }
+            Control::AudioDelay(value) => {
+                set("audio-delay", &value.clamp(-10.0, 10.0).to_string())?;
+                self.route.delay = value;
+                Ok(())
+            }
+            Control::AudioRoute(route) => self.change_output(route),
             Control::Sdr(enabled) => {
                 self.map_sdr = enabled;
                 self.sync_target();
@@ -913,7 +1148,20 @@ impl Player {
                 }
                 set("audio-device", &device)
             }
-            Control::Audio(id) => set("aid", &id.to_string()),
+            Control::Audio(id) => {
+                if self.read("aid") == id.to_string() {
+                    return Ok(());
+                }
+                if self.route.profile.layout_dependent() {
+                    self.sound_profile(SoundProfile::Original, "")?;
+                    self.mix_graph = "";
+                }
+                let result = self.write(self.api.set, "aid", &id.to_string());
+                if result.is_err() {
+                    let _ = self.refresh_mix();
+                }
+                result
+            }
             Control::Subtitle(0) => {
                 set("secondary-sid", "no")?;
                 set("sid", "no")
@@ -927,6 +1175,7 @@ impl Player {
                 set("sub-visibility", "yes")
             }
             Control::Stop => {
+                self.output_check = None;
                 if self.diagnostics {
                     self.control(Control::Diagnostics {
                         height: 0,
@@ -935,7 +1184,9 @@ impl Player {
                 }
                 self.run(&["stop"])?;
                 self.failed = false;
-                self.loaded = false;
+                self.loaded_at = None;
+                self.video_config_at = None;
+                self.media_facts = None;
                 Ok(())
             }
         }
@@ -954,16 +1205,23 @@ impl Player {
             match event.id {
                 0 => break,
                 6 => {
-                    self.loaded = false;
+                    self.restarted = false;
+                    self.frame_seen = false;
+                    self.loaded_at = None;
+                    self.video_config_at = None;
+                    self.media_facts = None;
                     self.failed = false;
                 }
                 7 => {
-                    self.loaded = false;
+                    self.loaded_at = None;
+                    self.video_config_at = None;
+                    self.media_facts = None;
                     self.failed =
                         !event.data.is_null() && unsafe { *event.data.cast::<c_int>() } == 4;
                 }
                 8 => {
-                    self.loaded = true;
+                    self.loaded_at = Some(Instant::now());
+                    self.media_facts = None;
                     self.failed = false;
                     self.sync_target();
                     let tracks = self.tracks();
@@ -975,7 +1233,20 @@ impl Player {
                         self.tracks = Some(tracks);
                     }
                 }
-                21 => self.track_change = None,
+                17 if self.loaded_at.is_some() => {
+                    self.media_facts = None;
+                    self.video_config_at.get_or_insert_with(Instant::now);
+                    self.refresh_curve();
+                }
+                22 if self.loaded_at.is_some() && event.userdata == 3 => self.refresh_curve(),
+                18 if self.loaded_at.is_some() => {
+                    let _ = self.refresh_mix();
+                }
+                21 => {
+                    self.track_change = None;
+                    self.restarted = self.loaded_at.is_some();
+                    self.media_facts = None;
+                }
                 22 if event.userdata == 1 => self.tracks = None,
                 22 if event.userdata == 2 => {
                     self.audio_revision = self.audio_revision.wrapping_add(1);
@@ -994,7 +1265,7 @@ impl Player {
     }
 
     /// 按片源和渲染目标同步显示管线：SDR 用着色器补上 sRGB 传递曲线，HDR 交给自动映射。
-    fn sync_target(&self) {
+    fn sync_target(&mut self) {
         if self.map_sdr {
             let _ = self.write(self.api.set, "target-prim", "bt.709");
             let _ = self.write(self.api.set, "target-trc", "srgb");
@@ -1002,12 +1273,7 @@ impl Player {
             let _ = self.write(self.api.set, "target-prim", "auto");
             let _ = self.write(self.api.set, "target-trc", "auto");
         }
-        let shader = if self.shader_active() {
-            self.display_shader.as_str()
-        } else {
-            ""
-        };
-        let _ = self.write(self.api.set, "glsl-shaders", shader);
+        self.refresh_curve();
     }
 
     /// 仅在自动策略、SDR 片源和 SDR 目标同时成立时启用显示曲线着色器。
@@ -1015,10 +1281,12 @@ impl Player {
         if !matches!(self.sdr_transfer, SdrTransfer::Auto) || self.display_shader.is_empty() {
             return false;
         }
-        let source = self.read("video-params/gamma");
-        let target = self.read("video-target-params/gamma");
-        !matches!(source.as_str(), "pq" | "hlg" | "bt.2020")
-            && !matches!(target.as_str(), "pq" | "hlg" | "bt.2020")
+        presentation::needs_curve(
+            &self.read("video-params/gamma"),
+            &self.read("video-params/primaries"),
+            &self.read("video-target-params/gamma"),
+            &self.read("video-target-params/primaries"),
+        )
     }
 
     /// 读取当前轨道的稳定 ID，不把列表下标当作音轨或字幕编号。
@@ -1071,9 +1339,33 @@ impl Player {
         (self.read("audio-device"), entries)
     }
 
+    /// 仅在本地原盘加载完成时读取一次播放列表，编号取自实际轨道而非文件顺序。
+    pub fn disc_playlists(&self) -> Vec<crate::sources::Version> {
+        if self.loaded_at.is_none() || !self.read("path").starts_with("bluray://") {
+            return Vec::new();
+        }
+        let current = self.read("current-edition");
+        let count = self
+            .read("edition-list/count")
+            .parse::<usize>()
+            .unwrap_or_default()
+            .min(4096);
+        let entries: Vec<_> = (0..count)
+            .filter_map(|index| {
+                let prefix = format!("edition-list/{index}");
+                let active = self.read(&format!("{prefix}/id")) == current;
+                crate::disc::version(&self.read(&format!("{prefix}/title")), active)
+            })
+            .collect();
+        if !entries.iter().any(|entry| entry.active) {
+            return Vec::new();
+        }
+        entries
+    }
+
     /// 只在媒体加载后按需读取章节，跳过无效时间，不向轮询快照重复附加列表。
     pub fn chapters(&self) -> Vec<Chapter> {
-        if !self.loaded {
+        if self.loaded_at.is_none() {
             return Vec::new();
         }
         let count = self
@@ -1098,6 +1390,13 @@ impl Player {
         chapters
     }
 
+    pub fn source_fps(&self) -> Option<f64> {
+        self.read("container-fps")
+            .parse::<f64>()
+            .ok()
+            .filter(|fps| fps.is_finite() && *fps > 0.)
+    }
+
     /// 只在诊断面板打开时采集输入信号和真实音频输出，不把色彩标记当作显示器能力。
     pub fn signal(&self) -> Signal {
         let hardware = self.read("video-params/hw-pixelformat");
@@ -1110,9 +1409,16 @@ impl Player {
         };
         Signal {
             #[cfg(debug_assertions)]
-            subtitle_style: SUBTITLE_PROPERTIES.map(|key| self.read(key)),
+            render: std::env::var_os("WAVEFLOW_BUFFER_TEST")
+                .is_some()
+                .then(|| self.render_sample()),
             #[cfg(debug_assertions)]
+            subtitle_style: SUBTITLE_PROPERTIES.map(|key| self.read(key)),
             buffer_bytes: self.read("demuxer-max-bytes").parse().ok(),
+            forward_bytes: None,
+            stalls: 0,
+            recovery_seconds: 1,
+            startup: Startup::default(),
             container: self.read("file-format"),
             file_size: self.read("file-size").parse().ok(),
             video_bitrate: number("video-bitrate"),
@@ -1123,10 +1429,11 @@ impl Player {
             cache_seconds: number("demuxer-cache-duration"),
             network: self.read("demuxer-via-network") == "yes",
             transcoding: false,
-            fps: number("container-fps").filter(|fps| *fps > 0.0),
+            fps: self.source_fps(),
             estimated_fps: number("estimated-vf-fps").filter(|fps| *fps > 0.0),
             display_hz: number("display-fps").filter(|hz| *hz > 0.0),
             target_transfer: self.read("video-target-params/gamma"),
+            display_hdr: None,
             target_primaries: self.read("video-target-params/primaries"),
             input_levels: self.read("video-params/colorlevels"),
             output_levels: self.read("video-target-params/colorlevels"),
@@ -1146,20 +1453,69 @@ impl Player {
             },
             primaries: self.read("video-params/primaries"),
             transfer: self.read("video-params/gamma"),
-            sdr_shader: self.shader_active(),
+            dynamic_range: presentation::dynamic_range(
+                &self.read("video-params/gamma"),
+                &self.read("video-params/colormatrix"),
+                self.read("current-tracks/video/dolby-vision-profile")
+                    .parse()
+                    .ok(),
+                number("video-params/scene-avg").is_some(),
+                number("video-params/max-luma").is_some_and(|peak| peak > 0.0),
+            ),
+            decode_policy: self.read("hwdec"),
+            upscaler: self.read("scale"),
+            deband: self.read("deband") == "yes",
+            deinterlace: self.read("deinterlace"),
+            deinterlacing: self.read("deinterlace-active") == "yes",
+            subtitle_peak: self.read("sub-hdr-peak"),
+            bitmap_peak: self.read("image-subs-hdr-peak"),
+            sdr_shader: self.curve_applied,
             audio_output: self.read("current-ao"),
+            output_format: self.read("audio-out-params/format"),
             speakers: self.read("audio-out-params/channels"),
             sample_rate: self.read("audio-out-params/samplerate").parse().ok(),
             bytes_per_second: self.read("cache-speed").parse().ok(),
         }
     }
 
+    pub fn loaded_at(&self) -> Option<Instant> {
+        self.loaded_at
+    }
+
+    pub fn video_config_at(&self) -> Option<Instant> {
+        self.video_config_at
+    }
+
     /// 提供受限的播放及诊断快照；不回传媒体路径、请求头或字幕文本。
     pub fn snapshot(&mut self) -> Snapshot {
         self.drain();
-        if self.loaded && self.tracks.is_none() {
+        if self.loaded_at.is_none() {
+            return Snapshot {
+                failed: self.failed,
+                audio_revision: self.audio_revision,
+                fullscreen_request: std::mem::take(&mut self.fullscreen_request),
+                ..Default::default()
+            };
+        }
+        self.check_output();
+        let frame_ready = self.video_frame_ready();
+        if self.tracks.is_none() {
             self.tracks = Some(self.tracks());
         }
+        if self.media_facts.is_none() {
+            let facts = MediaFacts::read(self);
+            self.media_facts = Some(facts);
+        }
+        let (width, height, codec, decoder, renderer) = match &self.media_facts {
+            Some(facts) => (
+                facts.width,
+                facts.height,
+                facts.codec.clone(),
+                facts.decoder.clone(),
+                facts.renderer.clone(),
+            ),
+            None => Default::default(),
+        };
         let flag = |key| self.read(key) == "yes";
         let number = |key| {
             self.read(key)
@@ -1169,12 +1525,16 @@ impl Player {
         };
         let sub_enabled = flag("sub-visibility");
         Snapshot {
+            conserve: false,
+            source_fps: None,
+            frame_ready,
             network: false,
             audio_revision: self.audio_revision,
+            bitstream: self.read("audio-out-params/format").starts_with("spdif-"),
             stale_opening: false,
             sync_failed: false,
             signal: None,
-            loaded: self.loaded,
+            loaded: true,
             failed: self.failed,
             paused: flag("pause"),
             buffering: flag("paused-for-cache"),
@@ -1193,16 +1553,12 @@ impl Player {
             sub_inset: number("sub-margin-y-offset").unwrap_or_default() as u32,
             sub_enabled,
             secondary_subtitle: self.read("secondary-sid").parse().unwrap_or_default(),
-            tracks: if self.loaded {
-                self.tracks.clone().unwrap_or_default()
-            } else {
-                Vec::new()
-            },
-            codec: self.read("video-format"),
-            decoder: self.read("hwdec-current"),
-            renderer: self.read("current-vo"),
-            width: number("width").unwrap_or_default() as u32,
-            height: number("height").unwrap_or_default() as u32,
+            tracks: self.tracks.clone().unwrap_or_default(),
+            codec,
+            decoder,
+            renderer,
+            width,
+            height,
             dropped: number("frame-drop-count").unwrap_or_default() as u64,
             decoder_dropped: number("decoder-frame-drop-count").unwrap_or_default() as u64,
             avsync: number("avsync"),
@@ -1275,6 +1631,20 @@ impl Drop for Player {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn shader_cache_reuses_only_valid_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("着色器 缓存");
+        assert_eq!(shader_directory(Path::new("relative")), None);
+        assert_eq!(shader_directory(&directory), directory.to_str());
+        let file = directory.join("sample");
+        std::fs::write(&file, b"existing").unwrap();
+        assert_eq!(shader_directory(&directory), directory.to_str());
+        assert_eq!(shader_directory(&file), None);
+        assert_eq!(shader_directory(&file.join("nested")), None);
+        assert_eq!(std::fs::read(&file).unwrap(), b"existing");
+    }
 
     /// 测量稳定区间的峰值，不经扬声器输出，也不将合成测试信号落盘。
     fn filtered_peak(amplitude: f32) -> f32 {

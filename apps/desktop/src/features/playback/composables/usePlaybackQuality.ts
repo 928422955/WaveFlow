@@ -33,9 +33,6 @@ export function usePlaybackQuality(model:PlaybackState,
 
   /** 只自动重开能按文件标识恢复的外挂轨，避免把临时轨号带到另一条流。 */
   function resumableSubtitles(snap:Snapshot) {
-    if (snap.tracks.some(track=>track.calibrated)) {
-      return false
-    }
     for (const [id,field] of [[selectedSub.value,'assrt'],[snap.secondarySubtitle,'secondaryFile']] as const) {
       if (!id) {
         continue
@@ -63,6 +60,7 @@ export function usePlaybackQuality(model:PlaybackState,
     const currentRate=rendition.value?.bitrate || versions.value.find(entry=>entry.active)?.bitrate ||
       (signal.videoBitrate??0)+(signal.audioBitrate??0)
     const target=runtime.qualityMonitor.next(now,renditions.value,{
+      conserve:snap.conserve,
       currentRate,transcoding:!!rendition.value,cache:snap.cache,buffering:snap.buffering,speed:snap.speed,decoderDropped:snap.decoderDropped,
       bytesPerSecond:signal.bytesPerSecond??0,edge:Math.min(snap.width,snap.height),
       display:Math.round(Math.min(screen.width,screen.height)*window.devicePixelRatio)
@@ -84,10 +82,14 @@ export function usePlaybackQuality(model:PlaybackState,
       const session=playbackId.value
       qualityStatus.value='switching'
       try {
-        await playbackRequest('prepare_quality',{generation:session,quality:choice,stereo:stereo.value,sdr:sdr.value})
+        await playbackRequest('prepare_quality',{generation:session,quality:choice,stereo:stereo.value,sdr:sdr.value,automatic:automaticQuality.value})
       } catch (error) {
         if (session===playbackId.value && !runtime.closing) {
           automaticQuality.value=false
+          if (error==='cancelled') {
+            qualityStatus.value='ready'
+            return
+          }
           if (error==='qualityRollback' && state.value) {
             void start(version.value,{position:currentPosition.value,paused:state.value.paused,qualityId:id,subHidden:!state.value.subEnabled,picture:panel.value==='picture'})
             return

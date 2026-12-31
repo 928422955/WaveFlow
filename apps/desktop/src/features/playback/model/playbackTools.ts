@@ -11,16 +11,19 @@ export type SerialValue<T> = {
   set(value:T):Promise<void>
 }
 
-/** 开始预取前保留三秒播放余量；已启动时只在不足一秒或缓冲、定位时撤销。 */
-export function canPrepareNext(snap:Pick<Snapshot,'paused'|'seeking'|'buffering'|'ended'|'speed'|'cache'>,remaining:number,started:boolean) {
+/** 起播和最后一秒不新建预取，已准备的描述保留到真实片尾，定位与断流仍可取消。 */
+export function canPrepareNext(snap:Pick<Snapshot,'paused'|'seeking'|'buffering'|'ended'|'speed'|'cache'|'conserve'|'position'>,remaining:number,started:boolean) {
   if (snap.seeking || snap.buffering) {
     return false
   }
   if (snap.ended) {
     return true
   }
-  if (started && remaining<=0.25) {
-    return true
+  if (remaining<=1) {
+    return started && !snap.paused
+  }
+  if (snap.conserve || snap.position<0.25) {
+    return false
   }
   const reserve=(started?1:3)*Math.max(1,snap.speed)
   return !snap.paused && snap.cache>=Math.max(0.25,Math.min(reserve,remaining-0.25))

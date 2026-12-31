@@ -8,6 +8,7 @@ import { ArrowLeft, ChevronRight, CircleArrowUp, CirclePlay, Folder, Server, Sli
 import WindowButtons from '@/components/WindowButtons.vue'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import { byteSize } from '@/shared/media/playbackStats'
+import { audioRoute, channelChoices, modeChoices, outputKey } from '@/shared/media/audioRoute'
 import { searchLanguage } from '@/features/subtitles/model/subtitleSearch'
 import { commands, defaults, readShortcuts, type Command } from '../model/shortcuts'
 import { availableOutput, bufferLimit, networkBuffers, seekSeconds, seekSteps, setting, subtitleDirectory, toggleSetting, type Section } from '../model/settings'
@@ -62,8 +63,11 @@ const version=ref('')
 const audio=setting('preferredAudio','original')
 const sub=setting('preferredSub','')
 const speed=setting('speed','1')
-const bufferMib=setting('bufferMib','96')
-const bufferOptions=networkBuffers.map(size=>({value:String(size),label:size+' MiB'}))
+const bufferMib=setting('bufferMib','0')
+const bufferOptions=computed(()=>[
+  {value:'0',label:t('autoQuality')},{value:'1',label:t('smoothBuffer')},
+  ...networkBuffers.map(size=>({value:String(size),label:size+' MiB'}))
+])
 const backStep=setting('backStep','10')
 const forwardStep=setting('forwardStep','10')
 const steps=computed(()=>seekSteps.map(count=>({value:String(count),label:t('settings.seconds',{count})})))
@@ -75,9 +79,28 @@ const clearing=ref(false)
 const cacheErrors=reactive(new Set<CacheKind>())
 const device=setting('audioDevice','auto')
 const devices=ref<[string,string][]>([])
-const night=toggleSetting('nightMode',false,true)
-const stereo=toggleSetting('stereo',false,true)
+const endpoint=computed(()=>availableOutput(device.value,devices.value))
+const output=ref(audioRoute('auto',key=>localStorage.getItem(key),''))
+watch(endpoint,target=>{
+  output.value=audioRoute(target,key=>localStorage.getItem(key),'')
+},{immediate:true})
+
+/** 仅保存正在显示的端点，切换设备或暂时掉线不覆盖其他配置。 */
+function saveOutput(key:'channels'|'nightMode'|'mode',value:string) {
+  localStorage.setItem(outputKey(endpoint.value,key),value)
+  output.value=audioRoute(endpoint.value,name=>localStorage.getItem(name),'')
+}
 const sdr=toggleSetting('sdr',false,true)
+const decoder=setting('decoder','auto')
+const softSubtitles=toggleSetting('softSubtitles')
+const processingOpen=ref(false)
+const processing=reactive([
+  {id:'auto-deinterlace',label:'deinterlace',enabled:toggleSetting('autoDeinterlace',true)},
+  {id:'reduce-banding',label:'reduceBanding',enabled:toggleSetting('reduceBanding')},
+  {id:'hq-upscale',label:'hqUpscale',enabled:toggleSetting('hqUpscale')}
+])
+const matchRefresh=toggleSetting('matchRefresh')
+const dimDisplays=toggleSetting('dimDisplays')
 const playback=reactive([
   {id:'autoplay',label:'autoplay',hint:'settings.autoHintPlay',enabled:toggleSetting('autoplay',true)},
   {id:'preload-opening',label:'preloadOpening',hint:'preloadNotice',enabled:toggleSetting('preloadOpening')},
@@ -236,10 +259,27 @@ onMounted(async()=>{
             <small>{{t('audio')}}</small>
             <div class="pref">{{t('preferredAudio')}}<ChoiceMenu v-model="audio" test-id="default-audio" :options="audioOptions" :label="t('preferredAudio')"/></div>
             <div class="pref">{{t('outputDevice')}}<ChoiceMenu :model-value="availableOutput(device,devices)" test-id="default-device" :options="deviceOptions" :label="t('outputDevice')" @update:model-value="device=$event"/></div>
-            <div class="pref">{{t('channelMode')}}<ChoiceMenu :model-value="stereo?'stereo':'auto'" test-id="default-channels" :options="[{value:'auto',label:t('followSystem')},{value:'stereo',label:t('stereo')}]" :label="t('channelMode')" @update:model-value="stereo=$event==='stereo'"/></div>
-            <label class="pref auth-choice"><span>{{t('nightMode')}}<small>{{t('nightModeHelp')}}</small></span><input v-model="night" type="checkbox" role="switch" data-testid="default-night"/></label>
+            <div v-if="endpoint.startsWith('wasapi/')" class="pref">
+              <span>{{t('outputMode')}}<small v-if="output.mode==='bitstream'">{{t('bitstreamHint')}}</small></span>
+              <ChoiceMenu :model-value="output.mode" test-id="default-mode" :options="modeChoices(t)" :label="t('outputMode')" @update:model-value="saveOutput('mode',$event)"/>
+            </div>
+            <div class="pref">{{t('channelMode')}}<ChoiceMenu :model-value="output.channels" test-id="default-channels" :options="channelChoices(t)" :label="t('channelMode')" @update:model-value="saveOutput('channels',$event)"/></div>
+            <label class="pref auth-choice"><span>{{t('nightMode')}}<small>{{t('nightModeHelp')}}</small></span><input :checked="output.night" type="checkbox" role="switch" data-testid="default-night" @change="saveOutput('nightMode',String(!output.night))"/></label>
             <small>{{t('picture')}}</small>
+            <div class="pref">{{t('decode')}}<ChoiceMenu v-model="decoder" test-id="default-decoder" :label="t('decode')" :options="[{value:'auto',label:t('transferAuto')},{value:'compatible',label:t('compatibleDecode')},{value:'software',label:t('soft')}]"/></div>
             <div class="pref">{{t('hdrMode')}}<ChoiceMenu :model-value="sdr?'sdr':'auto'" test-id="default-hdr" :options="[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}]" label="HDR" @update:model-value="sdr=$event==='sdr'"/></div>
+            <div class="pref">{{t('pictureProcessing')}}
+              <button class="pref-link" data-testid="processing" :aria-expanded="processingOpen" @click="processingOpen=!processingOpen">
+                {{processing.filter(item=>item.enabled).map(item=>t(item.label)).join(' · ')||t('off')}}<ChevronRight/>
+              </button>
+            </div>
+            <template v-if="processingOpen">
+              <label v-for="item in processing" :key="item.id" class="pref auth-choice">
+                {{t(item.label)}}<input v-model="item.enabled" type="checkbox" role="switch" :data-testid="item.id"/>
+              </label>
+            </template>
+            <label class="pref auth-choice"><span>{{t('matchRefresh')}}<small>{{t('refreshHint')}}</small></span><input v-model="matchRefresh" type="checkbox" role="switch" data-testid="match-refresh"/></label>
+            <label class="pref auth-choice">{{t('dimDisplays')}}<input v-model="dimDisplays" type="checkbox" role="switch" data-testid="dim-displays"/></label>
             <div class="pref">{{t('colorSettings')}}
               <button class="pref-link" data-testid="settings-colors" :aria-expanded="colorsOpen" @click="colorsOpen=!colorsOpen">
                 {{colors.map(color=>t(color.key)).join(' · ')}}<ChevronRight/>
@@ -251,6 +291,7 @@ onMounted(async()=>{
             </template>
           </template>
           <template v-else-if="section==='subs'">
+            <label class="pref auth-choice">{{t('softHdrSubs')}}<input v-model="softSubtitles" type="checkbox" role="switch" data-testid="hdr-subtitles"/></label>
             <small>{{t('preferredSub')}}</small>
             <div class="pref">{{t('language')}}<ChoiceMenu :model-value="sub||searchLanguage(null,locale)" test-id="default-sub" :options="subOptions" :label="t('preferredSub')" @update:model-value="sub=$event"/></div>
             <label v-if="scope==='online' && sub!=='off'" class="pref auth-choice">

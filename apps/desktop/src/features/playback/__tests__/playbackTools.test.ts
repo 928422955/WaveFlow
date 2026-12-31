@@ -4,9 +4,13 @@ import { canPrepareNext, chapterMatches, editQueue, orderedQueue, queueKey, queu
 const items=['one','two','three','four'].map(key=>({key,name:key,id:null}))
 
 it('弱网预取按倍速保留播放余量，跌破下限取消；片尾不再依赖缓存秒数',()=>{
-  const snap={paused:false,buffering:false,seeking:false,ended:false,speed:2,cache:5}
+  const snap={paused:false,buffering:false,seeking:false,ended:false,speed:2,cache:5,position:10}
+  expect(canPrepareNext({...snap,position:0.04,cache:15},29.96,false)).toBe(false)
+  expect(canPrepareNext({...snap,position:29.3},0.7,false)).toBe(false)
+  expect(canPrepareNext({...snap,position:29.3,cache:0.2},0.7,true)).toBe(true)
   expect(canPrepareNext(snap,20,false)).toBe(false)
   expect(canPrepareNext({...snap,cache:6},20,false)).toBe(true)
+  expect(canPrepareNext({...snap,cache:4,conserve:true},20,true)).toBe(false)
   expect(canPrepareNext(snap,20,true)).toBe(true)
   expect(canPrepareNext({...snap,cache:1},20,true)).toBe(false)
   expect(canPrepareNext({...snap,buffering:true},10,true)).toBe(false)

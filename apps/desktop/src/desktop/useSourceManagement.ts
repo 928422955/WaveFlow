@@ -115,6 +115,12 @@ export function useSourceManagement(workspace:DesktopWorkspace,actions:Pick<Retu
     removing.value=true
     try {
       await movies.preserveFavorites(id)
+      if (playing.value?.id===id) {
+        await workspace.player.value?.stopDetached()
+        if (playing.value?.id===id) {
+          return
+        }
+      }
       await invoke('remove_source',{id,activeId:active.value?.id})
       sources.value=sources.value.filter(source=>source.id!==id)
       if (managedId.value===id) {

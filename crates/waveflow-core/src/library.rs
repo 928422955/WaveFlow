@@ -382,7 +382,14 @@ pub fn read_art(root: &str, key: &str, tag: &str) -> Result<Vec<u8>> {
     if !local_media(&video) || name.contains(['/', '\\', ':']) {
         return Err("invalid".into());
     }
-    let parent = video.parent().ok_or("invalid")?;
+    let parent = if let Some(folder) = crate::disc::root(&video) {
+        if !folder.starts_with(Path::new(root).canonicalize().map_err(|_| "missing")?) {
+            return Err("invalid".into());
+        }
+        folder
+    } else {
+        video.parent().ok_or("invalid")?
+    };
     read_picture(&parent.join(name))
 }
 
@@ -828,7 +835,11 @@ impl Catalog {
         let mut art_folders = HashSet::new();
         let mut videos = Vec::new();
         let mut per_folder = HashMap::new();
-        for entry in WalkDir::new(&root).follow_links(false).max_open(8) {
+        let mut walk = WalkDir::new(&root)
+            .follow_links(false)
+            .max_open(8)
+            .into_iter();
+        while let Some(entry) = walk.next() {
             if !active() {
                 return Err("cancelled".into());
             }
@@ -836,10 +847,23 @@ impl Catalog {
                 skipped += 1;
                 continue;
             };
+            if entry.file_type().is_dir()
+                && entry.depth() > 0
+                && let Some(file) = crate::disc::index(entry.path())
+            {
+                walk.skip_current_dir();
+                let folder = entry.path().parent().ok_or("invalid")?;
+                *per_folder.entry(folder.to_path_buf()).or_insert(0usize) += 1;
+                videos.push((file.clone(), signature(&file)));
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
+            if crate::disc::root(path).is_some() {
+                continue;
+            }
             if local_media(path) {
                 let Ok(meta) = entry.metadata() else {
                     skipped += 1;
@@ -871,6 +895,12 @@ impl Catalog {
             }
             let relative = path.strip_prefix(&root).map_err(|_| "invalid")?;
             let key = relative.to_string_lossy().into_owned();
+            let disc_path = crate::disc::root(&path).map(|folder| {
+                let mut title = folder.file_name().unwrap_or_default().to_owned();
+                title.push(".bdmv");
+                folder.join(title)
+            });
+            let path = disc_path.as_ref().unwrap_or(&path);
             let parent = path.parent().unwrap_or(&root);
             let single = per_folder.get(parent) == Some(&1);
             let lookup = |entry: PathBuf| extras.get(&entry.to_string_lossy().to_lowercase());
@@ -882,7 +912,7 @@ impl Catalog {
                 }
             });
             let art = if art_folders.contains(parent) {
-                artwork_paths(&path, single, &extras)
+                artwork_paths(path, single, &extras)
             } else {
                 [None, None]
             };
@@ -911,8 +941,18 @@ impl Catalog {
             }
             let old = previous.remove(&key);
             if old.as_deref() != Some(&stamp) {
-                let mut record =
-                    identify(relative, sidecar.map_or(Path::new(""), PathBuf::as_path));
+                let mut record = identify(
+                    path.strip_prefix(&root).map_err(|_| "invalid")?,
+                    sidecar.map_or(Path::new(""), PathBuf::as_path),
+                );
+                if disc_path.is_some() {
+                    record.item.key = key.clone();
+                    record.item.name = parent
+                        .file_name()
+                        .unwrap_or_else(|| "Blu-ray".as_ref())
+                        .to_string_lossy()
+                        .into_owned();
+                }
                 if (record.season.is_some() || record.episode.is_some())
                     && let Some((_, Some(ids))) = show.and_then(|path| shows.get(path))
                 {
@@ -999,6 +1039,58 @@ mod tests {
     use crate::sources::Source;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::cell::Cell;
+
+    /// 原盘目录按电影入库，保留独立 M2TS 和镜像，不把播放列表或分片当作续集。
+    #[test]
+    fn disc_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path();
+        let movie = root.join("海边 2026");
+        let disc = movie.join("BDMV");
+        fs::create_dir_all(disc.join("STREAM")).unwrap();
+        fs::create_dir_all(disc.join("PLAYLIST")).unwrap();
+        fs::write(disc.join("index.bdmv"), b"INDX0200").unwrap();
+        fs::write(disc.join("STREAM/00001.m2ts"), []).unwrap();
+        fs::write(disc.join("STREAM/00002.m2ts"), []).unwrap();
+        fs::write(
+            movie.join("movie.nfo"),
+            "<movie><title>测试电影</title></movie>",
+        )
+        .unwrap();
+        let poster = [255, 216, 255, 224];
+        fs::write(movie.join("poster.jpg"), poster).unwrap();
+        fs::write(root.join("Other.iso"), []).unwrap();
+        fs::write(root.join("Single.m2ts"), []).unwrap();
+        let catalog = Catalog::open(dir.path().into(), "test".into()).unwrap();
+        catalog
+            .add(
+                Source {
+                    id: "disk".into(),
+                    name: "disk".into(),
+                    kind: Kind::Local,
+                    secured: false,
+                    account: String::new(),
+                    endpoint: root.to_string_lossy().into_owned(),
+                },
+                String::new(),
+            )
+            .unwrap();
+        catalog.scan("disk").unwrap();
+        let rows = catalog.cached("disk").unwrap();
+        assert_eq!(rows.len(), 3);
+        let film = rows.iter().find(|row| row.title == "测试电影").unwrap();
+        assert_eq!(film.item.name, "海边 2026");
+        assert!(Path::new(&film.item.key).ends_with("BDMV/index.bdmv"));
+        let tag = &film.item.feature.as_ref().unwrap().tags[0];
+        assert_eq!(
+            read_art(root.to_str().unwrap(), &film.item.key, tag).unwrap(),
+            poster
+        );
+        assert_eq!(catalog.scan("disk").unwrap().updated, 0);
+        assert!(rows.iter().any(|row| row.item.key == "Other.iso"));
+        assert!(rows.iter().any(|row| row.item.key == "Single.m2ts"));
+    }
 
     /// 取消发生在文件遍历或数据库写入期间时，旧索引仍可完整浏览。
     #[test]

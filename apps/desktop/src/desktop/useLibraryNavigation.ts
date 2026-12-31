@@ -139,7 +139,7 @@ export function useLibraryNavigation(workspace:DesktopWorkspace,
   async function openSpecial(source:Source,hit:SearchHit,special:Item,current:()=>boolean) {
     const revision=workspace.revision()
     const path=trail.value
-    const valid=()=>current() && revision===workspace.revision() && path===trail.value && !playing.value
+    const valid=()=>current() && revision===workspace.revision() && path===trail.value && !workspace.foreground.value
     const id=source.id
     try {
       const remote=isMediaServer(source.kind)

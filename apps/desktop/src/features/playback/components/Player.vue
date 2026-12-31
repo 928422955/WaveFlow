@@ -17,7 +17,7 @@ import { usePlaybackSession } from '../composables/usePlaybackSession'
 import { playerContextKey } from '../composables/playbackContext'
 
 const props=defineProps<PlaybackProps>()
-const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[]}>()
+const emit=defineEmits<{close:[],change:[item:Selection],storageError:[],renew:[],detach:[enabled:boolean]}>()
 const {screen:ui,panels}=usePlaybackSession(props,emit)
 provide(playerContextKey,panels)
 const {
@@ -26,7 +26,7 @@ const {
   surfaceClick,wheelVolume,waitingForFrame,headerVisible,failure,needsLogin,retryPlayback,secondsLeft,
   nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels
 }=ui
-defineExpose({attachPath:ui.attachPath,remember:ui.remember,retryPlayback})
+defineExpose({attachPath:ui.attachPath,remember:ui.remember,retryPlayback,stopDetached:ui.stopDetached})
 </script>
 
 <template>

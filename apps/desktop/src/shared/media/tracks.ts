@@ -94,6 +94,13 @@ export function trackTitle(track:SourceSubtitle,names:Intl.DisplayNames) {
 
 const subtitleFormats:Record<string,string>={subrip:'SRT',srt:'SRT',ass:'ASS',ssa:'SSA',webvtt:'VTT',mov_text:'TX3G'}
 
+/** 优先使用内核或媒体源的格式；搜索结果只认最后一个后缀，不把片名和字幕组当作格式。 */
+export function subtitleFormat(name:string,codec?:string) {
+  const suffix=name.trim().match(/\.(srt|ass)$/i)?.[1]
+  const format=subtitleFormats[(codec || suffix || '').toLowerCase()]
+  return format==='SRT' || format==='ASS'?format.toLowerCase():'other'
+}
+
 /** 图片字幕按位图缩放，不支持文字字体或描边预设。 */
 export function bitmapFormat(codec?:string) {
   switch (codec?.toLowerCase()) {

@@ -20,14 +20,21 @@ type Play={
   version:string|null
   hold:boolean
   preparedFor?:[number,Quality]
+  qualityFrom?:number
   bufferMib:number
+  beforePlayMs:number
+  viewMs:number
+  presentation:{decoder:string;softSubtitles:boolean;hqUpscale:boolean;reduceBanding:boolean;disableDeinterlace:boolean}
 }
 
 interface PlaybackProtocol {
-  play:Request<Play,[number,Version[],boolean]>
+  play:Request<Play,[number,Version[],boolean,boolean]>
+  disc_playlists:Request<Session,Version[]>
   control:Request<Control,PlaybackClock|null>
   surface:Request<{bounds:Surface|null}>
-  snapshot:Request<{details:boolean;syncGeneration?:number;seeked:boolean},Snapshot>
+  picture_in_picture:Request<{enabled:boolean}>
+  cinema:Request<{dim:boolean;fps:number}>
+  snapshot:Request<{opening:boolean;details:boolean;displayInfo?:boolean;syncGeneration?:number;targetReady?:number;seeked:boolean},Snapshot>
   system_media:Request<Session & {
     title:string;paused:boolean;previous:boolean;next:boolean;events:Channel<string>
   }>
@@ -37,7 +44,7 @@ interface PlaybackProtocol {
   audio_devices:Request<Session,[string,[string,string][]]>
   capture_frame:Request<Session>
   quality_choices:Request<Session,Quality[]>
-  prepare_quality:Request<Session & {quality:Quality;stereo:boolean;sdr:boolean}>
+  prepare_quality:Request<Session & {quality:Quality;stereo:boolean;sdr:boolean;automatic:boolean}>
   source_subtitles:Request<Session,SourceSubtitle[]>
   source_subtitle_apply:Request<Session & {index:number;automatic:boolean;secondary:boolean},number>
   attach:Request<Session & {path:string;restore?:boolean},number>

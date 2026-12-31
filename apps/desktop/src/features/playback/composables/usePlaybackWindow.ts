@@ -1,4 +1,4 @@
-import { watch } from 'vue'
+import { onBeforeUnmount, watch } from 'vue'
 import { CircleAlert, PictureInPicture2, Maximize, Minimize } from 'lucide-vue-next'
 import type { PlaybackState } from './usePlaybackState'
 import { playbackRequest } from '../services/playback'
@@ -13,10 +13,51 @@ export function usePlaybackWindow(model:PlaybackState,
     ready,canHide,immersive,resetDiagnostics,windowApi,secondsLeft
   }=model
 
+  const dim=localStorage.getItem('dimDisplays')==='on'
+  const match=localStorage.getItem('matchRefresh')==='on'
+  let cinemaActive=false
+  let surfaceReserve:{bottom:number;scale:number}|undefined
+
+  /** 仅在全屏且有焦点时启用；连续切集等待新帧率，避免先恢复再切屏。 */
+  function syncCinema() {
+    if (!dim && !match) {
+      return
+    }
+    const active=full.value && !mini.value && !runtime.closing && !model.failure.value && document.hasFocus()
+    if (active && !ready.value) {
+      return
+    }
+    if (!active && !cinemaActive) {
+      return
+    }
+    cinemaActive=active
+    const fps=active && match && state.value?.speed===1?model.mediaFps.value??0:0
+    void playbackRequest('cinema',{dim:active && dim,fps}).catch(()=>{})
+  }
+
+  if (dim || match) {
+    watch([full,mini,ready,model.failure,model.mediaFps,()=>state.value?.speed],syncCinema)
+    window.addEventListener('focus',syncCinema)
+    window.addEventListener('blur',syncCinema)
+    window.addEventListener('resize',syncCinema)
+    onBeforeUnmount(()=>{
+      window.removeEventListener('focus',syncCinema)
+      window.removeEventListener('blur',syncCinema)
+      window.removeEventListener('resize',syncCinema)
+      if (cinemaActive) {
+        void playbackRequest('cinema',{dim:false,fps:0}).catch(()=>{})
+      }
+    })
+  }
+
   /** 窗口与全屏共用静止计时；键盘焦点、编辑和原生鼠标移动优先于收起。 */
   function wake() {
+    const wasIdle=idle.value
     idle.value=false
     window.clearTimeout(runtime.idleTimer)
+    if (wasIdle) {
+      runtime.pollNow()
+    }
     if (!canHide.value || runtime.closing) {
       return
     }
@@ -82,16 +123,25 @@ export function usePlaybackWindow(model:PlaybackState,
     }
   }
 
-  /** 仅在窗口尺寸变化时同步原生画面，开关工具栏不会缩放视频。 */
+  /** 原生层按窗口尺寸自行缩放；只有底部留白或缩放比例变化时才通过 IPC 校正。 */
   async function resize() {
-    if (!viewport.value || runtime.closing) {
+    if (!viewport.value || runtime.closing || model.detached.value || !viewport.value.isConnected) {
       return
     }
     resetDiagnostics()
     alignQuickMenu()
     const rect=viewport.value.getBoundingClientRect()
-    const px=(value:number)=>Math.round(value*window.devicePixelRatio)
-    await playbackRequest('surface',{bounds:{left:px(rect.left),top:px(rect.top),width:px(rect.width),height:px(rect.height)}})
+    const scale=window.devicePixelRatio
+    const px=(value:number)=>Math.round(value*scale)
+    const bounds={left:px(rect.left),top:px(rect.top),width:px(rect.width),height:px(rect.height)}
+    const reserve={bottom:Math.max(0,Math.round((window.innerHeight-rect.top-rect.height)*scale)),scale}
+    const previous=surfaceReserve
+    surfaceReserve=reserve
+    if (previous && Math.abs(previous.bottom-reserve.bottom)<=1 && previous.scale===reserve.scale &&
+      bounds.width>0 && bounds.height>0) {
+      return
+    }
+    await playbackRequest('surface',{bounds})
   }
 
   /** 切换时先收起面板和全屏，保留原播放会话。 */
@@ -130,6 +180,12 @@ export function usePlaybackWindow(model:PlaybackState,
       wake()
     }
   })
+  watch(model.detached,detached=>{
+    surfaceReserve=undefined
+    if (!detached) {
+      void resize()
+    }
+  },{flush:'post'})
   watch([ready,immersive],syncInset,{flush:'post'})
 
   return {

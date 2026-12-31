@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod buffering;
 mod directory;
+mod display;
 #[cfg(all(test, windows))]
 mod fn_progress_test;
 mod pgs;
+mod picture_in_picture;
 mod preview;
 mod progress;
 mod subtitle_calibration;
@@ -38,8 +41,9 @@ use waveflow_core::subtitles::{
 use waveflow_core::{
     Result,
     catalog::Catalog,
+    disc,
     fnos::playback::{self as fn_quality, Output, Quality, Transcode},
-    player::{Chapter, Control, Player, Snapshot},
+    player::{Chapter, Control, Player, Presentation, Snapshot, Startup},
     relay::{Opening, Relay},
     search::{DirectoryPage, DirectoryQuery, Hit},
     segments::Segment,
@@ -50,7 +54,7 @@ use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     UI::WindowsAndMessaging::{
         CWP_SKIPINVISIBLE, ChildWindowFromPointEx, GetClientRect, GetParent, GetTopWindow,
-        IsWindowVisible,
+        GetWindowRect, IsWindowVisible,
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, HWND_BOTTOM, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
@@ -59,6 +63,10 @@ use windows_sys::Win32::{
 };
 
 struct Desktop {
+    shader_cache: Option<PathBuf>,
+    engine_init: tokio::sync::Mutex<()>,
+    surface_revision: AtomicU64,
+    cinema: Mutex<display::Cinema>,
     reports: progress::Queue,
     startup: Mutex<Vec<String>>,
     catalog: Arc<Catalog>,
@@ -74,9 +82,106 @@ struct Desktop {
     scanning: tokio::sync::watch::Sender<u64>,
     session: Mutex<Session>,
     logos: Mutex<HashMap<(String, String), Option<waveflow_core::sources::Logo>>>,
+    surface_layout: Mutex<Option<SurfaceMargins>>,
+    #[cfg(debug_assertions)]
+    ipc: IpcMetrics,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct IpcMetrics {
+    snapshot: AtomicU64,
+    snapshot_ns: AtomicU64,
+    surface: AtomicU64,
+    surface_ns: AtomicU64,
+}
+
+#[cfg(debug_assertions)]
+impl IpcMetrics {
+    fn snapshot(&self, started: Instant) {
+        self.snapshot.fetch_add(1, Ordering::Relaxed);
+        self.snapshot_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn surface(&self, started: Instant) {
+        self.surface.fetch_add(1, Ordering::Relaxed);
+        self.surface_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        for counter in [
+            &self.snapshot,
+            &self.snapshot_ns,
+            &self.surface,
+            &self.surface_ns,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IpcCounters {
+    snapshot: u64,
+    snapshot_ns: u64,
+    surface: u64,
+    surface_ns: u64,
+}
+
+#[tauri::command]
+fn ipc_metrics(state: State<Desktop>, reset: Option<bool>) -> IpcCounters {
+    #[cfg(debug_assertions)]
+    {
+        let counters = IpcCounters {
+            snapshot: state.ipc.snapshot.load(Ordering::Relaxed),
+            snapshot_ns: state.ipc.snapshot_ns.load(Ordering::Relaxed),
+            surface: state.ipc.surface.load(Ordering::Relaxed),
+            surface_ns: state.ipc.surface_ns.load(Ordering::Relaxed),
+        };
+        if reset == Some(true) {
+            state.ipc.reset();
+        }
+        counters
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (state, reset);
+        IpcCounters::default()
+    }
 }
 
 impl Desktop {
+    async fn ensure_player(&self, request: Option<u64>) -> Result<bool> {
+        let revision = self.surface_revision.load(Ordering::SeqCst);
+        let valid = || {
+            self.surface_revision.load(Ordering::SeqCst) == revision
+                && request.is_none_or(|id| self.generation.load(Ordering::SeqCst) == id)
+        };
+        let _init = self.engine_init.lock().await;
+        if !valid() {
+            return Err("cancelled".into());
+        }
+        if self.session.lock().map_err(|_| "storage")?.player.is_some() {
+            return Ok(true);
+        }
+        let surface = self.surface;
+        let cache = self.shader_cache.clone();
+        let player = tokio::task::spawn_blocking(move || {
+            Player::with_shader_cache(&engine_path()?, Some(surface), cache.as_deref())
+        })
+        .await
+        .map_err(|_| "engineInit")??;
+        let mut session = self.session.lock().map_err(|_| "storage")?;
+        if !valid() {
+            return Err("cancelled".into());
+        }
+        session.player = Some(player);
+        Ok(false)
+    }
+
     /// 释放当前批次的发送端，让正在等待的进度读取立即退出。
     fn cancel_shelf(&self) {
         if let Ok(mut query) = self.shelf_query.lock() {
@@ -97,6 +202,7 @@ impl Desktop {
 
 #[derive(Default)]
 struct Session {
+    buffer: Option<buffering::PlaybackBuffer>,
     next: Option<NextMedia>,
     transport: Option<transport::Transport>,
     tracker: Option<progress::Tracker>,
@@ -116,6 +222,7 @@ struct Session {
     files: HashMap<usize, (i32, tempfile::NamedTempFile)>,
     external: HashMap<PathBuf, i32>,
     calibrations: HashMap<i32, subtitle_calibration::Calibration>,
+    pending_timelines: Vec<subtitle_calibration::Calibration>,
     bitmap_files: Vec<tempfile::NamedTempFile>,
     pending_bitmap: Vec<(PathBuf, tempfile::NamedTempFile)>,
     subtitle_choice: subtitle_choice::SubtitleChoice,
@@ -130,12 +237,80 @@ struct NextMedia {
     opening: oneshot::Receiver<Opening>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Bounds {
     left: i32,
     top: i32,
     width: i32,
     height: i32,
+}
+
+/// 记录原生画面相对主窗口客户区的留白，拖动窗口时无需等待渲染层重新测量。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceMargins {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl SurfaceMargins {
+    fn from_bounds(bounds: &Bounds, client: (i32, i32)) -> Self {
+        Self {
+            left: bounds.left,
+            top: bounds.top,
+            right: (client.0 - bounds.left - bounds.width).max(0),
+            bottom: (client.1 - bounds.top - bounds.height).max(0),
+        }
+    }
+
+    fn fit(&self, client: (i32, i32)) -> Bounds {
+        Bounds {
+            left: self.left,
+            top: self.top,
+            width: (client.0 - self.left - self.right).max(1),
+            height: (client.1 - self.top - self.bottom).max(1),
+        }
+    }
+}
+
+fn client_size(parent: HWND) -> Option<(i32, i32)> {
+    let mut rect = RECT::default();
+    (unsafe { GetClientRect(parent, &mut rect) } != 0).then_some((rect.right, rect.bottom))
+}
+
+fn place_surface(handle: HWND, bounds: &Bounds) -> bool {
+    unsafe {
+        SetWindowPos(
+            handle,
+            HWND_BOTTOM,
+            bounds.left,
+            bounds.top,
+            bounds.width.max(1),
+            bounds.height.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
+    }
+}
+
+/// 主窗口尺寸变化时直接按最近一次布局留白更新原生画面，不等 WebView 布局回调。
+fn fit_main_surface(window: &tauri::Window, state: &Desktop) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let parent = hwnd.0 as HWND;
+    let handle = state.surface as HWND;
+    let margins = state.surface_layout.lock().ok().and_then(|layout| *layout);
+    let Some(margins) = margins else {
+        return;
+    };
+    if unsafe { GetParent(handle) } != parent {
+        return;
+    }
+    let Some(client) = client_size(parent) else {
+        return;
+    };
+    place_surface(handle, &margins.fit(client));
 }
 
 /// 创建独立的子窗口承载原生视频，透明 WebView 在上方接收输入。
@@ -178,24 +353,50 @@ fn engine_path() -> Result<PathBuf> {
 
 /// 从 CSS 布局同步设备像素矩形，离开播放页时隐藏原生层。
 #[tauri::command]
-fn surface(state: State<Desktop>, bounds: Option<Bounds>) -> Result<()> {
+fn surface(
+    window: tauri::WebviewWindow,
+    state: State<Desktop>,
+    bounds: Option<Bounds>,
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let started = Instant::now();
+    let result = surface_window(&window, &state, bounds);
+    #[cfg(debug_assertions)]
+    state.ipc.surface(started);
+    result
+}
+
+fn surface_window(
+    window: &tauri::WebviewWindow,
+    state: &Desktop,
+    bounds: Option<Bounds>,
+) -> Result<()> {
     let handle = state.surface as HWND;
-    unsafe {
-        if let Some(rect) = bounds {
-            if SetWindowPos(
-                handle,
-                HWND_BOTTOM,
-                rect.left,
-                rect.top,
-                rect.width.max(1),
-                rect.height.max(1),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            ) == 0
-            {
+    let parent = window.hwnd().map_err(|_| "surface")?.0 as HWND;
+    if window.label() != "main" || unsafe { GetParent(handle) } != parent {
+        return Ok(());
+    }
+    match bounds {
+        Some(rect) => {
+            let Some(client) = client_size(parent) else {
+                return Err("surface".into());
+            };
+            let margins = SurfaceMargins::from_bounds(&rect, client);
+            if !place_surface(handle, &rect) {
                 return Err("surface".into());
             }
-        } else {
-            ShowWindow(handle, SW_HIDE);
+            if let Ok(mut layout) = state.surface_layout.lock() {
+                *layout = Some(margins);
+            }
+        }
+        None => {
+            if let Ok(mut layout) = state.surface_layout.lock() {
+                *layout = None;
+            }
+            unsafe {
+                display::clear(window);
+                ShowWindow(handle, SW_HIDE);
+            }
         }
     }
     Ok(())
@@ -228,21 +429,68 @@ fn surface_visible(state: State<Desktop>) -> bool {
     }
 }
 
+/// 只读原生画面相对父窗口客户区的矩形，供离屏回归核对真实窗口尺寸。
+#[tauri::command]
+fn surface_rect(state: State<Desktop>) -> Option<[i32; 4]> {
+    let handle = state.surface as HWND;
+    let parent = unsafe { GetParent(handle) };
+    if parent.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(handle, &mut rect) } == 0 {
+        return None;
+    }
+    let mut corners = [
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    ];
+    unsafe {
+        windows_sys::Win32::Graphics::Gdi::MapWindowPoints(
+            std::ptr::null_mut(),
+            parent,
+            corners.as_mut_ptr(),
+            2,
+        );
+    }
+    Some([
+        corners[0].x,
+        corners[0].y,
+        corners[1].x - corners[0].x,
+        corners[1].y - corners[0].y,
+    ])
+}
+
 /// 获取已保存来源，不提供凭据读取接口。
 #[tauri::command]
 fn sources(state: State<Desktop>) -> Result<Vec<Source>> {
     state.catalog.list()
 }
 
-/// 启动参数只取盘符绝对路径的视频；跳过网址、网络路径、选项和目录，不自动创建来源。
+/// 启动参数只取本地视频和蓝光入口，不自动创建来源。
 fn launch_files() -> Vec<String> {
     std::env::args_os().skip(1)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.components().next().is_some_and(|part| {
             matches!(part, std::path::Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
-        }) && media(path) && path.is_file())
+        }) && (media(path) || disc::candidate(path)) && path.is_file())
         .filter_map(|path|path.into_os_string().into_string().ok())
         .collect()
+}
+
+/// 只处理本机单个拖入的原盘目录，不枚举用户的普通文件夹。
+#[tauri::command]
+async fn disc_entry(path: String) -> Option<String> {
+    disc::directory_entry(Path::new(&path))?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 /// 页面首次启动消费队列，刷新或热更新不会重复开片。
@@ -348,7 +596,7 @@ async fn remove_source(
         state.advance_scan();
         state.scraping.fetch_add(1, Ordering::SeqCst);
     }
-    if current || session.owner.as_deref() == Some(&id) {
+    if (current && session.media_key.is_empty()) || session.owner.as_deref() == Some(&id) {
         state.generation.fetch_add(1, Ordering::SeqCst);
     }
     if session.owner.as_deref() == Some(&id) {
@@ -1005,11 +1253,7 @@ async fn scan(state: State<'_, Desktop>, id: String) -> Result<Listing> {
 /// 首次进入片库时在隐藏的子窗口预热渲染器，不读取媒体，也不改变当前播放代次。
 #[tauri::command]
 async fn prepare_player(state: State<'_, Desktop>) -> Result<()> {
-    let mut session = state.session.lock().map_err(|_| "storage")?;
-    if session.player.is_none() {
-        session.player = Some(Player::new(&engine_path()?, Some(state.surface))?);
-    }
-    Ok(())
+    state.ensure_player(None).await.map(|_| ())
 }
 
 /// 仅在原生时钟确认本集结束后，允许当前连播队列发起一次有限预读。
@@ -1117,21 +1361,36 @@ async fn play(
     version: Option<String>,
     hold: Option<bool>,
     prepared_for: Option<(u64, Quality)>,
+    quality_from: Option<u64>,
     buffer_mib: Option<u16>,
-) -> Result<(u64, Vec<Version>, bool)> {
+    before_play_ms: Option<u64>,
+    view_ms: Option<u64>,
+    presentation: Option<Presentation>,
+) -> Result<(u64, Vec<Version>, bool, bool)> {
+    let started = Instant::now();
     state.cancel_shelf();
     state.advance_scan();
     state.scraping.fetch_add(1, Ordering::SeqCst);
-    let (current, transcode, next, opening) = {
+    let waiting = Instant::now();
+    let session_wait_ms;
+    let (current, transcode, next, opening, timelines) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
-        let prepared = if let Some((previous, quality)) = prepared_for {
+        session_wait_ms = waiting.elapsed().as_millis() as u64;
+        let switching = prepared_for
+            .as_ref()
+            .map(|(previous, _)| *previous)
+            .or(quality_from);
+        if let Some(previous) = switching {
             if previous != state.generation.load(Ordering::SeqCst)
                 || session.owner != id
                 || session.media_key != key
+                || version.is_none()
                 || session.version.as_ref().map(|entry| &entry.id) != version.as_ref()
             {
                 return Err("cancelled".into());
             }
+        }
+        let prepared = if let Some((_, quality)) = prepared_for {
             if !session
                 .prepared_transcode
                 .as_ref()
@@ -1156,13 +1415,19 @@ async fn play(
             })
             .map(|mut entry| (entry.result.try_recv().ok(), entry.opening.try_recv().ok()))
             .unwrap_or_default();
+        let timelines = if switching.is_some() {
+            session.take_timelines()
+        } else {
+            Vec::new()
+        };
         session.stop()?;
         match prepared {
-            Some((stream, target)) => (current, Some(stream), Some(target), None),
-            None => (current, None, next.0, next.1),
+            Some((stream, target)) => (current, Some(stream), Some(target), None, timelines),
+            None => (current, None, next.0, next.1, timelines),
         }
     };
     let prefetched = next.is_some();
+    let resolving = Instant::now();
     let target = match (&id, next) {
         (_, Some(target)) => target,
         (Some(source_id), None) => {
@@ -1171,15 +1436,28 @@ async fn play(
         }
         (None, None) => {
             let path = Path::new(&key);
-            if !path.is_absolute() || !media(path) || !path.is_file() {
+            if !path.is_absolute() || !(media(path) || disc::candidate(path)) {
                 return Err("missing".into());
             }
             Target::File(key.clone())
         }
     };
+    let resolve_ms = resolving.elapsed().as_millis() as u64;
     let (path, relay, sidecars, versions, pending_bitmap) = match target {
+        Target::File(path) if disc::candidate(Path::new(&path)) => {
+            let selected = version.clone();
+            let location = tokio::task::spawn_blocking(move || {
+                disc::location(Path::new(&path), selected.as_deref())
+            })
+            .await
+            .map_err(|_| "playback")??;
+            (location, None, Vec::new(), Vec::new(), Vec::new())
+        }
         Target::File(path) => {
             let movie = PathBuf::from(&path);
+            if !movie.is_file() {
+                return Err("missing".into());
+            }
             let pending = tokio::task::spawn_blocking(move || pgs::siblings(&movie))
                 .await
                 .unwrap_or_default();
@@ -1204,17 +1482,41 @@ async fn play(
             }
         }
     };
+    let engine_started = Instant::now();
+    let engine_reused = state.ensure_player(Some(current)).await?;
+    let engine_ms = engine_started.elapsed().as_millis() as u64;
     let mut session = state.session.lock().map_err(|_| "storage")?;
     if state.generation.load(Ordering::SeqCst) != current {
         return Err("cancelled".into());
     }
-    if session.player.is_none() {
-        session.player = Some(Player::new(&engine_path()?, Some(state.surface))?);
-    }
+    let before_play_ms = before_play_ms.unwrap_or_default().min(60000);
+    let timing = Startup {
+        session_wait_ms,
+        before_play_ms,
+        view_ms: view_ms.unwrap_or_default().min(before_play_ms),
+        resolve_ms,
+        engine_reused,
+        engine_ms,
+        ..Default::default()
+    };
     let player = session.player.as_mut().ok_or("engineInit")?;
     let network = relay.is_some() || transcode.is_some();
-    player.buffer_limit(buffer_mib.filter(|_| network))?;
+    let rate = versions
+        .iter()
+        .find(|entry| entry.active)
+        .and_then(|entry| entry.bitrate)
+        .filter(|_| transcode.is_none());
+    let mut buffer = buffering::PlaybackBuffer::new(
+        started,
+        timing,
+        network.then_some(buffer_mib.unwrap_or_default()),
+        rate,
+    );
+    buffer.configure(player)?;
+    player.configure_video(presentation.unwrap_or_default())?;
     player.open_with_pause(&path, hold.unwrap_or_default())?;
+    buffer.dispatched();
+    session.buffer = Some(buffer);
     session.pending_bitmap = pending_bitmap;
     session.relay = relay;
     let transcoding = transcode.is_some();
@@ -1223,12 +1525,17 @@ async fn play(
         session.tracker = state.reports.track(owner, &key, &versions, transcoding);
     }
     session.owner = id;
-    session.local_file = (!network && !path.starts_with(r"\\")).then(|| PathBuf::from(&path));
+    let disc = path.starts_with("bluray://");
+    session.local_file =
+        (!network && !disc && !path.starts_with(r"\\")).then(|| PathBuf::from(&path));
     session.version = versions.iter().find(|entry| entry.active).cloned();
+    if session.version.as_ref().map(|entry| &entry.id) == version.as_ref() {
+        session.pending_timelines = timelines;
+    }
     session.preview = preview::Reader::new(path);
     session.media_key = key;
     session.sidecars = sidecars;
-    Ok((current, versions, transcoding))
+    Ok((current, versions, transcoding, disc))
 }
 
 /// 画质请求只使用当前会话的来源与媒体标识，不接受前端指定的地址。
@@ -1256,6 +1563,7 @@ async fn prepare_quality(
     quality: Quality,
     stereo: bool,
     sdr: bool,
+    automatic: Option<bool>,
 ) -> Result<()> {
     let (source, secret, key, version) = quality_context(&state, generation)?;
     if source.kind != Kind::Fn {
@@ -1269,9 +1577,15 @@ async fn prepare_quality(
         .iter()
         .find(|entry| entry.active)
         .ok_or("missing")?;
+    if refreshed.id != version.id {
+        return Err("qualityIncompatible".into());
+    }
     let (current, seconds, output) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        if automatic == Some(true) && !session.timelines_recoverable() {
             return Err("cancelled".into());
         }
         let player = session.player.as_mut().ok_or("playback")?;
@@ -1472,6 +1786,7 @@ async fn source_subtitle_apply(
         player.attach_named(path, &sidecar.title, &sidecar.lang)?
     };
     session.files.insert(index, (track, file));
+    session.restore_timeline(track, &sidecar.title, &sidecar.lang, secondary);
     Ok(track)
 }
 
@@ -1904,6 +2219,7 @@ impl Session {
         let player = self.player.as_mut().ok_or("playback")?;
         let track = player.attach_named(file.to_str().ok_or("invalid")?, title, "")?;
         self.external.insert(file.to_owned(), track);
+        self.restore_timeline(track, title, "", false);
         Ok(track)
     }
 }
@@ -2063,6 +2379,16 @@ async fn attach(
     Ok(track)
 }
 
+/// 只在本地原盘就绪时取一次内核目录，不参与远程版本或清晰度协商。
+#[tauri::command]
+async fn disc_playlists(state: State<'_, Desktop>, generation: u64) -> Result<Vec<Version>> {
+    let session = state.session.lock().map_err(|_| "storage")?;
+    if generation != state.generation.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    Ok(session.player.as_ref().ok_or("playback")?.disc_playlists())
+}
+
 /// 章节仅在当前代次准备好后读取，不缓存上一部影片的目录。
 #[tauri::command]
 async fn chapters(state: State<'_, Desktop>, generation: u64) -> Result<Vec<Chapter>> {
@@ -2090,7 +2416,35 @@ async fn audio_devices(
 #[tauri::command]
 async fn snapshot(
     state: State<'_, Desktop>,
+    opening: Option<bool>,
+    target_ready: Option<u64>,
     details: Option<bool>,
+    display_info: Option<bool>,
+    sync_generation: Option<u64>,
+    seeked: Option<bool>,
+) -> Result<Snapshot> {
+    #[cfg(debug_assertions)]
+    let started = Instant::now();
+    let result = snapshot_state(
+        &state,
+        opening,
+        target_ready,
+        details,
+        display_info,
+        sync_generation,
+        seeked,
+    );
+    #[cfg(debug_assertions)]
+    state.ipc.snapshot(started);
+    result
+}
+
+fn snapshot_state(
+    state: &Desktop,
+    opening: Option<bool>,
+    target_ready: Option<u64>,
+    details: Option<bool>,
+    display_info: Option<bool>,
     sync_generation: Option<u64>,
     seeked: Option<bool>,
 ) -> Result<Snapshot> {
@@ -2117,7 +2471,25 @@ async fn snapshot(
     if details == Some(true) && status.loaded {
         status.signal = session.player.as_ref().map(Player::signal);
     }
+    if opening == Some(true) && status.loaded && status.signal.is_none() {
+        status.source_fps = session.player.as_ref().and_then(Player::source_fps);
+    }
     status.network = session.relay.is_some() || session.transcode.is_some();
+    let ready = target_ready == Some(state.generation.load(Ordering::SeqCst));
+    let Session {
+        buffer,
+        player,
+        relay,
+        ..
+    } = &mut *session;
+    if let (Some(buffer), Some(player)) = (buffer, player) {
+        buffer.observe(
+            player,
+            &mut status,
+            ready,
+            relay.as_ref().and_then(Relay::first_byte_ms),
+        );
+    }
     if session
         .transcode
         .as_ref()
@@ -2140,6 +2512,12 @@ async fn snapshot(
         } else {
             status.sync_failed = true;
         }
+    }
+    drop(session);
+    if display_info == Some(true)
+        && let Some(signal) = &mut status.signal
+    {
+        signal.display_hdr = display::color(state.surface);
     }
     Ok(status)
 }
@@ -2194,26 +2572,64 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Pending::default())
         .on_page_load(|webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
                 && let Some(state) = webview.try_state::<Desktop>()
             {
+                state.surface_revision.fetch_add(1, Ordering::SeqCst);
+                picture_in_picture::reset(webview, &state);
+                display::clear(webview);
                 state.cancel_shelf();
                 state.advance_scan();
                 state.scraping.fetch_add(1, Ordering::SeqCst);
                 season_batch(state.clone(), None);
                 state.generation.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut layout) = state.surface_layout.lock() {
+                    *layout = None;
+                }
                 unsafe { ShowWindow(state.surface as HWND, SW_HIDE) };
                 if let Ok(mut session) = state.session.lock() {
                     let old = std::mem::take(&mut *session);
                     drop(session);
                     tauri::async_runtime::spawn_blocking(move || drop(old));
                 }
+                if state.startup.lock().is_ok_and(|files| !files.is_empty()) {
+                    let handle = webview.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = handle.state::<Desktop>().ensure_player(None).await;
+                    });
+                }
             }
         })
         .on_window_event(|window, event| {
+            if window.label() == "pip" {
+                picture_in_picture::handle_event(window, event);
+                return;
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) && let Some(state) = window.try_state::<Desktop>()
+            {
+                fit_main_surface(window, &state);
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(false)
+                    | tauri::WindowEvent::CloseRequested { .. }
+                    | tauri::WindowEvent::Destroyed
+            ) {
+                display::clear(window);
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(pip) = window.get_webview_window("pip")
+            {
+                let _ = pip.destroy();
+            }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. })
                 && let Some(state) = window.try_state::<Desktop>()
             {
+                state.surface_revision.fetch_add(1, Ordering::SeqCst);
                 state.cancel_shelf();
                 state.advance_scan();
                 season_batch(state.clone(), None);
@@ -2246,17 +2662,27 @@ fn main() {
                 .ok_or("main webview missing")?
                 .set_background_color(Some(tauri::window::Color(0, 0, 0, 0)))?;
             let mut dir = app.path().app_data_dir()?;
+            let mut cache = app.path().app_cache_dir().ok();
             let mut service = "WaveFlow".to_owned();
             if cfg!(debug_assertions) && std::env::var_os("WAVEFLOW_E2E").is_some() {
                 service = directory::test_session()
                     .unwrap_or_else(|| format!("WaveFlow-test-{}", std::process::id()));
                 dir = std::env::temp_dir().join(&service);
+                cache = Some(
+                    std::env::var_os("WAVEFLOW_TEST_CACHE")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| dir.clone()),
+                );
             }
             if let Some(logger) = local_logger(&dir) {
                 app.manage(logger);
             }
             let catalog = Arc::new(Catalog::open(dir, service)?);
             app.manage(Desktop {
+                shader_cache: cache.map(|root| root.join("mpv-shaders")),
+                engine_init: tokio::sync::Mutex::new(()),
+                surface_revision: AtomicU64::new(0),
+                cinema: Mutex::default(),
                 startup: Mutex::new(launch_files()),
                 reports: progress::Queue::new(Arc::clone(&catalog)),
                 catalog,
@@ -2272,10 +2698,14 @@ fn main() {
                 openings: Arc::new(AtomicU64::new(0)),
                 session: Mutex::new(Session::default()),
                 logos: Mutex::default(),
+                surface_layout: Mutex::new(None),
+                #[cfg(debug_assertions)]
+                ipc: IpcMetrics::default(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            display::cinema,
             background_failure,
             updates::check_update,
             updates::install_update,
@@ -2283,6 +2713,7 @@ fn main() {
             prepare_player,
             transport::system_media,
             startup_files,
+            disc_entry,
             personal_shelf,
             clear_history,
             save_title,
@@ -2352,10 +2783,71 @@ fn main() {
             preview::preview_frame,
             audio_devices,
             chapters,
+            disc_playlists,
             snapshot,
             surface,
-            surface_visible
+            picture_in_picture::picture_in_picture,
+            surface_visible,
+            surface_rect,
+            ipc_metrics
         ])
         .run(tauri::generate_context!())
         .expect("WaveFlow startup failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, SurfaceMargins};
+
+    fn bounds(left: i32, top: i32, width: i32, height: i32) -> Bounds {
+        Bounds {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn surface_margins_follow_client_resize() {
+        let stage = bounds(0, 0, 1180, 640);
+        let margins = SurfaceMargins::from_bounds(&stage, (1180, 760));
+        assert_eq!(
+            margins,
+            SurfaceMargins {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 120,
+            }
+        );
+        assert_eq!(margins.fit((1000, 760)), bounds(0, 0, 1000, 640));
+        assert_eq!(margins.fit((1180, 580)), bounds(0, 0, 1180, 460));
+    }
+
+    #[test]
+    fn surface_margins_preserve_offset_and_clamp_tiny_client() {
+        let inset = bounds(10, 8, 900, 500);
+        let margins = SurfaceMargins::from_bounds(&inset, (1000, 600));
+        assert_eq!(
+            margins,
+            SurfaceMargins {
+                left: 10,
+                top: 8,
+                right: 90,
+                bottom: 92,
+            }
+        );
+        assert_eq!(margins.fit((1100, 650)), bounds(10, 8, 1000, 550));
+        assert_eq!(margins.fit((0, 0)), bounds(10, 8, 1, 1));
+    }
+
+    #[test]
+    fn surface_margins_clamp_bounds_outside_client() {
+        let oversized = bounds(0, 0, 1200, 800);
+        let margins = SurfaceMargins::from_bounds(&oversized, (1000, 600));
+        assert_eq!(margins.right, 0);
+        assert_eq!(margins.bottom, 0);
+        assert_eq!(margins.fit((1280, 720)), bounds(0, 0, 1280, 720));
+    }
 }

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { fileQueue } from '../files'
 import { allowsShortcut, sourceLocation, checkpoint, clock, languageName, trackLanguage, trackTitle, subtitleRows, episodeGaps, episodeOrder, followingEpisode, groupMedia, localSeasons, matchSpecial, preferredSidecar, savedSidecar, preferredSubtitle, requestGate, resolveTrack, secondaryTrack, subtitlePreference, restoredEpisodes, selectionFor, visibleItems, type Track, type Item } from '../domain'
+
+it('原盘入口显示电影名，混入非索引或错误目录时拒绝整个队列',()=>{
+  const index='E:/海边/BDMV/index.bdmv'
+  const playlist='E:/海边/BDMV/PLAYLIST/00008.mpls'
+  expect(fileQueue([index,playlist,'E:/本地.ISO',index]).map(entry=>entry.name)).toEqual(['海边','海边','本地.ISO'])
+  for (const invalid of ['E:/index.bdmv','E:/海边/BDMV/MovieObject.bdmv','E:/PLAYLIST/00008.mpls','E:/海边/BDMV/PLAYLIST/8.mpls']) {
+    expect(fileQueue([index,invalid])).toEqual([])
+  }
+})
 
 it('副字幕只认指定轨道，重封装、主副重复、关字幕和损坏记录不会误选',()=>{
   const primary:Track={id:1,kind:'sub',title:'简体',lang:'zho',codec:'ass',forced:false,selected:true}

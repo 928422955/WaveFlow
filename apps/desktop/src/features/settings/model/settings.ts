@@ -3,12 +3,12 @@ import { ref, watch } from 'vue'
 
 export type Section='general'|'sources'|'playback'|'av'|'subs'|'updates'
 export const seekSteps=[5,10,15,30,60]
-export const networkBuffers=[32,96,256]
+export const networkBuffers=[32,96,256,512]
 
-/** 网络缓冲上限按 MiB 存储，旧版沿用 96 MiB。 */
+/** 未指定时按码率自动分配；0 和 1 是策略标识，原有固定容量继续生效。 */
 export function bufferLimit(value:string|null) {
   const limit=Number(value)
-  return networkBuffers.includes(limit)?limit:96
+  return limit===1 || networkBuffers.includes(limit)?limit:0
 }
 
 /** 输出设备仅按系统标识匹配，临时断开不清除用户偏好。 */

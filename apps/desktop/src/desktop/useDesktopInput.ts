@@ -1,6 +1,7 @@
 import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { fileQueue, subtitleExtensions, videoExtensions, type Selection, type Source } from '@/shared/media/domain'
 import type LibrarySearch from '@/features/library/components/LibrarySearch.vue'
@@ -13,6 +14,7 @@ interface InputContext {
   settingsOpen:Ref<boolean>
   search:Ref<string>
   openFiles:(paths:string[])=>void
+  preparePlayback:()=>void
   travel:(direction:number)=>unknown
   toggleSettings:(open:boolean)=>Promise<void>
 }
@@ -38,6 +40,7 @@ export function useDesktopInput(context:InputContext) {
 
   /** 独立打开文件不会为父目录创建持久化媒体源。 */
   async function pickFile() {
+    context.preparePlayback()
     const paths=await open({multiple:true,filters:[{name:t('video'),extensions:videoExtensions}]})
     if (paths) {
       openFiles(paths)
@@ -64,6 +67,15 @@ export function useDesktopInput(context:InputContext) {
       case 'video':
         openFiles(paths)
         break
+      default:
+        if (paths.length===1 && !document.querySelector('dialog[open]')) {
+          const current=playing.value
+          void invoke<string|null>('disc_entry',{path:paths[0]}).then(entry=>{
+            if (entry && current===playing.value && !document.querySelector('dialog[open]')) {
+              openFiles([entry])
+            }
+          }).catch(()=>{})
+        }
     }
   }
 

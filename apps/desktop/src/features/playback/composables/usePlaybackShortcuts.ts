@@ -29,7 +29,7 @@ export function usePlaybackShortcuts(model:PlaybackState,
 
   /** 快捷键仅在播放器生效，输入控件保留原有键盘交互。 */
   async function keydown(event:KeyboardEvent) {
-    if (event.isComposing || document.querySelector('dialog[open]')) {
+    if (model.detached.value || event.isComposing || document.querySelector('dialog[open]')) {
       return
     }
     if (isDragging()) {
