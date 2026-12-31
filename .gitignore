@@ -5,6 +5,7 @@ dist/
 .local/
 /designs/
 /docs/
+/.agents/
 .env
 .env.*
 *.key
