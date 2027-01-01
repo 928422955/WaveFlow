@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,7 +19,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -28,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.key
@@ -66,7 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** 搜索入口直接使用当前片名，铅笔单独进入编辑，不把输入表单常驻在轨道列表上方。 */
+/** 搜索、改词和导入只占一行；进入结果页再显示片名和筛选条件。 */
 @Composable
 internal fun SubtitlePicker(session: SubtitleSession, player: LocalPlayer? = null, tracks: @Composable () -> Unit) {
     session.preview?.let { match ->
@@ -82,27 +83,24 @@ internal fun SubtitlePicker(session: SubtitleSession, player: LocalPlayer? = nul
         return
     }
     val label = if (session.results.isNullOrEmpty()) { R.string.caption_search } else { R.string.caption_results }
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(16.dp)).background(Ink.copy(alpha = 0.66f)),
-        verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).testTag("subtitle-action").clickable(role = Role.Button) { session.search() }
-            .heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(painterResource(R.drawable.ic_search), null, Modifier.size(21.dp), Orange)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(stringResource(label), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                if (session.query.isNotBlank()) {
-                    Text(session.query, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).fillMaxHeight().testTag("subtitle-action")
+                .clickable(role = Role.Button) { session.search() }.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(painterResource(R.drawable.ic_search), null, Modifier.size(18.dp), Orange)
+            Text(stringResource(label), color = Color.White, fontSize = 13.sp, lineHeight = 18.sp,
+                fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (session.query.isNotBlank()) {
+            IconButton(onClick = session::beginEdit, modifier = Modifier.testTag("subtitle-edit")) {
+                Icon(painterResource(R.drawable.ic_edit_title), stringResource(R.string.caption_edit), Modifier.size(18.dp), Muted)
             }
         }
         if (player != null) { CaptionFile(player) }
-        if (session.query.isNotBlank()) {
-            IconButton(onClick = session::beginEdit, modifier = Modifier.testTag("subtitle-edit")) {
-                Icon(painterResource(R.drawable.ic_edit_title), stringResource(R.string.caption_edit), Modifier.size(19.dp), Muted)
-            }
-        }
     }
-    if (player != null && player.subtitles.isNotEmpty()) {
+    if (player != null) {
         SheetDivider()
     }
     tracks()
@@ -126,16 +124,18 @@ internal fun ServerCaptionChoices(player: LocalPlayer) {
             }
         }
     }
-    for (track in player.serverCaptions) {
-        SheetDivider(inset = true)
+    for ((index, track) in player.serverCaptions.withIndex()) {
+        if (index > 0 || player.subtitles.isNotEmpty()) {
+            SheetDivider(inset = true)
+        }
         Row(
             Modifier.fillMaxWidth().testTag("server-caption-${track.index}")
                 .clickable(role = Role.Button) { pending = if (selected == track) { null } else { track } }
-                .heightIn(min = 52.dp).padding(horizontal = 12.dp),
+                .heightIn(min = 48.dp).padding(start = 21.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val label = track.name.ifBlank { stringResource(R.string.track_number, track.index + 1) }
-            Text(label, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, Modifier.weight(1f), color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (selected == track) {
                 CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
             } else {
@@ -157,14 +157,19 @@ private fun SubtitleSearchBar(session: SubtitleSession) {
             val action = if (session.pending == null) { R.string.caption_hide } else { R.string.cancel }
             Icon(painterResource(R.drawable.ic_back), stringResource(action), Modifier.size(22.dp), Color.White)
         }
-        Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Ink)
+        Row(Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).background(Ink)
             .clickable(enabled = session.pending == null, role = Role.Button, onClickLabel = stringResource(R.string.caption_edit)) {
                 session.beginEdit()
-            }.heightIn(min = 46.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(session.query, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, maxLines = 1,
+            }.heightIn(min = 40.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(session.query, Modifier.weight(1f), color = Color.White, fontSize = 13.sp, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
             if (session.pending == null) {
                 Icon(painterResource(R.drawable.ic_edit_title), null, Modifier.size(18.dp), Muted)
+            }
+        }
+        if (session.pending == null && !session.results.isNullOrEmpty()) {
+            IconButton(onClick = { session.search(refresh = true) }, modifier = Modifier.testTag("subtitle-refresh")) {
+                Icon(painterResource(R.drawable.ic_search), stringResource(R.string.caption_search), Modifier.size(19.dp), Orange)
             }
         }
     }
@@ -198,7 +203,7 @@ private fun RowScope.CaptionEditor(session: SubtitleSession) {
         Icon(painterResource(R.drawable.ic_back), stringResource(R.string.cancel), Modifier.size(22.dp), Color.White)
     }
     val term = stringResource(R.string.caption_term)
-    Row(Modifier.weight(1f).testTag("subtitle-editor").clip(RoundedCornerShape(14.dp)).background(Ink).heightIn(min = 48.dp),
+    Row(Modifier.weight(1f).testTag("subtitle-editor").clip(RoundedCornerShape(8.dp)).background(Ink).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(
             value = draft,
@@ -206,7 +211,7 @@ private fun RowScope.CaptionEditor(session: SubtitleSession) {
             singleLine = true,
             modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = term }
                 .testTag("subtitle-query").padding(start = 12.dp, top = 13.dp, bottom = 13.dp),
-            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
             cursorBrush = SolidColor(Orange),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { submit() }),
@@ -234,17 +239,62 @@ private fun RowScope.CaptionEditor(session: SubtitleSession) {
     }
 }
 
+/** 格式和语种共用一行，点选中的条件只取消该项，全部则同时清除。 */
+@Composable
+private fun SubtitleFilters(session: SubtitleSession) {
+    val formats = session.formats
+    val languages = session.languages
+    if (formats.isEmpty() && languages.isEmpty()) {
+        return
+    }
+    val enabled = session.pending == null
+    LazyRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        item {
+            SubtitleFilter(stringResource(R.string.caption_all), session.format == null && session.filter == null, enabled) {
+                session.filterBy(null, null)
+            }
+        }
+        items(formats) { format ->
+            val active = session.format == format
+            SubtitleFilter(format.uppercase(), active, enabled) {
+                session.filterBy(session.filter, if (active) { null } else { format })
+            }
+        }
+        if (formats.isNotEmpty() && languages.isNotEmpty()) {
+            item { VerticalDivider(Modifier.height(16.dp).padding(horizontal = 4.dp), color = Color.White.copy(alpha = 0.18f)) }
+        }
+        items(languages) { language ->
+            val active = session.filter == language
+            SubtitleFilter(stringResource(language), active, enabled) {
+                session.filterBy(if (active) { null } else { language })
+            }
+        }
+    }
+}
+
+/** 外层保留完整触控区域，选中底色只包住短标签。 */
+@Composable
+private fun SubtitleFilter(label: String, active: Boolean, enabled: Boolean, select: () -> Unit) {
+    Box(
+        Modifier.selectable(active, enabled = enabled, role = Role.Button, onClick = select).height(44.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, Modifier.background(if (active) { Orange.copy(alpha = 0.12f) } else { Color.Transparent }, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp), color = if (active) { Orange } else { Muted },
+            fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
 /** 请求和结果共用相同高度，加载、失败、空列表不会让弹层来回跳动。 */
 @Composable
 private fun SubtitleResults(session: SubtitleSession) {
     val app = LocalContext.current.applicationContext as WaveFlowApp
     val rows = session.results.orEmpty()
     val error = session.error
-    val filters = remember(rows) { rows.mapNotNull { it.languageLabel() }.distinct() }
-    val filter = session.filter
-    val visible = remember(rows, filter) {
-        if (filter == null) { rows } else { rows.filter { it.languageLabel() == filter } }
-    }
+    val visible = session.visibleResults
     Column(Modifier.fillMaxWidth().heightIn(max = 378.dp).fillMaxHeight().testTag("subtitle-results")) {
         if (rows.isEmpty()) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -267,18 +317,13 @@ private fun SubtitleResults(session: SubtitleSession) {
             }
             return@Column
         }
-        if (filters.size > 1) {
-            LazyRow(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(listOf(null) + filters) { label ->
-                    val active = label == filter
-                    Box(Modifier.clip(CircleShape).selectable(active, enabled = session.pending == null, role = Role.Tab) {
-                        session.filterBy(label)
-                    }.background(if (active) { Orange.copy(alpha = 0.14f) } else { Color.Transparent })
-                        .heightIn(min = 40.dp).padding(horizontal = 13.dp), contentAlignment = Alignment.Center) {
-                        Text(stringResource(label ?: R.string.caption_all), color = if (active) { Orange } else { Muted }, fontSize = 14.sp)
-                    }
-                }
+        SubtitleFilters(session)
+        if (visible.isEmpty()) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(stringResource(R.string.caption_no_match), color = Muted)
+                TextButton(onClick = { session.filterBy(null, null) }) { Text(stringResource(R.string.caption_reset)) }
             }
+            return@Column
         }
         LazyColumn(state = session.scroll) {
             items(visible, key = { it.url.toString() }) { match ->
@@ -289,30 +334,32 @@ private fun SubtitleResults(session: SubtitleSession) {
                 val language = match.languageLabel()?.let { stringResource(it) } ?: match.language
                 val subtitle = listOf(language, match.format.uppercase(), if (match.seconds > 0) { clock(match.seconds) } else { "" }).filter { it.isNotBlank() }.joinToString("  ·  ")
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    Modifier.fillMaxWidth().testTag("subtitle-match")
                         .clickable(enabled = session.pending == null, role = Role.Button,
                             onClickLabel = stringResource(R.string.caption_use)) { session.select(match) }
-                        .padding(horizontal = 10.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        .heightIn(min = 60.dp).padding(start = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(subtitle, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(match.name.substringBeforeLast('.'), color = Muted, fontSize = 13.sp,
-                            lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(stringResource(R.string.preview_lines),
-                            Modifier.clickable(enabled = session.pending == null, role = Role.Button) { session.openPreview(match) }
-                                .padding(vertical = 6.dp), color = Muted, fontSize = 12.sp)
+                    Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(subtitle, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                            lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(match.name.substringBeforeLast('.'), color = Muted, fontSize = 12.sp,
+                            lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (current && error != null) {
-                            Text(stringResource(error), color = Orange, fontSize = 13.sp)
+                            Text(stringResource(error), color = Orange, fontSize = 12.sp)
                         }
                     }
                     when {
                         current && session.pending != null ->
-                            CircularProgressIndicator(Modifier.size(18.dp), color = Orange, strokeWidth = 2.dp)
-                        current && error != null -> Text(stringResource(R.string.retry), color = Orange, fontSize = 14.sp)
-                        else -> TextButton(onClick = { session.select(match) }, enabled = session.pending == null) {
-                            Text(stringResource(R.string.caption_use), maxLines = 1)
+                            CircularProgressIndicator(Modifier.padding(15.dp).size(18.dp), color = Orange, strokeWidth = 2.dp)
+                        current && error != null ->
+                            Text(stringResource(R.string.retry), Modifier.padding(horizontal = 10.dp), color = Orange, fontSize = 12.sp)
+                        else -> Box(
+                            Modifier.clickable(enabled = session.pending == null, role = Role.Button) { session.openPreview(match) }
+                                .heightIn(min = 48.dp).padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(stringResource(R.string.preview_lines), color = Muted, fontSize = 12.sp)
                         }
                     }
                 }
@@ -346,7 +393,7 @@ private fun PreviewSubtitle(session: SubtitleSession, match: SubtitleMatch) {
             val label = if (applying) { R.string.cancel } else { R.string.back }
             Icon(painterResource(R.drawable.ic_back), stringResource(label), Modifier.size(20.dp), Color.White)
         }
-        Text(match.name, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(match.name, Modifier.weight(1f), color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         when {
             applying -> CircularProgressIndicator(Modifier.padding(14.dp).size(20.dp), color = Orange, strokeWidth = 2.dp)
             outcome?.isSuccess == true -> TextButton(onClick = { session.select(match) }) {
@@ -373,8 +420,8 @@ private fun PreviewSubtitle(session: SubtitleSession, match: SubtitleMatch) {
                 LazyColumn {
                     items(rows) { line ->
                         Row(Modifier.padding(12.dp)) {
-                            Text(clock(line.time.toInt()), color = Muted)
-                            Text(line.text, Modifier.padding(start = 12.dp), color = Color.White, maxLines = 2)
+                            Text(clock(line.time.toInt()), color = Muted, fontSize = 11.sp)
+                            Text(line.text, Modifier.padding(start = 10.dp), color = Color.White, fontSize = 13.sp, maxLines = 2)
                         }
                     }
                 }

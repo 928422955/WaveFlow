@@ -1,0 +1,20 @@
+export default {
+  tone:"HDR 色調映射",
+  picture:"畫面預設",
+  cinema:"電影",
+  natural:"原始",
+  vivid:"鮮豔",
+  custom:"自訂",
+  detect:"偵測黑邊",
+  noBars:"未偵測到穩定黑邊",
+  save:"記住本片畫面",
+  series:"記住本劇畫面",
+  forget:"清除本片設定",
+  forgetSeries:"清除本劇設定",
+  discover:"尋找區域網路裝置",
+  none:"未找到媒體伺服器",
+  shared:"使用 Windows 網路認證",
+  pause:"暫停後對齊字幕",
+  saved:"已儲存",
+  later:"按此使用推薦版本"
+} as const

@@ -10,6 +10,16 @@ const layout=defineModel<HomeLayout>({required:true})
 const posterSize=defineModel<string>('posterSize')
 const dialog=ref<HTMLDialogElement>()
 const editing=ref(false)
+const clips=ref(localStorage.getItem('poster.clip')!=='off')
+const remote=ref(localStorage.getItem('poster.network')==='on')
+function toggleRemote(){
+  remote.value=!remote.value
+  localStorage.setItem('poster.network',remote.value?'on':'off')
+}
+function toggleClips(){
+  clips.value=!clips.value
+  localStorage.setItem('poster.clip',clips.value?'on':'off')
+}
 const {t}=useI18n()
 const posterSizes=['compact','regular','large'] as const
 
@@ -37,6 +47,8 @@ function toggle(name:string) {
         <h2 id="layout-title">{{t('editHome')}}</h2>
         <button :aria-label="t('close')" @click="dialog?.close()"><X/></button>
       </header>
+      <label class="row"><input type="checkbox" :checked="clips" @change="toggleClips"/> {{t('cinemaTools.preview')}}</label>
+      <label class="row"><input type="checkbox" :checked="remote" @change="toggleRemote"/> {{t('cinemaTools.network')}}</label>
       <small id="reorder-hint">{{t('reorderHint')}}</small>
       <ReorderGroup v-if="editing" axis="y" layout-scroll class="layout-rows" :values="layout.order" @update:values="reorder">
         <ReorderItem v-for="name in layout.order" :key="name" :value="name" :data-testid="'shelf-'+name"

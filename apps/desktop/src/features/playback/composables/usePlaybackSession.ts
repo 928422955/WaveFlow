@@ -1,5 +1,6 @@
 import { onActivated, onBeforeUnmount, onMounted, watch } from 'vue'
 import { usePipControls } from './usePipControls'
+import { isAudioPath } from '@/shared/media/audioFiles'
 import { usePlaybackState } from './usePlaybackState'
 import { usePlaybackProgress } from './usePlaybackProgress'
 import { usePlaybackCommands } from './usePlaybackCommands'
@@ -41,7 +42,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     wake:(...args)=>wake(...args),submitControl,action,adjust,applySource,chooseSubtitle,seek
   })
   const {wake,pointerWake,surfaceClick,wheelVolume,syncInset,resize,switchMini,fullscreen}=usePlaybackWindow(model,{
-    alignQuickMenu,action,toggle
+    alignQuickMenu,action,toggle,constrainFrame:commands.framing.constrainFrame
   })
   const {chooseQuality,monitorQuality,switchVersion}=usePlaybackQuality(model,{
     remember,start:(...args)=>start(...args)
@@ -160,10 +161,12 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
 
   return {
     screen:{
+      framing:commands.framing,
       mini,systemMedia,matchStatus,state,playbackPaused,full,immersive,pointerWake,idle,wake,contextOpen,ready,
       shortcuts,contextOptions,setContext,toggle,fullscreen,action,leave,contextPanel,selectContext,surfaceDown,
       surfaceClick,wheelVolume,waitingForFrame,headerVisible,failure,needsLogin,retryPlayback,secondsLeft,
-      nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,attachPath,stopDetached,
+      nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,stopDetached,
+      attachPath:(path:string)=>isAudioPath(path)?commands.files.change({path}):attachPath(path),
       remember,viewport,notice
     },
     panels:{
@@ -194,6 +197,9 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
         t,showColors,adjustments,colors,resetPicture,submitControl,value,adjustmentFailed,colorBack
       },
       picture:{
+        looks:commands.looks,
+        framing:commands.framing,
+        live:commands.picture,
         renditions,rendition,automaticQuality,versions,version,state,qualityStatus,chooseQuality,switchVersion,
         menuOpen,aspectOptions,aspect,t,adjust,hdrOptions,sdr,transferOptions,sdrTransfer,showColors,
         adjustmentFailed,colorButton
@@ -202,6 +208,7 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
         panel,menuOffset,t,editingColors,quickMenu
       },
       audio:{
+        sound:commands.sound,audition:commands.audition,adjustmentFailed,files:commands.files,
         audio,selectedAudio,action,trackLabel,t,soundOptions,soundProfile,menuOpen,adjust,nightMode,
         editingDefaults,deviceOptions,device,channels,channelOptions,outputMode,modeOptions,adjustAudio,state,value
       },

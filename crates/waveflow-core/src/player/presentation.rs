@@ -104,17 +104,7 @@ impl Player {
     /// 仅在视频参数变化时重算，避免重复设置着色器引起渲染器反复重建。
     pub(super) fn refresh_curve(&mut self) {
         let enabled = self.shader_active();
-        if self.curve_applied == enabled {
-            return;
-        }
-        let path = if enabled {
-            self.display_shader.as_str()
-        } else {
-            ""
-        };
-        if self.write(self.api.set, "glsl-shaders", path).is_ok() {
-            self.curve_applied = enabled;
-        }
+        self.apply_shaders(enabled);
     }
 }
 #[cfg(test)]

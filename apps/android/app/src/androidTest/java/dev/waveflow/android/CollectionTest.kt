@@ -4,12 +4,15 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -92,7 +95,12 @@ class CollectionTest {
             screen.onNodeWithText(app.getString(R.string.library)).performClick()
             screen.onNodeWithContentDescription(app.getString(R.string.refine)).performClick()
             screen.onNodeWithText(app.getString(R.string.kind_movie)).performClick()
+            screen.waitUntil(5000) {
+                screen.onAllNodesWithText(app.getString(R.string.year_filter)).fetchSemanticsNodes().isNotEmpty()
+            }
+            screen.onNodeWithTag("filter-year").performScrollToNode(hasText("2021"))
             screen.onNodeWithText("2021").performClick()
+            screen.onNodeWithTag("filter-genre").performScrollToNode(hasText("Drama"))
             screen.onNodeWithText("Drama").performClick()
             screen.onNodeWithTag("apply-filters").performClick()
             assertEquals(Refinement("movie", "2021", "Drama"), CollectionOptions(app).filters)

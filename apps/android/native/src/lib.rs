@@ -1,13 +1,20 @@
+use originals::{acknowledged, can_upload, original_versions};
 use reqwest::RequestBuilder;
-use sources::{CheckIn, Input, Kind, RemoteProgress, Source, Target, Version};
-use std::sync::Arc;
+use sources::{CheckIn, Input, Kind, Source, Target, Version};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use stream_options::{non_negative, stream_output, stream_quality};
+use transfer::{caption_requests, check_source_destination, ensure_version};
 use url::Url;
 
-mod sources;
-
-#[allow(dead_code, unexpected_cfgs)]
-#[path = "../../../../crates/waveflow-core/src/fnos/client.rs"]
 mod fnos;
+mod originals;
+mod player;
+mod sources;
+mod stream_options;
+mod transfer;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -25,6 +32,14 @@ pub enum MediaError {
     Invalid,
     #[error("server")]
     Server,
+    #[error("quality-incompatible")]
+    QualityIncompatible,
+    #[error("quality-denied")]
+    QualityDenied,
+    #[error("quality-unavailable")]
+    QualityUnavailable,
+    #[error("quality-rejected")]
+    QualityRejected,
 }
 
 impl From<String> for MediaError {
@@ -35,6 +50,10 @@ impl From<String> for MediaError {
             "network" => Self::Network,
             "missing" => Self::Missing,
             "invalid" => Self::Invalid,
+            "qualityIncompatible" => Self::QualityIncompatible,
+            "qualityAuthorization" => Self::QualityDenied,
+            "qualityUnavailable" => Self::QualityUnavailable,
+            "qualityRejected" | "qualityRollback" => Self::QualityRejected,
             _ => Self::Server,
         }
     }
@@ -118,59 +137,6 @@ pub struct PlaybackChapter {
     pub title: String,
 }
 
-/// 只解析服务端给出的有效章节时间，不从简介或总时长猜片头。
-fn playback_chapters(body: &serde_json::Value) -> Vec<PlaybackChapter> {
-    body["Chapters"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(256)
-        .filter_map(|chapter| {
-            let ticks = chapter["StartPositionTicks"].as_u64()?;
-            let second = i32::try_from(ticks / 10_000_000).ok()?;
-            let title = chapter["MarkerType"]
-                .as_str()
-                .filter(|kind| {
-                    matches!(
-                        *kind,
-                        "IntroStart" | "IntroEnd" | "CreditsStart" | "CreditsEnd"
-                    )
-                })
-                .or_else(|| chapter["Name"].as_str())
-                .unwrap_or_default()
-                .chars()
-                .take(96)
-                .collect();
-            Some(PlaybackChapter { second, title })
-        })
-        .collect()
-}
-
-/// 版本与续播位置统一由同一份原片响应推导，不能跨版本套用进度。
-fn original_versions(body: &serde_json::Value) -> Result<Vec<Original>, MediaError> {
-    let (progress, versions) = sources::originals(body)?;
-    let chapters = playback_chapters(body);
-    Ok(versions
-        .into_iter()
-        .map(|(entry, bytes)| {
-            let remote = progress.as_ref();
-            let baseline = remote.and_then(|value| snapshot(value, &entry.id));
-            let resume_at = remote
-                .filter(|value| baseline.is_some() && !value.finished)
-                .and_then(|value| i32::try_from(value.position).ok())
-                .unwrap_or_default();
-            Original {
-                id: entry.id,
-                title: entry.title,
-                baseline,
-                resume_at,
-                bytes,
-                chapters: chapters.clone(),
-            }
-        })
-        .collect())
-}
-
 #[derive(uniffi::Record)]
 pub struct HomeItem {
     pub entry: LibraryEntry,
@@ -181,6 +147,7 @@ pub struct HomeItem {
     pub people: Vec<String>,
     pub collection: Option<String>,
     pub original_title: String,
+    pub season_key: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -259,11 +226,36 @@ pub struct TransferRequest {
     pub captions: Vec<Caption>,
 }
 
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct StreamQuality {
+    pub resolution: String,
+    pub bitrate: i64,
+}
+
+#[derive(uniffi::Record)]
+pub struct StreamOutput {
+    pub duration: f64,
+    pub audio_index: Option<i32>,
+    pub audio_ordinal: i32,
+    pub subtitle_index: Option<i32>,
+    pub subtitle_ordinal: i32,
+    pub subtitle_enabled: bool,
+    pub stereo: bool,
+    pub sdr: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct TranscodeStream {
+    pub id: String,
+    pub address: String,
+}
+
 #[derive(uniffi::Object)]
 pub struct MediaLibrary {
     source: Source,
     secret: String,
     logos: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    transcodes: Mutex<HashMap<String, Arc<fnos::playback::Transcode>>>,
 }
 
 /// 网络来源复用桌面协议，设备文件由 Android 系统选择器授权。
@@ -279,11 +271,16 @@ pub async fn connect_source(
         "emby" => Kind::Emby,
         "jellyfin" => Kind::Jellyfin,
         "dav" => Kind::Dav,
+        "dlna" => Kind::Dlna,
         "http" => Kind::Http,
         _ => return Err(MediaError::Invalid),
     };
     let (mut source, secret) = Source::connect(Input {
-        name: provider,
+        name: if kind == Kind::Dlna {
+            String::new()
+        } else {
+            provider
+        },
         kind,
         endpoint,
         username: username.clone(),
@@ -306,6 +303,7 @@ pub async fn connect_source(
         source,
         secret,
         logos: Default::default(),
+        transcodes: Default::default(),
     }))
 }
 
@@ -326,73 +324,8 @@ pub fn restore_source(
         source,
         secret,
         logos: Default::default(),
+        transcodes: Default::default(),
     }))
-}
-
-/// 指定文件版本必须仍存在且确实被选中，不能接受在线播放的首版本回退。
-fn ensure_version(versions: &[Version], requested: &str) -> Result<(), MediaError> {
-    if requested.is_empty()
-        || !versions
-            .iter()
-            .any(|item| item.active && item.id == requested)
-    {
-        return Err(MediaError::Missing);
-    }
-    Ok(())
-}
-
-/// 授权头只能发往原服务的协议、主机、端口及根目录。
-fn check_destination(endpoint: &str, target: &Url) -> Result<(), MediaError> {
-    let base = Url::parse(endpoint).map_err(|_| MediaError::Invalid)?;
-    if base.origin() != target.origin()
-        || !target.username().is_empty()
-        || target.password().is_some()
-        || !base.path().ends_with('/')
-        || !target.path().starts_with(base.path())
-    {
-        return Err(MediaError::Invalid);
-    }
-    Ok(())
-}
-
-/// 未知时长、版本不明或时间越界的记录不能作为离线写回基线。
-fn snapshot(remote: &RemoteProgress, version: &str) -> Option<String> {
-    if remote.version.as_deref() != Some(version)
-        || !remote.duration.is_finite()
-        || remote.duration <= 0.0
-        || remote.position as f64 > remote.duration + 1.0
-    {
-        return None;
-    }
-    Some(format!(
-        "{}:{}:{}:{}:{}",
-        version,
-        remote.position,
-        remote.duration,
-        remote.finished,
-        remote.updated.as_deref().unwrap_or_default()
-    ))
-}
-
-/// 远端已变更时即使本机秒数更大也不覆盖；重看和主动回退允许小于基线。
-fn can_upload(local: &LocalWatch, remote: &RemoteProgress) -> bool {
-    local.duration > 0
-        && local.position > 0
-        && local.position <= local.duration
-        && local.finished == (local.position == local.duration)
-        && (remote.duration - f64::from(local.duration)).abs() <= 2.0
-        && snapshot(remote, &local.version).as_deref() == Some(local.baseline.as_str())
-}
-
-/// 服务端已经持有本机目标进度时只确认，不重复发送播放事件。
-fn acknowledged(local: &LocalWatch, remote: &RemoteProgress) -> Option<String> {
-    if remote.finished != local.finished
-        || (!local.finished && remote.position != u64::try_from(local.position).ok()?)
-        || (remote.duration - f64::from(local.duration)).abs() > 2.0
-    {
-        return None;
-    }
-    snapshot(remote, &local.version)
 }
 
 impl MediaLibrary {
@@ -422,6 +355,7 @@ impl MediaLibrary {
             Kind::Emby => format!("emby:{endpoint}"),
             Kind::Jellyfin => format!("jellyfin:{endpoint}"),
             Kind::Dav => format!("dav:{endpoint}"),
+            Kind::Dlna => format!("dlna:{endpoint}"),
             Kind::Http => format!("http:{endpoint}"),
             Kind::Local => unreachable!(),
         }
@@ -434,13 +368,7 @@ impl MediaLibrary {
         captions: Vec<Caption>,
     ) -> Result<TransferRequest, MediaError> {
         let request = builder.build().map_err(|_| MediaError::Invalid)?;
-        if self.source.kind == Kind::Http {
-            if request.url().as_str() != self.source.endpoint {
-                return Err(MediaError::Invalid);
-            }
-        } else {
-            check_destination(&self.source.endpoint, request.url())?;
-        }
+        check_source_destination(&self.source, request.url())?;
         let mut headers = std::collections::HashMap::new();
         for (name, value) in request.headers() {
             headers.insert(
@@ -472,6 +400,152 @@ impl MediaLibrary {
     pub fn download_scope(&self) -> String {
         format!("{}\0{}", self.scope_server(), self.source.account)
     }
+
+    pub fn is_fn(&self) -> bool {
+        self.source.kind == Kind::Fn
+    }
+
+    pub fn stop_transcode(&self, id: String) {
+        if let Ok(mut streams) = self.transcodes.lock() {
+            streams.remove(&id);
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl MediaLibrary {
+    /// 只读取当前版本声明的档位，不伪造服务端未提供的清晰度。
+    pub async fn stream_qualities(
+        &self,
+        key: String,
+        version: String,
+    ) -> Result<Vec<StreamQuality>, MediaError> {
+        if !self.is_fn() {
+            return Ok(Vec::new());
+        }
+        let active = self.active_version(&key, &version).await?;
+        let choices =
+            fnos::playback::version_choices(&self.source, &self.secret, &key, &active).await?;
+        Ok(choices
+            .into_iter()
+            .filter_map(|quality| {
+                let bitrate = i64::try_from(quality.bitrate()).ok()?;
+                Some(StreamQuality {
+                    resolution: quality.resolution().to_owned(),
+                    bitrate,
+                })
+            })
+            .collect())
+    }
+
+    /// 首次切档创建新会话，调用方在播放器交接成功后再释放旧会话。
+    pub async fn start_transcode(
+        &self,
+        id: String,
+        key: String,
+        version: String,
+        quality: StreamQuality,
+        seconds: i64,
+        output: StreamOutput,
+    ) -> Result<TranscodeStream, MediaError> {
+        if !self.is_fn() {
+            return Err(MediaError::Invalid);
+        }
+        let active = self.active_version(&key, &version).await?;
+        let quality = stream_quality(quality)?;
+        let seconds = non_negative(seconds)?;
+        let output = stream_output(output)?;
+        let stream = fnos::playback::prepare(
+            &self.source,
+            &self.secret,
+            &key,
+            fnos::playback::Selection {
+                previous: &active,
+                refreshed: &active,
+                current: None,
+                quality: &quality,
+                seconds,
+                output: &output,
+            },
+        )
+        .await?;
+        let address = stream.address.clone();
+        self.store_transcode(id.clone(), stream)?;
+        Ok(TranscodeStream { id, address })
+    }
+
+    /// 新档位先保持旧会话可回退，交接完成后再由调用方停止旧会话。
+    pub async fn change_transcode(
+        &self,
+        id: String,
+        previous_id: String,
+        key: String,
+        version: String,
+        quality: StreamQuality,
+        seconds: i64,
+        output: StreamOutput,
+    ) -> Result<TranscodeStream, MediaError> {
+        if !self.is_fn() {
+            return Err(MediaError::Invalid);
+        }
+        let previous = self
+            .transcodes
+            .lock()
+            .map_err(|_| MediaError::Server)?
+            .get(&previous_id)
+            .cloned()
+            .ok_or(MediaError::Missing)?;
+        let active = self.active_version(&key, &version).await?;
+        let quality = stream_quality(quality)?;
+        let seconds = non_negative(seconds)?;
+        let output = stream_output(output)?;
+        let stream = fnos::playback::prepare(
+            &self.source,
+            &self.secret,
+            &key,
+            fnos::playback::Selection {
+                previous: &active,
+                refreshed: &active,
+                current: Some(previous.as_ref()),
+                quality: &quality,
+                seconds,
+                output: &output,
+            },
+        )
+        .await?;
+        let address = stream.address.clone();
+        self.store_transcode(id.clone(), stream)?;
+        Ok(TranscodeStream { id, address })
+    }
+}
+
+impl MediaLibrary {
+    async fn active_version(&self, key: &str, requested: &str) -> Result<Version, MediaError> {
+        let target = self
+            .source
+            .resolve(&self.secret, key, Some(requested))
+            .await?;
+        let Target::Network(_, _, versions) = target else {
+            return Err(MediaError::Invalid);
+        };
+        ensure_version(&versions, requested)?;
+        versions
+            .into_iter()
+            .find(|entry| entry.active && entry.id == requested)
+            .ok_or(MediaError::Missing)
+    }
+
+    fn store_transcode(
+        &self,
+        id: String,
+        stream: fnos::playback::Transcode,
+    ) -> Result<(), MediaError> {
+        self.transcodes
+            .lock()
+            .map_err(|_| MediaError::Server)?
+            .insert(id, Arc::new(stream));
+        Ok(())
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -498,6 +572,15 @@ impl MediaLibrary {
                     Some(path) => fnos::native_image_request(&self.source, &self.secret, &path)?,
                     None => sources::title_logo(&self.source, &self.secret, key, &tag)?,
                 }
+            }
+            None if self.source.kind == Kind::Dlna => {
+                if wide {
+                    return Err(MediaError::Missing);
+                }
+                let url = sources::dlna::artwork_url(&self.source, &key, &tag)
+                    .await
+                    .map_err(|code: String| MediaError::from(code))?;
+                sources::client()?.get(url)
             }
             None => self
                 .source
@@ -664,12 +747,13 @@ impl MediaLibrary {
             if version != "file" || (self.source.kind == Kind::Http && key != "stream") {
                 return Err(MediaError::Missing);
             }
-            let Target::Network(builder, _, _) =
+            let Target::Network(builder, sidecars, _) =
                 self.source.resolve(&self.secret, &key, None).await?
             else {
                 return Err(MediaError::Invalid);
             };
-            return self.authorized(*builder, Vec::new());
+            let captions = caption_requests(&self.source, sidecars)?;
+            return self.authorized(*builder, captions);
         }
         let target = self
             .source
@@ -679,152 +763,10 @@ impl MediaLibrary {
             return Err(MediaError::Invalid);
         };
         ensure_version(&versions, &version)?;
-        let mut captions = Vec::new();
-        for sidecar in sidecars {
-            let mut candidates = Vec::new();
-            for url in sources::subtitle_urls(&sidecar) {
-                check_destination(&self.source.endpoint, url)?;
-                candidates.push(url.to_string());
-            }
-            captions.push(Caption {
-                title: sidecar.title,
-                language: sidecar.lang,
-                candidates,
-            });
-        }
+        let captions = caption_requests(&self.source, sidecars)?;
         self.authorized(*builder, captions)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 恢复保留原设备和账号；不得跨协议、跨主机或导出基本认证信息。
-    #[test]
-    fn restore_only_matching_media_sessions() {
-        let address = "https://example.org/media/";
-        let mut library = MediaLibrary {
-            source: Source {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "emby".into(),
-                kind: Kind::Emby,
-                endpoint: address.into(),
-                account: "user1".into(),
-                secured: true,
-            },
-            secret: "fixture".into(),
-            logos: Default::default(),
-        };
-        let data = library.session_data().unwrap();
-        let first = restore_source("emby".into(), address.into(), data.clone()).unwrap();
-        assert_eq!(first.download_scope(), library.download_scope());
-        assert_eq!(first.source.id, library.source.id);
-        assert!(restore_source("fn".into(), address.into(), data.clone()).is_err());
-        assert!(restore_source("emby".into(), "https://other.org/".into(), data).is_err());
-        library.source.account = "user2".into();
-        assert_ne!(first.download_scope(), library.download_scope());
-        library.source.kind = Kind::Dav;
-        assert!(library.session_data().is_err());
-    }
-
-    /// 主动回退可同步，异端快进、同秒更新和换版必须阻止。
-    #[test]
-    fn compare_before_uploading_offline_progress() {
-        let mut remote = RemoteProgress {
-            version: Some("hd".into()),
-            position: 50,
-            duration: 100.0,
-            finished: false,
-            updated: Some("before".into()),
-        };
-        let local = LocalWatch {
-            key: "video:movie".into(),
-            version: "hd".into(),
-            baseline: snapshot(&remote, "hd").unwrap(),
-            position: 20,
-            duration: 100,
-            finished: false,
-        };
-        assert!(can_upload(&local, &remote));
-        remote.updated = Some("later".into());
-        assert!(!can_upload(&local, &remote));
-        remote.position = 80;
-        assert!(!can_upload(&local, &remote));
-        remote.position = 20;
-        assert!(acknowledged(&local, &remote).is_some());
-        remote.version = Some("other".into());
-        assert!(acknowledged(&local, &remote).is_none());
-        remote.version = None;
-        assert!(snapshot(&remote, "hd").is_none());
-    }
-
-    /// 同名目录与相似域名都不是原服务，不能携带认证头。
-    #[test]
-    fn restrict_transfer_to_library_root() {
-        let base = "https://nas.example/media/";
-        let valid = Url::parse("https://nas.example:443/media/Videos/1/stream").unwrap();
-        assert!(check_destination(base, &valid).is_ok());
-        for address in [
-            "https://nas.example.net/media/",
-            "https://nas.example:8443/media/",
-            "http://nas.example/media/",
-            "https://nas.example/media2/",
-            "https://nas.example/media/../private/",
-        ] {
-            assert!(check_destination(base, &Url::parse(address).unwrap()).is_err());
-        }
-    }
-
-    /// 服务端标记优先于展示名，时间无效的章节不得生成跳转按钮。
-    #[test]
-    fn chapter_marker_boundaries() {
-        let body = serde_json::json!({
-            "Chapters": [
-                {"Name": "Chapter 1", "StartPositionTicks": 0, "MarkerType": "IntroStart"},
-                {"Name": "IntroEnd", "StartPositionTicks": 125000000},
-                {"Name": "Credits", "StartPositionTicks": -1},
-                {"Name": "IntroStart"}
-            ]
-        });
-        let chapters = playback_chapters(&body);
-        assert_eq!(chapters.len(), 2);
-        assert_eq!(chapters[0].title, "IntroStart");
-        assert_eq!(chapters[1].second, 12);
-    }
-
-    /// 详情按版本标识关联音轨，不因缺失条目串到其他原片。
-    #[test]
-    fn movie_details_match_original_ids() {
-        let body = serde_json::json!({
-            "Name": "Sample", "Type": "Movie", "ImageTags": {"Logo": "tag_1"},
-            "People": [{"Name": "Actor", "Type": "Actor", "Role": "Lead"}],
-            "MediaSources": [
-                {"Name": "Missing id"},
-                {"Id": "one", "Container": "mkv"},
-                {"Id": "two", "MediaStreams": [{"Type": "Audio", "Codec": "aac"}]}
-            ]
-        });
-        let versions = original_versions(&body).unwrap();
-        let info = sources::movie_details(&body, "video:demo".into(), versions, None);
-        assert_eq!(info.versions.len(), 2);
-        assert_eq!(info.media["one"].format, "MKV");
-        assert_eq!(info.media["two"].audio[0].label, "AAC");
-        assert_eq!(info.logo.as_deref(), Some("tag_1"));
-        assert_eq!(info.people[0].role, "Lead");
-        assert!(!info.entry.unwrap().folder);
-    }
-
-    /// 播放可回退到存在的第一版，下载绝不能把回退版本拼接进旧文件。
-    #[test]
-    fn download_requires_an_exact_active_version() {
-        let body = serde_json::json!({"MediaSources": [{"Id": "original", "Size": 100}]});
-        let (_, mut files) = sources::originals(&body).unwrap();
-        let (mut original, size) = files.pop().unwrap();
-        assert_eq!(size, Some(100));
-        assert!(ensure_version(std::slice::from_ref(&original), "original").is_ok());
-        assert!(ensure_version(std::slice::from_ref(&original), "removed").is_err());
-        original.active = false;
-        assert!(ensure_version(&[original], "original").is_err());
-    }
-}
+mod tests;

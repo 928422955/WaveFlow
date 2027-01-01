@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
-import { CloudOff, FolderOpen, RefreshCw, Server } from 'lucide-vue-next'
+import { FolderOpen, RefreshCw, Server } from 'lucide-vue-next'
+import { defineAsyncComponent } from 'vue'
+import { useLists } from '@/features/library/stores/listStore'
 import { isMediaServer } from '@/shared/media/domain'
 import LibrarySidebar from '@/features/library/components/LibrarySidebar.vue'
 import LibraryToolbar from '@/features/library/components/LibraryToolbar.vue'
@@ -11,6 +13,9 @@ import LibrarySearch from '@/features/library/components/LibrarySearch.vue'
 import { useDesktopPart } from '@/desktop/context'
 
 const {t}=useI18n()
+const lists=useLists()
+const ListPanel=defineAsyncComponent(()=>import('@/features/library/components/ListPanel.vue'))
+const OfflineSignal=defineAsyncComponent(()=>import('@/components/OfflineSignal.vue'))
 const route=useRoute()
 const library=useDesktopPart('library')
 const {
@@ -27,6 +32,7 @@ const {
   <main :inert="settingsOpen" class="library" @keydown.esc="menu?.open && (menu.open=false,$event.stopPropagation())">
     <div v-if="dragging && !playing" class="drop-hint" data-testid="drop-hint"><FolderOpen/>{{t('dropVideo')}}</div>
     <LibrarySidebar/>
+    <ListPanel v-if="lists.open"/>
     <div class="browser" :aria-busy="starting || loading">
       <LibraryToolbar/>
       <div v-if="failure && !editor?.open" class="error row" role="alert">{{t(failure)}}
@@ -42,7 +48,7 @@ const {
       <LibraryEmpty v-if="!starting && !active" @add="showEditor()" @open="pickFile"/>
       <template v-else-if="active">
         <section v-if="unavailable && !loading" class="offline-page" role="status" data-testid="offline-page">
-          <Server v-if="needsLogin"/><CloudOff v-else/>
+          <Server v-if="needsLogin"/><OfflineSignal v-else/>
           <h2>{{t(needsLogin?'sourceExpired':'sourceUnavailable',{source:active.name})}}</h2>
           <p>{{t(needsLogin?'loginHelp':'offlineHelp')}}</p>
           <div class="row">

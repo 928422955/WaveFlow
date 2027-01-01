@@ -2,7 +2,7 @@ import { type PlaybackControl } from './playbackControls'
 import { type Quality } from './autoQuality'
 import { type SavedTitle, type Selection, type Snapshot } from '@/shared/media/domain'
 
-export type PlaybackProps={item:Selection,queue:Selection[],account:SavedTitle[],dragging?:'video'|'subtitle',intent?:'resume'|'restart'}
+export type PlaybackProps={item:Selection,queue:Selection[],account:SavedTitle[],dragging?:'video'|'subtitle'|'audio',intent?:'resume'|'restart'}
 export type PlaybackEmit=((event:'close')=>void)&((event:'storageError')=>void)&((event:'renew')=>void)&((event:'change',item:Selection)=>void)&((event:'detach',enabled:boolean)=>void)
 export type Panel='picture'|'speed'|'stats'|'tracks'|'contents'
 export type PlaybackClock=Pick<Snapshot,'position'|'duration'|'ended'>
@@ -23,6 +23,7 @@ export interface PlaybackCallbacks {
   applySource(index:number,automatic?:boolean,secondary?:boolean):Promise<number|undefined>
   chooseSubtitle(id:number):void
   alignQuickMenu():void
+  constrainFrame(rect:DOMRect):void
   toggle():Promise<void>
   showPanel(name:Panel):void
   closeContents():void

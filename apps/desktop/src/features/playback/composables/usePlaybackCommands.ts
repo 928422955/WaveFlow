@@ -1,5 +1,12 @@
-import { watch } from 'vue'
-import { audioRoute, outputKey } from '@/shared/media/audioRoute'
+import { ref, watch } from 'vue'
+import { captionStyle } from '@/shared/media/captionStyle'
+import { outputKey } from '@/shared/media/audioRoute'
+import { effectiveRoute,type SoundPreview } from '../model/liveEffects'
+import { presets } from '@/shared/media/equalizer'
+import { useLivePicture } from './useLivePicture'
+import { useAudioFiles } from './useAudioFiles'
+import { useFraming } from './useFraming'
+import { useLooks } from './useLooks'
 import { availableOutput } from '@/features/settings/model/settings'
 import { createPlaybackControls, type PlaybackControl } from '../model/playbackControls'
 import { CircleAlert, Captions, CaptionsOff, SkipBack, SkipForward, Volume2, VolumeX, Gauge } from 'lucide-vue-next'
@@ -20,6 +27,31 @@ export function usePlaybackCommands(model:PlaybackState,
 
   let controlQueues=playbackControls()
   let outputQueue=Promise.resolve()
+  const picture=useLivePicture(model)
+  const files=useAudioFiles(model)
+  const framing=useFraming(model)
+  const looks=useLooks(model,framing,submitControl,picture)
+  const previews=new Map<string,SoundPreview>()
+  const sound=ref({preset:'flat',gain:false,bypass:false})
+
+  function audition(change:SoundPreview|null) {
+    const target=device.value
+    const previous=previews.get(target)
+    if (change) {
+      previews.set(target,{...previous,...change})
+    } else {
+      previews.delete(target)
+    }
+    const session=playbackId.value
+    const pending=applyOutput(target)
+    const choice=runtime.outputChoice
+    void pending.catch(()=>{
+      if (session===playbackId.value && choice===runtime.outputChoice) {
+        previews.set(target,previous??{})
+        adjustmentFailed.value=true
+      }
+    })
+  }
 
   /** 仅当前播放代次允许发送指令及保存结果。 */
   function playbackControls() {
@@ -37,6 +69,7 @@ export function usePlaybackCommands(model:PlaybackState,
       return
     }
     const endpoint=device.value
+    const external=files.current()
     await playbackRequest('control',{action:{type,value},generation:playbackId.value})
     if (revision!==runtime.generation || runtime.closing) {
       return
@@ -44,12 +77,13 @@ export function usePlaybackCommands(model:PlaybackState,
     switch (type) {
       case 'volume':
       case 'mute':
-      case 'brightness':
-      case 'saturation':
-      case 'contrast':
         localStorage.setItem(type,String(value))
         break
       case 'audioDelay':
+        if (external) {
+          external.delay=Number(value)
+          break
+        }
         localStorage.setItem(endpoint==='auto'?progressKey(type):outputKey(endpoint,'delay'),String(value))
         break
       case 'delay':
@@ -144,6 +178,13 @@ export function usePlaybackCommands(model:PlaybackState,
       if (revision!==runtime.generation) {
         return
       }
+      if (type==='audio' && typeof value==='number') {
+        files.select(value)
+        if (files.current()) {
+          announceControl(type,value)
+          return
+        }
+      }
       const fileSelection=type==='subtitle' && typeof value==='number' && (!value || externalSubs.has(value))
       if (rememberChoice && (!rendition.value || fileSelection || type!=='audio' && type!=='subtitle')) {
         if (type==='subtitle' && typeof value==='number') {
@@ -220,7 +261,8 @@ export function usePlaybackCommands(model:PlaybackState,
   /** 设备偏好只在内核提交成功后写入，临时掉线不清空首选设备。 */
   async function writeOutput(session:number,target:string,key?:string,value?:string) {
     const stored=key?outputKey(target,key):undefined
-    const route=audioRoute(target,name=>name===stored?value??null:localStorage.getItem(name),progressKey('audioDelay'))
+    const preview=previews.get(target)
+    const route=effectiveRoute(target,name=>name===stored?value??null:localStorage.getItem(name),progressKey('audioDelay'),preview)
     await playbackRequest('control',{generation:session,action:{type:'audioRoute',value:route}})
     if (session!==playbackId.value || runtime.closing) {
       return false
@@ -228,6 +270,9 @@ export function usePlaybackCommands(model:PlaybackState,
     device.value=target
     channels.value=route.channels
     outputMode.value=route.mode
+    model.processing.value=route.processing
+    const preset=Object.entries(presets).find(([,bands])=>bands.every((gain,index)=>gain===route.eq[index]))?.[0]??'custom'
+    sound.value={preset,gain:route.replayGain,bypass:!!preview?.bypass}
     soundProfile.value=route.profile
     nightMode.value=route.night
     if (key==='audioDevice') {
@@ -267,7 +312,10 @@ export function usePlaybackCommands(model:PlaybackState,
       if (['channels','mode','soundProfile','nightMode'].includes(type)) {
         return await applyOutput(undefined,type,String(value))
       }
-      await playbackRequest('control',{action:{type,value:payload},generation:playbackId.value})
+      const command=type==='subPreset' && value==='custom'
+        ?{type:'subStyle',value:captionStyle(localStorage.getItem('captionStyle'),model.primarySubtitle.value?.lang??'')}
+        :{type,value:payload}
+      await playbackRequest('control',{action:command,generation:playbackId.value})
       if (revision!==runtime.generation) {
         return false
       }
@@ -300,6 +348,12 @@ export function usePlaybackCommands(model:PlaybackState,
       return false
     }
   }
+
+  watch([()=>model.primarySubtitle.value?.id,()=>model.primarySubtitle.value?.lang],()=>{
+    if (ready.value && subPreset.value==='custom' && !model.bitmapSub.value) {
+      void adjust('subPreset','custom')
+    }
+  })
 
   /** 单片音频偏移与字幕偏移独立，限制在内核支持的十秒内。 */
   function adjustAudio(seconds:number) {
@@ -335,11 +389,18 @@ export function usePlaybackCommands(model:PlaybackState,
   })
 
   /** 重新打开影片时替换控制队列，旧请求由播放代次隔离。 */
-  function resetCommands() {
+  function resetCommands(sameCut=false) {
+    if (!sameCut) {
+      previews.clear()
+    }
+    picture.reset(sameCut)
+    looks.reset(sameCut)
+    files.reset(sameCut)
+    framing.reset(sameCut)
     controlQueues=playbackControls()
     outputQueue=Promise.resolve()
     runtime.outputChoice++
   }
 
-  return {submitControl,action,subtitleNotice,adjust,adjustAudio,restoreOutput,resetCommands,capture:()=>controlQueues.capture(),reconcile:(...args:Parameters<typeof controlQueues.reconcile>)=>controlQueues.reconcile(...args)}
+  return {files,picture,sound,audition,framing,looks,submitControl,action,subtitleNotice,adjust,adjustAudio,restoreOutput,resetCommands,capture:()=>controlQueues.capture(),reconcile:(...args:Parameters<typeof controlQueues.reconcile>)=>controlQueues.reconcile(...args)}
 }

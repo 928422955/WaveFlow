@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import uniffi.waveflow_mobile.MediaLibrary
+import uniffi.waveflow_mobile.connectSource
 import uniffi.waveflow_mobile.restoreSource
 
 internal data class SavedServer(
@@ -74,7 +75,7 @@ internal class SavedServers(context: Context) {
         ids.mapNotNull { id ->
             runCatching {
                 val data = read(id, secret)
-                val type = Provider.entries.first { it.mediaServer && it.key == data.getString("provider") }
+                val type = Provider.entries.first { it.persistent && it.key == data.getString("provider") }
                 val address = data.getString("address")
                 require(mediaAddress(address, type)?.toString() == address)
                 SavedServer(id, type, address, data.getString("username"), data.getLong("savedAt"))
@@ -84,10 +85,14 @@ internal class SavedServers(context: Context) {
 
     /** 仅点选对应服务器后恢复会话；校验完成前不发出网络请求。 */
     suspend fun restore(server: SavedServer): MediaLibrary {
-        val session = withContext(Dispatchers.IO) {
-            runCatching { read(server.id, key()).getString("session") }.getOrNull()
-        } ?: throw DownloadError(R.string.server_expired)
-        val connection = restoreSource(server.type.key, server.address, session)
+        val connection = if (server.type.mediaServer) {
+            val session = withContext(Dispatchers.IO) {
+                runCatching { read(server.id, key()).getString("session") }.getOrNull()
+            } ?: throw DownloadError(R.string.server_expired)
+            restoreSource(server.type.key, server.address, session)
+        } else {
+            connectSource(server.type.key, server.address, "", "")
+        }
         if (identity(connection) != server.id) {
             connection.close()
             throw DownloadError(R.string.server_expired)
@@ -100,10 +105,11 @@ internal class SavedServers(context: Context) {
     suspend fun save(type: Provider, address: String, username: String, connection: MediaLibrary): SavedServer? =
         withContext(Dispatchers.IO) {
             runCatching {
-                require(type.mediaServer)
+                require(type.persistent)
                 val server = SavedServer(identity(connection), type, address, username, System.currentTimeMillis())
+                val session = if (type.mediaServer) { connection.sessionData() } else { "" }
                 val data = JSONObject().put("provider", type.key).put("address", address)
-                    .put("username", username).put("savedAt", server.savedAt).put("session", connection.sessionData())
+                    .put("username", username).put("savedAt", server.savedAt).put("session", session)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, key())
                 cipher.updateAAD(server.id.toByteArray())

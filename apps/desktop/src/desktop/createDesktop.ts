@@ -1,7 +1,9 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { provideTray } from '@/features/settings/composables/useDesktopTray'
 import { loadArtChoices } from '@/features/library/model/customArt'
-import { fileQueue, type Source } from '@/shared/media/domain'
+import { fileQueue, type Source,type Selection } from '@/shared/media/domain'
 import { useDesktopWorkspace } from './useDesktopWorkspace'
 import { useDirectoryBrowser } from './useDirectoryBrowser'
 import { usePersonalShelf } from './usePersonalShelf'
@@ -11,6 +13,9 @@ import { useLibraryNavigation } from './useLibraryNavigation'
 
 /** 连接桌面会话与功能模块，仅向各页面暴露自己的引用和操作。 */
 export function createDesktop() {
+  provideTray()
+  let disposed=false
+  let unsubscribe:(()=>void)|undefined
   let restoreAfterPlayback=false
   const workspace=useDesktopWorkspace({
     publishSeason:(...args)=>publishSeason(...args),
@@ -85,6 +90,11 @@ export function createDesktop() {
     if (!entries.length) {
       return
     }
+    playList(entries)
+  }
+
+  function playList(entries:Selection[]) {
+    if(!entries.length){return}
     editor.value?.close()
     player.value?.remember()
     queueGate()
@@ -94,7 +104,29 @@ export function createDesktop() {
 
   /** 先处理系统传入的文件，返回片库后才恢复之前的来源，避免开片被离线服务器拖慢。 */
   async function startDesktop() {
+    let opening=Promise.resolve()
+    unsubscribe=await getCurrentWindow().listen('desktop-open',()=>{
+      opening=opening.then(async()=>{
+        const files=await invoke<string[]>('startup_files')
+        if (!disposed && files.length) {
+          if (settingsOpen.value) {
+            await toggleSettings(false)
+          }
+          if (!disposed) {
+            intent.value=undefined
+            openFiles(files)
+          }
+        }
+      }).catch(fail)
+    }).catch(()=>undefined)
+    if (disposed) {
+      unsubscribe?.()
+      return
+    }
     const paths=await invoke<string[]>('startup_files').catch(()=>[])
+    if (disposed) {
+      return
+    }
     if (paths.length && !playing.value) {
       starting.value=false
       openFiles(paths)
@@ -113,6 +145,8 @@ export function createDesktop() {
     void startDesktop().finally(()=>{starting.value=false})
   })
   onBeforeUnmount(()=>{
+    disposed=true
+    unsubscribe?.()
     document.removeEventListener('visibilitychange',visibilityChanged)
     stopChecking()
     window.removeEventListener('online',networkRestored)
@@ -126,7 +160,7 @@ export function createDesktop() {
       personal,unified,movieLoading,movies,cinema,movieCards,filtered,rootTrail,trail,seasons,smart,search,
       singleLibrary,filmCards,updates,layout,showDetail,openShow,section,posterSize,detail,detailLoading,openSection,
       travel,playDetail,choose,playFirst,navigate,openSaved,updateShelf,editTitle,indexed,davScan,finder,shelf,
-      pickHit
+      pickHit,playList,refreshShelf
     },
     sidebar:{
       active,sources,sectionName,isCatalog,loading,scanning,search,openSection,filterLibrary,finder,needsLogin,

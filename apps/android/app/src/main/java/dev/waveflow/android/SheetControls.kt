@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -33,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +45,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -50,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -57,6 +62,103 @@ import kotlin.math.roundToInt
 internal data class SheetSegment(val label: String, val icon: Int? = null)
 
 internal data class SheetTab(val label: String, val tag: String, val icon: Int? = null)
+
+/** 播放器页签只移动底部指示线，文字和触控区始终等宽，切页不改动外层高度。 */
+@Composable
+internal fun PlayerTabs(
+    options: List<SheetTab>,
+    selected: Int,
+    modifier: Modifier,
+    scrollable: Boolean = false,
+    onSelect: (Int) -> Unit,
+) {
+    if (scrollable) {
+        ScrollablePlayerTabs(options, selected, modifier, onSelect)
+        return
+    }
+    val vibration = LocalHapticFeedback.current
+    val position by animateFloatAsState(selected.toFloat(), tween(160), label = "playerTab")
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) { -1 } else { 1 }
+    Box(modifier.height(48.dp)) {
+        Row(Modifier.fillMaxSize().selectableGroup()) {
+            options.forEachIndexed { index, option ->
+                val active = selected == index
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().testTag(option.tag)
+                        .selectable(active, role = Role.Tab) {
+                            if (!active) {
+                                vibration.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(index)
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        option.label, color = if (active) { Orange } else { Muted },
+                        fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontWeight = if (active) { FontWeight.SemiBold } else { FontWeight.Medium },
+                    )
+                }
+            }
+        }
+        Box(
+            Modifier.align(Alignment.BottomStart).fillMaxWidth(1f / options.size)
+                .graphicsLayer { translationX = size.width * position * direction },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(Modifier.width(20.dp).height(2.dp).background(Orange, RoundedCornerShape(1.dp)))
+        }
+    }
+}
+
+/** 窄屏或大字号下按文字宽度排布，选中页签自动滚入可见区。 */
+@Composable
+private fun ScrollablePlayerTabs(
+    options: List<SheetTab>,
+    selected: Int,
+    modifier: Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    val vibration = LocalHapticFeedback.current
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = selected.coerceAtLeast(0))
+    LaunchedEffect(selected) {
+        val layout = state.layoutInfo
+        val tab = layout.visibleItemsInfo.firstOrNull { it.index == selected }
+        if (selected in options.indices &&
+            (tab == null || tab.offset < 0 || tab.offset + tab.size > layout.viewportEndOffset)) {
+            state.animateScrollToItem(selected)
+        }
+    }
+    Box(modifier.height(48.dp)) {
+        LazyRow(Modifier.fillMaxSize().testTag("player-tabs-scroll"), state = state) {
+            itemsIndexed(options) { index, option ->
+                val active = index == selected
+                Box(
+                    Modifier.fillMaxHeight().widthIn(min = 48.dp).testTag(option.tag)
+                        .selectable(active, role = Role.Tab) {
+                            if (!active) {
+                                vibration.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(index)
+                            }
+                        }.padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        option.label, color = if (active) { Orange } else { Muted },
+                        fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
+                        fontWeight = if (active) { FontWeight.SemiBold } else { FontWeight.Medium },
+                    )
+                    if (active) {
+                        Box(
+                            Modifier.align(Alignment.BottomCenter).width(20.dp).height(2.dp)
+                                .background(Orange, RoundedCornerShape(1.dp)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** 播放器和选集面板的 Material 开关使用品牌配色。 */
 @Composable
@@ -174,11 +276,20 @@ internal fun SheetTabRow(
     options: List<SheetTab>,
     selected: Int,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onSelect: (Int) -> Unit,
 ) {
     val vibration = LocalHapticFeedback.current
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = selected.coerceAtLeast(0))
+    LaunchedEffect(selected) {
+        val layout = state.layoutInfo
+        val tab = layout.visibleItemsInfo.firstOrNull { it.index == selected }
+        if (selected in options.indices && (tab == null || tab.offset < 0 || tab.offset + tab.size > layout.viewportEndOffset)) {
+            state.animateScrollToItem(selected)
+        }
+    }
     LazyRow(
-        modifier, horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier, state = state, horizontalArrangement = Arrangement.spacedBy(5.dp),
         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
     ) {
         itemsIndexed(options) { index, option ->
@@ -192,7 +303,7 @@ internal fun SheetTabRow(
                 Modifier.height(40.dp).clip(CircleShape).background(background)
                     .then(if (active) { Modifier.border(1.dp, Orange.copy(alpha = 0.28f), CircleShape) } else { Modifier })
                     .testTag(option.tag)
-                    .selectable(active, role = Role.Tab) {
+                    .selectable(active, enabled = enabled, role = Role.Tab) {
                         vibration.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSelect(index)
                     }

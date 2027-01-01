@@ -83,7 +83,8 @@ class OfflineSeasonTest {
         }
         assertTrue("Saved ${first.position}s, resumed at ${resumedAt}s", resumedAt in (first.position - 1L)..(first.position + 3L))
         screen.waitUntil(5_000) { host.mediaController?.playbackState?.state == PlaybackState.STATE_PAUSED }
-        screen.onNodeWithText(context.getString(R.string.next_episode), substring = true).performClick()
+        screen.onNodeWithContentDescription(context.getString(R.string.play_tools)).performClick()
+        screen.onNodeWithText(copies[1].title).performClick()
         screen.waitUntil(8_000) {
             screen.onAllNodesWithText(copies[1].title).fetchSemanticsNodes().isNotEmpty() &&
                 screen.onAllNodesWithText(" / 01:00", substring = true).fetchSemanticsNodes().isNotEmpty()

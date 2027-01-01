@@ -3,6 +3,7 @@ import { useI18n } from 'vue-i18n'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { isAudioPath } from '@/shared/media/audioFiles'
 import { fileQueue, subtitleExtensions, videoExtensions, type Selection, type Source } from '@/shared/media/domain'
 import type LibrarySearch from '@/features/library/components/LibrarySearch.vue'
 import type Player from '@/features/playback/components/Player.vue'
@@ -25,7 +26,7 @@ export function useDesktopInput(context:InputContext) {
   const {active,playing,player,settingsOpen,search,openFiles,travel,toggleSettings}=context
   const finder=ref<InstanceType<typeof LibrarySearch>>()
   const menu=ref<HTMLDetailsElement>()
-  const dragging=ref<'video'|'subtitle'>()
+  const dragging=ref<'video'|'subtitle'|'audio'>()
   let dropListener:Promise<()=>void>|undefined
   const sortMenu=ref<HTMLDetailsElement>()
 
@@ -55,12 +56,16 @@ export function useDesktopInput(context:InputContext) {
     if (paths.length===1 && subtitleExtensions.includes(paths[0].split('.').pop()?.toLowerCase()??'')) {
       return playing.value?'subtitle':undefined
     }
+    if (paths.length===1 && isAudioPath(paths[0])) {
+      return playing.value?'audio':undefined
+    }
     return fileQueue(paths).length?'video':undefined
   }
 
   /** 只接受明确的视频队列或当前播放中的单份字幕，已有对话框不被拖放打断。 */
   function handleDrop(paths:string[]) {
     switch (dropKind(paths)) {
+      case 'audio':
       case 'subtitle':
         void player.value?.attachPath(paths[0])
         break

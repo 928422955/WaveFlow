@@ -26,3 +26,4 @@ compose-test = { module = "androidx.compose.ui:ui-test-junit4" }
 compose-manifest = { module = "androidx.compose.ui:ui-test-manifest" }
 jna = { module = "net.java.dev.jna:jna", version = "5.19.1" }
 work = { module = "androidx.work:work-runtime", version = "2.10.1" }
+sqlite-bundled = { module = "androidx.sqlite:sqlite-bundled", version = "2.7.1" }

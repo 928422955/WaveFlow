@@ -152,8 +152,11 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const scale=ref(Number(localStorage.getItem('scale')??1))
   const subPosition=ref(Number(localStorage.getItem('subPosition')??100))
   const textPresets=['standard','warm','serif','contrast']
+  if (localStorage.getItem('captionStyle') || localStorage.getItem('subPreset')==='custom') {
+    textPresets.push('custom')
+  }
   const subPreset=ref(textPresets.find(name=>name===localStorage.getItem('subPreset'))??'standard')
-  const presetOptions=computed(()=>textPresets.map(value=>({value,label:t('subPresets.'+value)})))
+  const presetOptions=computed(()=>textPresets.map(value=>({value,label:t(value==='custom'?'eq_custom':'subPresets.'+value)})))
   const subtitleItem=computed(()=>{
     const queued=queue.value[activeIndex.value]
     return {...props.item,seriesName:queued?.seriesName||props.item.seriesName,seasonNumber:queued?.seasonNumber??props.item.seasonNumber}
@@ -215,7 +218,7 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     const source=Object.entries(mountedSubs.value).find(([,track])=>track===id)
     return source?'source-'+source[0]:String(id)
   })
-  const currentAudioProfile=computed(()=>rendition.value?undefined:audioProfile(audio.value.find(track=>track.selected)))
+  const currentAudioProfile=computed(()=>rendition.value?undefined:audioProfile(audio.value.find(track=>track.selected && !track.external)))
   const {
     editScope,scopeOptions,preferenceRows,configure,resetScope,changeSpeed,speeds,
     profileKey,preferredAudio,preferredSub,hasFileAudio,preferredSpeed
@@ -233,8 +236,9 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const stereo=computed(()=>channels.value==='stereo')
   const nightMode=ref(false)
   const outputMode=ref('shared')
-  const modeOptions=computed(()=>modeChoices(t))
   const soundProfile=ref('original')
+  const processing=ref(false)
+  const modeOptions=computed(()=>processing.value?[]:modeChoices(t))
   const soundOptions=computed(()=>soundProfiles.map(value=>({value,label:t('sound_'+value)})))
   const hdrOptions=computed(()=>[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}])
   const transferOptions=computed(()=>[{value:'auto',label:t('transferAuto')},{value:'off',label:t('transferDirect')}])
@@ -317,7 +321,7 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     resetDiagnostics,diagnosticRows,contextOptions,automaticQuality,renditions,rendition,qualityStatus,
     qualityFailure,resolution,windowApi,autoplay,sleepMode,sleepOptions,secondsLeft,countdownMs,setSleep,
     advance,toggleAutoplay,cancelNext,resetAdvance,allowNext,canBookmark,waitingForFrame,progressKey,
-    trackLabel
+    trackLabel,processing
   }
 }
 

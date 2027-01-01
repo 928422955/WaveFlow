@@ -65,7 +65,13 @@ internal fun captionTiming(first: SyncPoint, second: SyncPoint? = null): Caption
     return CaptionTiming(scale, shift)
 }
 
-/** 只解析文字和起点，不执行 ASS 指令，不把样式或非字幕内容当作对白。 */
+private fun instant(stamp: String): Double? {
+    val match = cueTime.matchEntire(stamp.trim()) ?: return null
+    val (_, hour, minute, second, fraction) = match.groupValues
+    if (minute.toInt() >= 60 || second.toInt() >= 60) { return null }
+    return (hour.toIntOrNull() ?: 0) * 3600.0 + minute.toInt() * 60 + second.toInt() + ("0." + fraction).toDouble()
+}
+
 internal fun captionLines(text: String, limit: Int = 12000): List<CaptionLine> {
     val rows = mutableListOf<CaptionLine>()
     var pending: Double? = null
@@ -76,19 +82,26 @@ internal fun captionLines(text: String, limit: Int = 12000): List<CaptionLine> {
             continue
         }
         val ass = line.trimStart().startsWith("Dialogue:", true)
+        val fields = if (ass) { line.split(',', limit = 10) } else { emptyList() }
         if (ass || "-->" in line) {
-            val match = cueTime.find(line) ?: continue
-            val (_, hour, minute, second, fraction) = match.groupValues
-            pending = (hour.toIntOrNull() ?: 0) * 3600.0 + minute.toInt() * 60 + second.toInt() + ("0." + fraction).toDouble()
+            pending = null
+            if (ass && fields.size < 10) { continue }
+            val start = instant(if (ass) { fields[1] } else { line.substringBefore("-->") }) ?: continue
+            val end = instant(if (ass) { fields[2] } else {
+                line.substringAfter("-->").trim().takeWhile { !it.isWhitespace() }
+            }) ?: continue
+            if (end <= start) { continue }
+            pending = start
             if (!ass) { continue }
         }
-        val instant = pending ?: continue
-        val content = if (ass) { line.split(',', limit = 10).getOrNull(9).orEmpty() } else { line }
-        val label = content.take(512).replace(decorations, "").replace("\\N", " ").trim()
-        if (label.isNotEmpty()) {
-            rows.add(CaptionLine(instant, label))
-            pending = null
+        val time = pending ?: continue
+        val content = if (ass) { fields[9] } else { line }
+        val label = content.take(512).replace(decorations, "").replace("\\N", " ").replace("\\n", " ")
+            .replace("\\h", " ").replace("\u200B", "").replace("\uFEFF", "").trim()
+        if (label.isNotBlank()) {
+            rows.add(CaptionLine(time, label))
         }
+        if (ass || label.isNotBlank()) { pending = null }
     }
     return rows.sortedBy { it.time }
 }
@@ -162,8 +175,12 @@ internal fun CaptionTimeline(player: LocalPlayer, back: () -> Unit) {
         IconButton(onClick = back) {
             Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(22.dp), Color.White)
         }
-        Text(clock(player.displaySeconds), Modifier.weight(1f), color = Muted)
-        TextButton(enabled = selected != null, onClick = {
+        val anchor = player.anchor
+        val label = if (anchor == null) { clock(player.displaySeconds) } else {
+            clock(anchor.subtitle.toInt()) + " → " + clock(anchor.video.toInt())
+        }
+        Text(label, Modifier.weight(1f), color = Muted, fontSize = 12.sp, maxLines = 1)
+        TextButton(enabled = selected?.let { anchor == null || abs(it.time - anchor.subtitle) >= 10 } == true, onClick = {
             val cue = selected ?: return@TextButton
             val message = if (player.align(cue.time)) { R.string.sync_set } else { R.string.sync_failed }
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()

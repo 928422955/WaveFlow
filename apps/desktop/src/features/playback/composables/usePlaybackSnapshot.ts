@@ -39,7 +39,7 @@ export function usePlaybackSnapshot() {
     }
     const tracks=sameTracks(previous.tracks,next.tracks)?previous.tracks:next.tracks
     Object.assign(previous,{...next,tracks,audioRevision:next.audioRevision,secondarySubtitle:next.secondarySubtitle,
-      signal:next.signal,network:next.network,staleOpening:next.staleOpening,syncFailed:next.syncFailed})
+      sourceFps:next.sourceFps,signal:next.signal,network:next.network,staleOpening:next.staleOpening,syncFailed:next.syncFailed})
   }
 
   /** 重新打开媒体时解除旧对象与界面的关联。 */

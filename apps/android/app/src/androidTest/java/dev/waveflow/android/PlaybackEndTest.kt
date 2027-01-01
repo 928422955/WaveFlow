@@ -68,13 +68,13 @@ class PlaybackEndTest {
             screen.onNodeWithText(host.getString(R.string.play)).performClick()
             val next = screen.onNodeWithContentDescription(host.getString(R.string.next_episode))
             val nextLabel = screen.onNodeWithText(host.getString(R.string.next_episode))
-            screen.waitUntil(10_000) { next.isDisplayed() || nextLabel.isDisplayed() }
+            val tools = screen.onNodeWithContentDescription(host.getString(R.string.play_tools))
+            screen.waitUntil(10_000) { tools.isDisplayed() }
+            next.assertDoesNotExist()
+            nextLabel.assertDoesNotExist()
             File(directory, tasks[1].id).writeBytes(data.copyOf(512))
-            if (next.isDisplayed()) {
-                next.performClick()
-            } else {
-                nextLabel.performClick()
-            }
+            tools.performClick()
+            screen.onNodeWithText(tasks[1].title).performClick()
             val time = screen.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
             screen.waitUntil(5_000) { !next.isDisplayed() && !nextLabel.isDisplayed() && time.isDisplayed() }
             time.performSemanticsAction(SemanticsActions.SetProgress) { it(58f) }

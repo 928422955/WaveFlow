@@ -1,4 +1,9 @@
 export default {
+  alignDialogue:'Auto-align',
+  analyzingDialogue:'Checking timing…',
+  alignmentUnknown:'No fixed offset found',
+  alignmentMatches:'Already aligned',
+  applyOffset:'Apply offset: {offset} s',
   syncAll:'All lines',
   syncDrift:'Two points',
   syncCut:'From here',

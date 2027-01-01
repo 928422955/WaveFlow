@@ -3,7 +3,7 @@ use crate::Result;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OutputMode {
     #[default]
@@ -12,7 +12,7 @@ pub enum OutputMode {
     Bitstream,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 pub enum Channels {
     #[default]
     #[serde(rename = "auto")]
@@ -25,24 +25,34 @@ pub enum Channels {
     Wide,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AudioRoute {
-    device: String,
-    mode: OutputMode,
-    channels: Channels,
+    pub(super) device: String,
+    pub(super) mode: OutputMode,
+    pub(super) channels: Channels,
     pub(super) profile: SoundProfile,
-    night: bool,
+    pub(super) night: bool,
     pub(super) delay: f64,
+    #[serde(default)]
+    pub(super) eq: [i8; 10],
+    #[serde(default, rename = "replayGain")]
+    pub(super) replay_gain: bool,
 }
 
 impl AudioRoute {
+    fn processing(&self) -> bool {
+        self.eq != [0; 10]
+            || self.replay_gain
+            || self.night
+            || self.profile != SoundProfile::Original
+    }
+
     /// 仅允许用户明确选择的 WASAPI 端点透传，处理音量或音效时退回 PCM。
     fn bitstream(&self, speed: f64, muted: bool) -> &'static str {
         if self.device.starts_with("wasapi/")
             && self.mode == OutputMode::Bitstream
             && self.channels == Channels::Auto
-            && self.profile == SoundProfile::Original
-            && !self.night
+            && !self.processing()
             && speed == 1.0
             && !muted
         {
@@ -50,6 +60,50 @@ impl AudioRoute {
         }
         ""
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum AudioDeviceAction {
+    Keep,
+    FallbackAuto,
+    Restore(AudioRoute),
+}
+
+/// 端点列表变化时只做一次有限决策：掉线退到系统默认，恢复后回到首选设备。
+pub(super) fn audio_device_action(
+    preferred: &Option<AudioRoute>,
+    current: &AudioRoute,
+    available: &[(String, String)],
+) -> AudioDeviceAction {
+    let exists = |device: &str| available.iter().any(|(name, _)| name == device);
+    if current.device != "auto" {
+        return if exists(&current.device) {
+            AudioDeviceAction::Keep
+        } else {
+            AudioDeviceAction::FallbackAuto
+        };
+    }
+    if let Some(preferred) = preferred
+        .as_ref()
+        .filter(|route| route.device != "auto" && exists(&route.device))
+    {
+        AudioDeviceAction::Restore(preferred.clone())
+    } else {
+        AudioDeviceAction::Keep
+    }
+}
+
+fn fallback_route(route: &AudioRoute) -> AudioRoute {
+    AudioRoute {
+        device: "auto".into(),
+        mode: OutputMode::Shared,
+        channels: Channels::Auto,
+        ..route.clone()
+    }
+}
+
+fn record_preference(preferred: &mut Option<AudioRoute>, route: AudioRoute) {
+    *preferred = (route.device != "auto").then_some(route);
 }
 
 /// 输出已建立就结束探测；暂停、定位和缓冲时不把时钟停顿当作设备失败。
@@ -100,7 +154,7 @@ impl Player {
     pub(super) fn refresh_mix(&mut self) -> Result<()> {
         let profile = self.route.profile;
         if !profile.layout_dependent() {
-            return Ok(());
+            return self.apply_effects(profile, "");
         }
         let stereo = self.route.channels == Channels::Stereo
             || (self.route.channels == Channels::Auto
@@ -111,12 +165,7 @@ impl Player {
         } else {
             voice_filter(&layout, stereo)
         };
-        if self.mix_graph == graph {
-            return Ok(());
-        }
-        self.sound_profile(profile, graph)?;
-        self.mix_graph = graph;
-        Ok(())
+        self.apply_effects(profile, graph)
     }
 
     /// 检查端点并整组更新偏好；失败时恢复旧端点配置。
@@ -131,29 +180,40 @@ impl Player {
             return Err("invalid".into());
         }
         let old = self.route.clone();
-        if let Err(error) = self.apply_route(route.clone()) {
-            if route.mode != OutputMode::Shared
-                && self
-                    .apply_route(AudioRoute {
+        let mut failure = None;
+        let applied = match self.apply_route(route.clone()) {
+            Ok(()) => Some(route),
+            Err(error) => {
+                failure = Some(error);
+                if route.mode != OutputMode::Shared {
+                    let shared = AudioRoute {
                         mode: OutputMode::Shared,
                         ..route
-                    })
-                    .is_ok()
-            {
-                return Ok(());
+                    };
+                    self.apply_route(shared.clone()).ok().map(|_| shared)
+                } else {
+                    None
+                }
             }
-            let _ = self.apply_route(old);
-            return Err(error);
+        };
+        if let Some(actual) = applied {
+            record_preference(&mut self.preferred_route, actual);
+            return Ok(());
         }
-        Ok(())
+        let _ = self.apply_route(old);
+        Err(failure.unwrap_or_else(|| "playback".into()))
     }
 
     /// 切换设备前先停止透传，不把上一个功放的码流交给新设备。
     pub(super) fn apply_route(&mut self, route: AudioRoute) -> Result<()> {
+        if route.eq.iter().any(|gain| !(-12..=12).contains(gain)) {
+            return Err("invalid".into());
+        }
         let speed = self.read("speed").parse().unwrap_or(1.0);
         let muted = self.read("mute") == "yes" || self.read("volume").parse::<f64>() == Ok(0.0);
         let stream = route.bitstream(speed, muted);
         let exclusive = route.device.starts_with("wasapi/")
+            && !route.processing()
             && (route.mode == OutputMode::Exclusive || !stream.is_empty());
         let selected = self.read("aid").parse::<i32>().ok();
         if self.route.device != route.device || stream.is_empty() {
@@ -185,16 +245,14 @@ impl Player {
         self.write(
             self.api.set,
             "audio-delay",
-            &route.delay.clamp(-10.0, 10.0).to_string(),
+            &self
+                .sidecars
+                .delay(route.delay)
+                .clamp(-10.0, 10.0)
+                .to_string(),
         )?;
         self.route = route;
-        if self.route.profile.layout_dependent() {
-            self.refresh_mix()?;
-        } else {
-            self.mix_graph = "";
-            self.sound_profile(self.route.profile, "")?;
-        }
-        self.night_mode(self.route.night)?;
+        self.refresh_mix()?;
         if !stream.is_empty() && self.read("audio-spdif") != stream {
             self.write(self.api.set, "audio-spdif", stream)?;
         }
@@ -202,6 +260,33 @@ impl Player {
             || matches!(self.route.channels, Channels::Surround | Channels::Wide))
         .then(|| (Instant::now(), selected));
         Ok(())
+    }
+
+    /// 读取当前端点列表，按掉线/恢复状态机最多执行一次切换。
+    pub(super) fn recover_audio_devices(&mut self) -> bool {
+        let (_, available) = self.audio_devices();
+        self.recover_audio_with(&available)
+    }
+
+    fn recover_audio_with(&mut self, available: &[(String, String)]) -> bool {
+        let action = audio_device_action(&self.preferred_route, &self.route, available);
+        let changed = match action {
+            AudioDeviceAction::Keep => return false,
+            AudioDeviceAction::FallbackAuto => {
+                self.apply_route(fallback_route(&self.route)).is_ok()
+            }
+            AudioDeviceAction::Restore(route) => {
+                if self.apply_route(route).is_ok() {
+                    true
+                } else {
+                    self.apply_route(fallback_route(&self.route)).is_ok()
+                }
+            }
+        };
+        if changed {
+            self.audio_revision = self.audio_revision.wrapping_add(1);
+        }
+        changed
     }
 
     /// 独占协商失败只回退一次；留在同一端点，不把功放声音切到电脑扬声器。
@@ -220,6 +305,10 @@ impl Player {
             return;
         }
         self.output_check = None;
+        let (_, available) = self.audio_devices();
+        if self.recover_audio_with(&available) {
+            return;
+        }
         if needs_shared(
             started.elapsed(),
             playing,
@@ -253,6 +342,13 @@ impl Player {
         if self.route.mode == OutputMode::Bitstream {
             self.route.mode = OutputMode::Shared;
             self.output_check = None;
+            if let Some(preferred) = self
+                .preferred_route
+                .as_mut()
+                .filter(|route| route.device == self.route.device)
+            {
+                preferred.mode = OutputMode::Shared;
+            }
         }
         Ok(())
     }
@@ -420,5 +516,73 @@ mod tests {
         output.night = false;
         output.device = "auto".into();
         assert_eq!(output.bitstream(1.0, false), "");
+    }
+
+    fn devices(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), (*name).to_owned()))
+            .collect()
+    }
+
+    fn route(device: &str) -> AudioRoute {
+        AudioRoute {
+            device: device.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn device_loss_falls_back_and_replug_restores_preference() {
+        let preferred = Some(route("wasapi/a"));
+        let active = route("wasapi/a");
+        assert_eq!(
+            audio_device_action(&preferred, &active, &devices(&["wasapi/b"])),
+            AudioDeviceAction::FallbackAuto
+        );
+        let original = AudioRoute {
+            device: "wasapi/a".into(),
+            mode: OutputMode::Bitstream,
+            channels: Channels::Wide,
+            profile: SoundProfile::Voice,
+            night: true,
+            delay: 0.2,
+            ..Default::default()
+        };
+        let fallback = fallback_route(&original);
+        assert_eq!(fallback.device, "auto");
+        assert_eq!(fallback.mode, OutputMode::Shared);
+        assert_eq!(fallback.channels, Channels::Auto);
+        assert_eq!(fallback.profile, SoundProfile::Voice);
+        assert!(fallback.night);
+        assert_eq!(fallback.delay, 0.2);
+        assert_eq!(
+            audio_device_action(
+                &preferred,
+                &route("auto"),
+                &devices(&["wasapi/a", "wasapi/b"])
+            ),
+            AudioDeviceAction::Restore(route("wasapi/a"))
+        );
+    }
+
+    #[test]
+    fn missing_preferred_device_never_loops() {
+        let preferred = Some(route("wasapi/a"));
+        let active = route("auto");
+        let available = devices(&["wasapi/b"]);
+        assert_eq!(
+            audio_device_action(&preferred, &active, &available),
+            AudioDeviceAction::Keep
+        );
+    }
+
+    #[test]
+    fn manual_output_changes_replace_or_clear_preference() {
+        let mut preferred = Some(route("wasapi/a"));
+        record_preference(&mut preferred, route("wasapi/b"));
+        assert_eq!(preferred, Some(route("wasapi/b")));
+        record_preference(&mut preferred, route("auto"));
+        assert_eq!(preferred, None);
     }
 }

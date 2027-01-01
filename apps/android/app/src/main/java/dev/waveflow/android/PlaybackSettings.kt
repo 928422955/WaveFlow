@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -79,12 +80,16 @@ internal fun SyncPreference() {
 
 /** 我的页面只放二级入口和直接生效的连播开关。 */
 @Composable
-internal fun PlaybackSettings(gestures: () -> Unit, captions: () -> Unit) {
+internal fun PlaybackSettings(gestures: () -> Unit, captions: () -> Unit, audio: () -> Unit, quality: () -> Unit) {
     val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
     Column(Modifier.clip(WaveStyle.group).background(Panel)) {
+        SettingsRow(R.drawable.ic_screen, R.string.playback_quality, null, click = quality)
+        SettingRule()
         SettingsRow(R.drawable.ic_tune, R.string.playback_gestures, null, click = gestures)
         SettingRule()
         SettingsRow(R.drawable.ic_cc, R.string.caption_preference, stringResource(settings.language.label), click = captions)
+        SettingRule()
+        SettingsRow(R.drawable.ic_volume, R.string.preferred_audio, stringResource(settings.audioLanguage.label), click = audio)
         SettingRule()
         PreferenceSwitch(R.string.allow_next, settings.autoplay, "autoplay", R.drawable.ic_next, change = settings::allowNext)
     }
@@ -146,6 +151,29 @@ private fun <Choice> PreferenceChoice(
     }
 }
 
+/** 原片偏好只影响初次选片，显示设置独立于来源和解码方式。 */
+@Composable
+internal fun QualityPreferences(back: () -> Unit) {
+    val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
+    PreferencePage(R.string.playback_quality, back) {
+        for ((title, fields) in listOf(
+            R.string.settings_playback to listOf(QualityField.SOURCE, QualityField.DECODER),
+            R.string.video_info to listOf(QualityField.RENDER, QualityField.OUTPUT, QualityField.DOLBY),
+            R.string.audio to listOf(QualityField.SOUND),
+        )) {
+            PreferenceGroup(title) {
+                for ((index, field) in fields.withIndex()) {
+                    if (index > 0) {
+                        SettingRule()
+                    }
+                    PreferenceChoice(field.icon, field.label, field.choices, settings.quality[field],
+                        { stringResource(it.label) }) { settings.changeQuality(field, it) }
+                }
+            }
+        }
+    }
+}
+
 /** 固定手势只作说明，不绘制可点箭头。 */
 @Composable
 private fun GestureFact(action: Int, result: Int) {
@@ -193,7 +221,7 @@ internal fun GesturePreferences(back: () -> Unit) {
 
 /** 海报在后台解码，字幕由 Compose 单独绘制，离线调整字号无需启动播放器。 */
 @Composable
-private fun CaptionPreview(size: CaptionSize) {
+private fun CaptionPreview(size: CaptionSize, preset: CaptionPreset) {
     val resources = LocalContext.current.resources
     val art by produceState<ImageBitmap?>(null, resources) {
         value = withContext(Dispatchers.IO) {
@@ -201,6 +229,27 @@ private fun CaptionPreview(size: CaptionSize) {
         }
     }
     val scale by animateFloatAsState(size.percent / 100f, label = "caption-preview")
+    val color = when (preset) {
+        CaptionPreset.STANDARD -> Color.White
+        CaptionPreset.WARM -> Color(0xFFFFE2A6)
+        CaptionPreset.SERIF -> Color.White
+        CaptionPreset.CONTRAST -> Color.White
+    }
+    val style = when (preset) {
+        CaptionPreset.STANDARD -> TextStyle(shadow = Shadow(Color.Black, blurRadius = 8f))
+        CaptionPreset.WARM -> TextStyle(
+            background = Color.Black.copy(alpha = 0.28f),
+            shadow = Shadow(Color.Black.copy(alpha = 0.72f), blurRadius = 5f),
+        )
+        CaptionPreset.SERIF -> TextStyle(
+            fontFamily = FontFamily.Serif,
+            shadow = Shadow(Color.Black, blurRadius = 8f),
+        )
+        CaptionPreset.CONTRAST -> TextStyle(
+            fontWeight = FontWeight.Bold,
+            shadow = Shadow(Color.Black, blurRadius = 12f),
+        )
+    }
     Box(Modifier.fillMaxWidth().aspectRatio(2.14f).clip(WaveStyle.group).background(Panel),
         contentAlignment = Alignment.BottomCenter) {
         art?.let { bitmap ->
@@ -208,8 +257,8 @@ private fun CaptionPreview(size: CaptionSize) {
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x9C080608)))))
         Text(stringResource(R.string.caption_sample), Modifier.padding(16.dp).testTag("caption-sample"),
-            color = Color.White, fontSize = (16f * scale).sp, lineHeight = (22f * scale).sp, textAlign = TextAlign.Center,
-            style = TextStyle(shadow = Shadow(Color.Black, blurRadius = 8f)))
+            color = color, fontSize = (16f * scale).sp, lineHeight = (22f * scale).sp, textAlign = TextAlign.Center,
+            style = style)
     }
 }
 
@@ -219,7 +268,7 @@ internal fun CaptionPreferences(back: () -> Unit) {
     val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
     val enabled = settings.language != CaptionLanguage.OFF
     PreferencePage(R.string.caption_preference, back) {
-        CaptionPreview(settings.captionSize)
+        CaptionPreview(settings.captionSize, settings.captionPreset)
         PreferenceGroup(R.string.subtitles) {
             PreferenceChoice(R.drawable.ic_cc, R.string.caption_language, CaptionLanguage.entries, settings.language,
                 { stringResource(it.label) }, settings::prefer)
@@ -227,8 +276,22 @@ internal fun CaptionPreferences(back: () -> Unit) {
             PreferenceChoice(R.drawable.ic_tune, R.string.caption_text_size, CaptionSize.entries, settings.captionSize,
                 { stringResource(it.label) }, settings::resizeCaptions)
             SettingRule()
+            PreferenceChoice(R.drawable.ic_tune, R.string.caption_preset, CaptionPreset.entries, settings.captionPreset,
+                { stringResource(it.label) }, settings::styleCaptions)
+            SettingRule()
             PreferenceSwitch(R.string.caption_automatic, enabled && settings.online, "caption-auto", R.drawable.ic_search,
                 enabled = enabled, change = settings::allowSearch)
+        }
+    }
+}
+
+@Composable
+internal fun AudioPreferences(back: () -> Unit) {
+    val settings = (LocalContext.current.applicationContext as WaveFlowApp).preferences
+    PreferencePage(R.string.preferred_audio, back) {
+        PreferenceGroup(R.string.audio) {
+            PreferenceChoice(R.drawable.ic_volume, R.string.preferred_audio, AudioLanguage.entries,
+                settings.audioLanguage, { stringResource(it.label) }, settings::preferAudio)
         }
     }
 }

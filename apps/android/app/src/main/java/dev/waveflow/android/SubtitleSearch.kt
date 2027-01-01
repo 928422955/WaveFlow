@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -11,6 +12,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -140,11 +142,16 @@ private suspend fun searchSubtitles(app: WaveFlowApp, query: String, automatic: 
 /** 字幕文本统一为 UTF-8，兼容带字节序标记的 UTF-16 和常见中文旧编码。 */
 internal fun normalized(bytes: ByteArray): ByteArray {
     val prefix = bytes.take(2).map { it.toInt() and 255 }
-    val encoding = when (prefix) {
-        listOf(255, 254), listOf(254, 255) -> Charsets.UTF_16
-        else -> if (String(bytes, Charsets.UTF_8).contains('\uFFFD')) { Charset.forName("GB18030") } else { Charsets.UTF_8 }
+    val text = try {
+        if (prefix == listOf(255, 254) || prefix == listOf(254, 255)) {
+            String(bytes, Charsets.UTF_16)
+        } else {
+            bytes.decodeToString(throwOnInvalidSequence = true)
+        }
+    } catch (_: CharacterCodingException) {
+        String(bytes, Charset.forName("GB18030"))
     }
-    return String(bytes, encoding).removePrefix("\uFEFF").toByteArray()
+    return text.removePrefix("\uFEFF").toByteArray()
 }
 
 private val episodeTag = Regex("""(?i)S(\d{1,3})[ ._-]*E(\d{1,4})(?!\d)|第\s*(\d{1,3})\s*季\s*第?\s*(\d{1,4})\s*集|(?<![a-z0-9])EP?(\d{1,4})(?!\d)|第\s*(\d{1,4})\s*集""")
@@ -234,7 +241,8 @@ internal fun List<PlaybackTrack>.preferredCaption(preferred: Int): PlaybackTrack
 }
 
 /** 自动应用必须片名、季集、语种和时长同时可信；无季号的分集仅供手选。 */
-internal fun automaticCaption(rows: List<SubtitleMatch>, term: String, seconds: Int, preferred: Int): SubtitleMatch? {
+internal fun automaticCaption(rows: List<SubtitleMatch>, term: String, seconds: Int, preferred: Int,
+    series: TrackPreference? = null, version: String = ""): SubtitleMatch? {
     val episode = episodeTag.find(term)?.episodeCode()
     val title = episodeTag.replace(term, "").filter(Char::isLetterOrDigit)
     if (seconds <= 0 || title.length < 2 || episode?.startsWith("E") == true) {
@@ -251,13 +259,16 @@ internal fun automaticCaption(rows: List<SubtitleMatch>, term: String, seconds: 
         }
         val base = tags.firstOrNull()?.let { stem.take(it.range.first) } ?: stem.replace(releaseTag, "")
         base.filter(Char::isLetterOrDigit).equals(title, ignoreCase = true)
-    }.minByOrNull { abs(it.seconds - seconds) }
+    }.filter { versionFit(version, it.name) >= 0 }
+        .minWithOrNull(compareBy({ abs(it.seconds - seconds) }, { -versionFit(version, it.name) },
+            { -(series?.captionScore(it.name) ?: 0) }))
 }
 
 /** 排除明确错集的候选，其余按季集、界面语言、时长接近程度稳定排序。 */
 internal fun rankedSubtitles(
     rows: List<SubtitleMatch>, term: String, seconds: Int, locale: Locale,
     languageChoice: CaptionLanguage = CaptionLanguage.SYSTEM,
+    series: TrackPreference? = null, version: String = "",
 ): List<SubtitleMatch> {
     val episode = episodeTag.find(term)?.episodeCode()
     val name = episodeTag.replace(term, "").filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
@@ -284,8 +295,10 @@ internal fun rankedSubtitles(
         val episodePenalty = if (episode != null && tags.isEmpty()) { 8 } else { 0 }
         val otherYear = mediaYear(row.name)
         val yearPenalty = if (year != null && otherYear != null && year != otherYear) { 6 } else { 0 }
-        Triple(row, priority + titlePenalty + episodePenalty + yearPenalty, distance)
-    }.sortedWith(compareBy({ it.second }, { it.third })).map { it.first }
+        val fit = versionFit(version, row.name)
+        Triple(row, priority + titlePenalty + episodePenalty + yearPenalty + if (fit < 0) { 3 } else { 0 }, distance)
+    }.sortedWith(compareBy({ it.second }, { it.third }, { -versionFit(version, it.first.name) },
+        { -(series?.captionScore(it.first.name) ?: 0) })).map { it.first }
 }
 
 /** 缓存仅属于本次播放。回到选轨保留列表和位置，换词、收起面板或退出时取消在途请求。 */
@@ -323,9 +336,10 @@ internal class SubtitleSession(
             currentCoroutineContext().ensureActive()
             rejected.add(match.url)
             results = results?.filterNot { it.url == match.url }
-            val languages = results.orEmpty().mapNotNull { it.languageLabel() }.distinct()
-            if (filter != null && (languages.size < 2 || filter !in languages)) {
-                filterBy(null)
+            if (visibleResults.isEmpty()) {
+                filterBy(null, null)
+            } else {
+                filterBy(filter?.takeIf { it in languages }, format?.takeIf { it in formats })
             }
             preview = null
             applying = null
@@ -357,13 +371,31 @@ internal class SubtitleSession(
         private set
     var filter by mutableStateOf<Int?>(null)
         private set
+    var format by mutableStateOf<String?>(null)
+        private set
+    val languages by derivedStateOf {
+        results.orEmpty().mapNotNull { it.languageLabel() }.distinct().takeIf { it.size > 1 }.orEmpty()
+    }
+    val formats by derivedStateOf {
+        val available = results.orEmpty().map { it.format }.toSet()
+        if (available.size > 1) { listOf("srt", "ass").filter { it in available } } else { emptyList() }
+    }
+    val visibleResults by derivedStateOf {
+        val rows = results.orEmpty()
+        if (filter == null && format == null) {
+            rows
+        } else {
+            rows.filter { (format == null || it.format == format) && (filter == null || it.languageLabel() == filter) }
+        }
+    }
     var scroll by mutableStateOf(LazyListState())
         private set
 
-    /** 只在本地筛选已有结果，不为每种语言再次请求。 */
-    fun filterBy(language: Int?) {
-        if (language != filter) {
+    /** 语言和格式只过滤已校验的结果，切换任一条件回到列表开头。 */
+    fun filterBy(language: Int?, format: String? = this.format) {
+        if (language != filter || format != this.format) {
             filter = language
+            this.format = format
             scroll = LazyListState()
         }
     }
@@ -457,6 +489,7 @@ internal class SubtitleSession(
         sample = null
         results = null
         filter = null
+        format = null
         scroll = LazyListState()
         run(null) {
             val matches = lookup(term).filterNot { it.url in rejected }
@@ -516,7 +549,9 @@ internal class InvalidSubtitle : IOException()
 /** 手选和自动匹配共用校验与解码；手动介入后废弃在途的自动结果。 */
 private suspend fun loadCaption(app: WaveFlowApp, player: LocalPlayer, match: SubtitleMatch, automatic: Boolean, preview: ByteArray? = null) {
     val bytes = preview ?: withContext(Dispatchers.IO) { normalized(subtitleBytes(app, match.url)) }
-    val label = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
+    val language = match.languageLabel()?.let(app::getString) ?: match.language.ifBlank { app.getString(R.string.subtitles) }
+    val name = match.name.substringAfterLast('/').substringAfterLast('\\').filterNot(Char::isISOControl).trim().take(160)
+    val label = if (name.isBlank()) { language } else { "$language · $name" }
     app.library.captions.install(player, bytes, label, automatic)
 }
 
@@ -539,7 +574,8 @@ internal fun MatchStreamingCaption(player: LocalPlayer, title: String, episode: 
         player.captionLookupStarted = true
         try {
             val match = withContext(Dispatchers.IO) {
-                automaticCaption(searchSubtitles(app, term, automatic = true), term, duration, preferred)
+                automaticCaption(searchSubtitles(app, term, automatic = true), term, duration, preferred, player.seriesCaption,
+                    player.origin?.version?.title ?: title)
             }
             if (match != null && player.canMatchCaption) {
                 loadCaption(app, player, match, automatic = true)
@@ -562,7 +598,8 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
             val locale = app.resources.configuration.locales[0]
             val duration = player.duration
             withContext(Dispatchers.IO) {
-                rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language)
+                rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language, player.seriesCaption,
+                    player.origin?.version?.title ?: title)
             }
         }, inspect = { brokenSubtitles(app, it) }, onInvalid = {
             Toast.makeText(app, R.string.caption_invalid, Toast.LENGTH_SHORT).show()

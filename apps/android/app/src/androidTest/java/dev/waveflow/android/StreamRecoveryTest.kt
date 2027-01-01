@@ -10,6 +10,8 @@ import uniffi.waveflow_mobile.connectSource
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -25,6 +27,8 @@ import java.net.InetAddress
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -48,8 +52,12 @@ class StreamRecoveryTest {
     @Test
     fun resumeFromSeries() = checkEpisodeResume(fromSeries = true)
 
+    /** 切换原片失败保留旧会话，重试成功后在新版本同一位置保持暂停。 */
+    @Test
+    fun changeEdition() = checkEpisodeResume(fromSeries = false, changeEdition = true)
+
     /** 首次从指定入口播放并修改断点，第二次必须经首页打开原版本。 */
-    private fun checkEpisodeResume(fromSeries: Boolean) {
+    private fun checkEpisodeResume(fromSeries: Boolean, changeEdition: Boolean = false) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
         assumeTrue(InstrumentationRegistry.getArguments().getString("fixture") == "true")
         val host = screen.activity
@@ -62,6 +70,9 @@ class StreamRecoveryTest {
         val bytes = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
         check(bytes.isNotEmpty())
         val listed = AtomicBoolean(true)
+        val allowOther = AtomicBoolean(false)
+        val damaged = AtomicBoolean(false)
+        val attemptedOther = AtomicBoolean(false)
         val requests = CopyOnWriteArrayList<String>()
         val episode = """{"Id":"third","Type":"Episode","ParentIndexNumber":3,"IndexNumber":3,
             "SeriesName":"Harbor","Name":"Chapter","SeriesId":"show","SeasonId":"season3",
@@ -69,6 +80,8 @@ class StreamRecoveryTest {
             "MediaSources":[{"Id":"other","Name":"Alternate"},{"Id":"main","Name":"Original"}],
             "UserData":{"PlaybackPositionTicks":180000000,"MediaSourceId":"main","LastPlayedDate":"${Instant.now()}"}}"""
         val title = "Harbor · S03E03 · Chapter"
+        val fourth = """{"Id":"fourth","Type":"Episode","ParentIndexNumber":3,"IndexNumber":4,"Name":"Return"}"""
+        val nextTitle = "Harbor · S03E04 · Return"
         MockWebServer().use { service ->
             service.dispatcher = object : Dispatcher() {
                 /** 目录仅有整剧和电影，只有续播接口会列出单集；拒绝上传和其他原片。 */
@@ -89,9 +102,14 @@ class StreamRecoveryTest {
                                 "UserData":{"PlaybackPositionTicks":80000000}}]}""",
                         )
                         "/Shows/show/Seasons" -> MockResponse().setBody(
-                            """{"Items":[{"Id":"season3","Type":"Season","Name":"Season Three","IndexNumber":3}]}""",
+                            """{"Items":[{"Id":"season2","Type":"Season","Name":"Season Two","IndexNumber":2},
+                                {"Id":"season3","Type":"Season","Name":"Season Three","IndexNumber":3}]}""",
                         )
-                        "/Shows/show/Episodes" -> MockResponse().setBody("""{"Items":[$episode]}""")
+                        "/Shows/show/Episodes" -> if (url.queryParameter("SeasonId") == "season2") {
+                            MockResponse().setBody("""{"Items":[{"Id":"old","Name":"Before","Type":"Episode","IndexNumber":1}]}""")
+                        } else {
+                            MockResponse().setBody("""{"Items":[$episode,$fourth]}""")
+                        }
                         "/Users/tester/Items/Resume" -> when {
                             fromSeries -> MockResponse().setResponseCode(404)
                             listed.get() -> MockResponse().setBody("""{"Items":[$episode]}""")
@@ -99,16 +117,21 @@ class StreamRecoveryTest {
                         }
                         "/Users/tester/Items/third", "/Items/third/PlaybackInfo" -> MockResponse().setBody(episode)
                         "/Videos/third/stream" -> {
-                            if (url.queryParameter("MediaSourceId") != "main") {
+                            val version = url.queryParameter("MediaSourceId")
+                            if (version == "other" && changeEdition) {
+                                attemptedOther.set(true)
+                            }
+                            if (version != "main" && (version != "other" || !allowOther.get())) {
                                 return MockResponse().setResponseCode(404)
                             }
                             val range = requireNotNull(request.getHeader("Range"))
                             val start = range.substringAfter('=').substringBefore('-').toInt()
                             val end = minOf(bytes.lastIndex, range.substringAfter('-').toInt())
+                            val payload = if (version == "other" && damaged.get()) { ByteArray(bytes.size) } else { bytes }
                             MockResponse().setResponseCode(206)
                                 .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
                                 .setHeader("Content-Type", "video/mp4")
-                                .setBody(Buffer().write(bytes, start, end - start + 1))
+                                .setBody(Buffer().write(payload, start, end - start + 1))
                         }
                         else -> MockResponse().setResponseCode(404)
                     }
@@ -129,9 +152,15 @@ class StreamRecoveryTest {
                 for (second in listOf(18, 32)) {
                     val chooseEpisode = fromSeries && listed.get()
                     if (chooseEpisode) {
+                        screen.waitUntil(12_000) { screen.onNodeWithTag("home-feature").isDisplayed() }
                         screen.onNodeWithTag("home-feature").performSemanticsAction(SemanticsActions.OnClick)
-                        screen.waitUntil(12_000) { !source.loading && source.folder?.episodes?.size == 1 }
-                        screen.onNodeWithTag("series-play").performSemanticsAction(SemanticsActions.OnClick)
+                        screen.waitUntil(12_000) { !source.loading && source.folder?.key == "season:show:season2" }
+                        screen.onNodeWithTag("series-season-0").performScrollTo().assertIsSelected()
+                        val third = screen.onNodeWithTag("series-season-1")
+                        third.performClick()
+                        screen.waitUntil(12_000) { !source.loading && source.folder?.episodes?.size == 2 }
+                        third.assertIsSelected()
+                        screen.onNodeWithTag("series-play").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
                     } else {
                         val latest = source.catalog.section("Resume").first()
                         assertTrue(latest.entry.name, latest.entry.name == title)
@@ -144,9 +173,47 @@ class StreamRecoveryTest {
                     screen.waitUntil(6000) { controller.playbackState?.state == PlaybackState.STATE_PAUSED }
                     val actual = requireNotNull(controller.playbackState).position / 1000
                     assertTrue("Expected $second seconds, got $actual", actual in second.toLong()..second + 5L)
+                    screen.waitUntil(12_000) { screen.onAllNodesWithTag("playback-cover").fetchSemanticsNodes().isEmpty() }
                     if (listed.getAndSet(false)) {
                         controller.transportControls.seekTo(32_000L)
                         screen.waitUntil(6000) { controller.playbackState?.position == 32_000L }
+                        if (changeEdition) {
+                            screen.onNodeWithTag("quality-button").performClick()
+                            screen.onNodeWithTag("quality-tab-SOURCE").assertIsSelected()
+                            val alternate = screen.onNodeWithTag("edition-0")
+                            alternate.performClick()
+                            screen.waitUntil(8000) {
+                                attemptedOther.get() && !alternate.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled)
+                            }
+                            assertTrue(host.mediaController === controller && controller.playbackState?.position == 32_000L)
+                            allowOther.set(true)
+                            damaged.set(true)
+                            alternate.performClick()
+                            screen.waitUntil(18_000) {
+                                host.mediaController !== controller && host.mediaController?.playbackState?.state == PlaybackState.STATE_PAUSED &&
+                                    screen.onNodeWithTag("quality-button").isDisplayed()
+                            }
+                            val restored = requireNotNull(host.mediaController)
+                            assertTrue(restored.playbackState?.position == 32_000L)
+                            damaged.set(false)
+                            screen.onNodeWithTag("quality-button").performClick()
+                            screen.onNodeWithTag("edition-1").assertIsSelected()
+                            alternate.performClick()
+                            screen.waitUntil(12000) {
+                                host.mediaController !== restored && host.mediaController?.playbackState?.state == PlaybackState.STATE_PAUSED &&
+                                    screen.onAllNodesWithTag("playback-cover").fetchSemanticsNodes().isEmpty()
+                            }
+                            assertTrue(host.mediaController?.playbackState?.position == 32_000L)
+                            assertTrue(requests.none { it.startsWith("/Sessions/") })
+                            screen.runOnUiThread { host.onBackPressedDispatcher.onBackPressed() }
+                            screen.waitUntil(12_000) { host.mediaController == null }
+                            return
+                        }
+                    } else {
+                        controller.transportControls.seekTo(58_000L)
+                        screen.waitUntil(6000) { controller.playbackState?.position == 58_000L }
+                        controller.transportControls.play()
+                        screen.waitUntil(12_000) { host.mediaController == null }
                     }
                     screen.runOnUiThread { host.onBackPressedDispatcher.onBackPressed() }
                     screen.waitUntil(12_000) { host.mediaController == null }
@@ -155,14 +222,30 @@ class StreamRecoveryTest {
                         screen.onNodeWithContentDescription(app.getString(R.string.back)).performClick()
                         screen.waitUntil(12_000) { screen.onNodeWithTag("home-feature").isDisplayed() }
                     }
-                    screen.runOnIdle { source.refreshHome(reload = true) }
-                    screen.waitUntil(12_000) {
-                        source.catalog.feeds.single().sections["Resume"]?.none { it.entry.key == "video:third" } == true &&
-                            (source.catalog.section("Resume").singleOrNull { it.entry.key == "video:third" }?.entry?.position ?: 0) in 32..37
+                    if (second == 18) {
+                        screen.runOnIdle { source.refreshHome(reload = true) }
+                        screen.waitUntil(12_000) {
+                            source.catalog.feeds.single().sections["Resume"]?.none { it.entry.key == "video:third" } == true &&
+                                (source.catalog.section("Resume").singleOrNull { it.entry.key == "video:third" }?.entry?.position ?: 0) in 32..37
+                        }
+                        assertTrue(requests.count { it == "/Shows/show/Episodes" } == if (fromSeries) { 2 } else { 0 })
+                    } else {
+                        screen.waitUntil(15_000) {
+                            source.catalog.section("History").any { it.entry.key == "video:third" && it.entry.finished }
+                        }
+                        screen.waitUntil(10_000) {
+                            source.catalog.section("History").any { it.following?.key == "video:fourth" }
+                        }
+                        val next = source.catalog.section("History").first { it.following?.key == "video:fourth" }.following
+                        assertTrue("Unexpected following title: ${next?.name}", next?.name == nextTitle)
+                        screen.waitUntil(10_000) { screen.onAllNodesWithText(nextTitle).fetchSemanticsNodes().isNotEmpty() }
+                        assertTrue(source.catalog.section("History").any { it.entry.key == "video:third" && it.entry.finished })
+                        assertTrue(source.catalog.section("Resume").none { it.entry.key == "video:third" })
                     }
                 }
                 assertTrue(requests.count { it == "/Videos/third/stream" } >= 2)
-                assertTrue(requests.count { it == "/Shows/show/Episodes" } == if (fromSeries) { 1 } else { 0 })
+                assertTrue(requests.count { it == "/Shows/show/Episodes" } == if (fromSeries) { 2 } else { 1 })
+                assertTrue(requests.none { it.startsWith("/Videos/fourth/") || it == "/Items/fourth/PlaybackInfo" })
                 assertTrue(requests.none { it.startsWith("/Sessions/") })
             } finally {
                 screen.runOnIdle {
@@ -322,8 +405,9 @@ class StreamRecoveryTest {
         val shell = InstrumentationRegistry.getInstrumentation().uiAutomation
         val input = shell.executeShellCommand("cat /sdcard/Download/WaveFlow-fixture.mp4")
         val bytes = ParcelFileDescriptor.AutoCloseInputStream(input).use { it.readBytes() }
-        val boundary = 2 * 1024 * 1024
-        assertTrue(bytes.size > boundary)
+        val boundary = bytes.size / 2
+        assertTrue(boundary > 2 * 1024 * 1024)
+        val drop = CountDownLatch(1)
         val unavailable = AtomicBoolean(true)
         val rejectAll = AtomicBoolean(false)
         val changed = AtomicBoolean(false)
@@ -335,10 +419,11 @@ class StreamRecoveryTest {
                     val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
                     val start = range.substringAfter('=').substringBefore('-').toInt()
                     if (rejectAll.get() || (start >= boundary && unavailable.get())) {
+                        drop.await(8, TimeUnit.SECONDS)
                         rejected.set(true)
                         return MockResponse().setResponseCode(503)
                     }
-                    val end = minOf(bytes.lastIndex, range.substringAfter('-').toInt())
+                    val end = minOf(if (unavailable.get()) { boundary - 1 } else { bytes.lastIndex }, range.substringAfter('-').toInt())
                     return MockResponse().setResponseCode(206)
                         .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
                         .setHeader("Content-Type", "video/mp4")
@@ -357,9 +442,13 @@ class StreamRecoveryTest {
             screen.onNodeWithTag("movie-play").performScrollTo().performClick()
             val time = screen.onNodeWithContentDescription(app.getString(R.string.player_time))
             screen.waitUntil(12000) { time.isDisplayed() }
-            time.performSemanticsAction(SemanticsActions.SetProgress) { it(12f) }
-            screen.waitUntil(6000) { time.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= 13f }
-            time.performSemanticsAction(SemanticsActions.SetProgress) { it(48f) }
+            try {
+                time.performSemanticsAction(SemanticsActions.SetProgress) { it(12f) }
+                screen.waitUntil(6000) { time.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current >= 13f }
+                time.performSemanticsAction(SemanticsActions.SetProgress) { it(48f) }
+            } finally {
+                drop.countDown()
+            }
             val retry = screen.onNodeWithText(app.getString(R.string.retry))
             screen.waitUntil(15000) { retry.isDisplayed() }
             assertTrue(rejected.get())

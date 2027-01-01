@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.scale
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
@@ -79,7 +80,7 @@ internal fun MovieScreen(
     val version = versions.find { it.id == selected }
         ?: versions.firstOrNull { source.localVersion(it) != null }
         ?: versions.firstOrNull { it.resumeAt > 0 }
-        ?: versions.firstOrNull()
+        ?: source.preferredOriginal(versions)
     val copy = version?.let(source::localVersion)
     val state = remember(entry, version, copy, source.playbackRevision) {
         version?.let { source.movieState(entry, it, copy) }
@@ -217,7 +218,9 @@ internal fun MovieScreen(
                     }.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(option.title, color = if (active) { Orange } else { Color.White }, fontSize = WaveStyle.body)
-                            val description = listOfNotNull(facts?.video, facts?.audio?.firstOrNull()?.description(),
+                            val description = listOfNotNull(facts?.resolution, facts?.videoCodec, facts?.dynamicRange,
+                                facts?.videoBitrate?.takeIf { it > 0 }?.let { "%.1f Mbps".format(it / 1_000_000.0) },
+                                facts?.audio?.firstOrNull()?.description(),
                                 (option.bytes ?: facts?.bytes)?.let { Formatter.formatFileSize(context, it) })
                                 .filter(String::isNotBlank).joinToString(" · ")
                             if (description.isNotBlank()) {
@@ -286,7 +289,7 @@ internal fun artworkTone(image: ImageBitmap?): State<Color> {
             Color(10 + red / 4, 11 + green / 4, 15 + blue / 4)
         }
     }
-    return animateColorAsState(sampled, label = "movie-tone")
+    return animateColorAsState(sampled, animationSpec = tween(220), label = "movie-tone")
 }
 
 /** 切源只打开对应版本页，不直接耗费流量播放；离线时仍可从本机入口播放。 */

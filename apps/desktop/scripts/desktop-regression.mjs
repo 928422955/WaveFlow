@@ -52,6 +52,10 @@ const p0=[
 ]
 const p1=[
   ...smokeP1,
+  ['alignment',{WAVEFLOW_ALIGN:'1'}],
+  ['alignment-stream',{WAVEFLOW_ALIGN:'stream'}],
+  ['cinema-tools',{WAVEFLOW_CINEMA_TOOLS:'1'}],
+  ['poster-stream',{WAVEFLOW_POSTER_STREAM:'1'}],
   ['large-home',{WAVEFLOW_LOCAL_FIRST:'large'}],
   ['cold-home',{WAVEFLOW_LOCAL_FIRST:'cold'}],
   ['audio-editions',{WAVEFLOW_AUDIO_EDITIONS:'1'}],
@@ -152,6 +156,7 @@ async function selectCases(mode,args) {
   if (mode==='--only') {
     const cases=new Map([...p0,...p1,...batches.get('--performance')])
     cases.set('buffer',{WAVEFLOW_BUFFER_TEST:'1'})
+    cases.set('desktop-instance',{WAVEFLOW_TEST_INSTANCE:String(process.pid)})
     cases.set('startup',{WAVEFLOW_BUFFER_TEST:'startup'})
     const builtPlayer={
       WAVEFLOW_BENCH_BUILT:'1',WAVEFLOW_BENCH_SERIES:'startup',

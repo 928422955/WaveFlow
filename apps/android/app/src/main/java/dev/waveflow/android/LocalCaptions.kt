@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import android.content.Context
 import android.net.Uri
+import androidx.core.content.edit
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +22,7 @@ internal fun captionFormat(bytes: ByteArray): String? {
         return null
     }
     val text = bytes.decodeToString().trimStart('\uFEFF', ' ', '\n', '\r', '\t')
-    if (text.startsWith('<') || '\u0000' in text) {
+    if (text.startsWith('<') || '\u0000' in text || '\uFFFD' in text) {
         return null
     }
     val format = when {
@@ -34,6 +35,7 @@ internal fun captionFormat(bytes: ByteArray): String? {
 }
 
 internal class LocalCaptions(context: Context) {
+    private val saved = context.getSharedPreferences("downloaded_captions", Context.MODE_PRIVATE)
     private val root = File(context.filesDir, "captions")
     private val downloads = File(context.filesDir, "downloads")
 
@@ -73,6 +75,16 @@ internal class LocalCaptions(context: Context) {
     /** 只加载当前片子的有效文本，不扫描外部文档或相邻影片。 */
     fun files(uri: Uri): List<File> = tracks(folder(uri))
 
+    fun missing(id: String, files: List<File>): Boolean =
+        saved.getStringSet(id, null).orEmpty().any { name -> files.none { it.name == name } }
+
+    @Synchronized
+    private fun record(id: String, file: File) {
+        val prefix = file.name.substringBefore('.') + "."
+        val names = saved.getStringSet(id, null).orEmpty().filterNot { it.startsWith(prefix) }.toSet()
+        saved.edit { putStringSet(id, names + file.name) }
+    }
+
     /** 移除导入条目时只删除本应用保存的字幕。 */
     fun removeImported(uri: Uri) {
         remove(folder(uri).name)
@@ -86,6 +98,7 @@ internal class LocalCaptions(context: Context) {
 
     /** 取消下载只清理随片字幕，不删除用户手选的外挂；移除副本才清空整个目录。 */
     fun remove(id: String, keepSelection: Boolean = false) {
+        saved.edit { remove(id) }
         val folder = File(root, id)
         for (file in folder.listFiles().orEmpty()) {
             if (file.isFile && (!keepSelection || trackFile.matches(file.name) && !file.name.startsWith("9.online."))) {
@@ -164,6 +177,7 @@ internal class LocalCaptions(context: Context) {
                 part.writeBytes(bytes)
                 client.checkNetwork()
                 if (part.renameTo(file)) {
+                    record(id, file)
                     val prefix = file.name.substringBefore('.') + "."
                     for (old in existing) {
                         if (old != file && old.name.startsWith(prefix)) {

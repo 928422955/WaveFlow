@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import android.icu.text.Transliterator
 import android.util.LruCache
+import java.text.Normalizer
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -34,18 +35,40 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private val aliases = LruCache<String, String>(8192)
+private val readings = LruCache<String, String>(8192)
 private val latin = ThreadLocal.withInitial { Transliterator.getInstance("Han-Latin; Latin-ASCII; Lower") }
 
 private val separator = Regex("[^a-z0-9]+")
+private val chinese = Regex("[\u3400-\u9fff]+")
 private val alternateReading = Regex("[地重行长長乐樂]")
+private val queryBoundary = Regex(
+    """[\s\p{Z}.,、·:;/_\-()\[\]《》]+|(?<=[一-鿿])(?=[a-zA-Z0-9])|(?<=[a-zA-Z0-9])(?=[一-鿿])""",
+)
+
+/** 全半角统一后按片名分隔符和中英文交界拆词，不把纯中文拆成单字。 */
+internal fun searchWords(query: String): List<String> {
+    val normalized = Normalizer.normalize(query.trim(), Normalizer.Form.NFKC)
+    if (normalized.isEmpty()) {
+        return emptyList()
+    }
+    return normalized.split(queryBoundary).filter(String::isNotBlank).distinctBy { it.lowercase() }
+        .ifEmpty { listOf(normalized) }
+}
+
+/** 仅转写连续中文，保留词组读音。同一片名的不同集号、年份、演员和类型可复用读音。 */
+private fun transliterate(text: String): String = chinese.replace(text) { match ->
+    val phrase = match.value
+    val value = readings.get(phrase) ?: requireNotNull(latin.get()).transliterate(phrase).also {
+        if (phrase.length <= 64) { readings.put(phrase, it) }
+    }
+    " $value "
+}.lowercase()
 
 /** 保留系统读音，同时补充常见另一种读法；不枚举多音字的所有组合。 */
 private fun aliasesFor(text: String): String {
-    val converter = requireNotNull(latin.get())
-    val readings = mutableListOf(converter.transliterate(text))
+    val variants = mutableListOf(transliterate(text))
     if (alternateReading.containsMatchIn(text)) {
-        readings.add(converter.transliterate(alternateReading.replace(text) { match ->
+        variants.add(transliterate(alternateReading.replace(text) { match ->
             when (match.value) {
                 "地" -> " di "
                 "重" -> " chong "
@@ -55,25 +78,24 @@ private fun aliasesFor(text: String): String {
             }
         }))
     }
-    return readings.joinToString(" ") { reading ->
+    return variants.joinToString(" ") { reading ->
         val parts = reading.split(separator).filter(String::isNotEmpty)
         parts.joinToString("") + " " + parts.joinToString("") { it.take(1) }
     }
 }
 
-/** 在工作线程按需转写中文，缓存全拼及首字母，不保存用户查询。 */
-internal fun matchesWords(text: String, words: List<String>): Boolean = words.all { word ->
-    when {
-        text.contains(word, ignoreCase = true) -> true
-        word.any { !it.isLetterOrDigit() || it.code > 127 } || text.none { it.code in 0x3400..0x9fff } -> false
-        else -> {
-            val alias = aliases.get(text) ?: run {
-                val value = aliasesFor(text)
-                aliases.put(text, value)
-                value
-            }
-            alias.contains(word, ignoreCase = true)
-        }
+/** 建索引和演员匹配共用读音，纯外文条目不调用 ICU。 */
+internal fun searchReadings(text: String): String {
+    if (text.none { it.code in 0x3400..0x9fff }) { return "" }
+    return aliasesFor(text)
+}
+
+/** 对已命中的影片提取符合全部关键词的演员，不再逐片计算拼音。 */
+internal fun matchesWords(text: String, words: List<String>): Boolean {
+    val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
+    return words.all { word ->
+        normalized.contains(word, ignoreCase = true) ||
+            (word.all { it.isLetterOrDigit() && it.code <= 127 } && searchReadings(normalized).contains(word, ignoreCase = true))
     }
 }
 

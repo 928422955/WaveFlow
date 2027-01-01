@@ -12,6 +12,7 @@ import type { usePlaybackCommands } from './usePlaybackCommands'
 import { playbackRequest } from '../services/playback'
 import type { PlaybackCarry, PlaybackCallbacks } from '../model/session'
 import { nearEnd, snapshotInterval } from '../model/polling'
+import { mergeSnapshot } from '../model/snapshot'
 
 /** 启动媒体并串行轮询，忽略已关闭或被替换的会话。 */
 export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof usePlaybackCommands>,
@@ -58,7 +59,8 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
       const qualityDue=ready.value && automaticQuality.value && !panel.value && performance.now()>=runtime.nextQualitySample
       const details=(panel.value==='stats' && diagnosticsDue()) || qualityDue
       const targetReady=ready.value && !resumeAt.value && !waiting?playbackId.value:undefined
-      const snap=await playbackRequest('snapshot',{opening:!ready.value,details,targetReady,displayInfo:details && panel.value==='stats',syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && runtime.reportSeek})
+      const reply=await playbackRequest('snapshot',{opening:!ready.value,details,targetReady,displayInfo:details && panel.value==='stats',syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && runtime.reportSeek,baseRevision:state.value?.revision})
+      const snap=mergeSnapshot(state.value,reply)
       if (revision!==runtime.generation || runtime.closing) {
         return
       }
@@ -228,6 +230,10 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
             return
           }
         }
+        await commands.files.restore()
+        if (revision!==runtime.generation || runtime.closing) {
+          return
+        }
         const intent=initialIntent
         initialIntent=undefined
         const carry=runtime.switching
@@ -328,7 +334,7 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     const revision=++runtime.generation
     resetDrag(retry)
     resetDiagnostics()
-    commands.resetCommands()
+    commands.resetCommands(!!carry?.qualityId || retry)
     const versionKey=playbackKey('version',props.item.id,props.item.key)
     const explicitPlaylist=props.item.key.toLowerCase().endsWith('.mpls')
     const preferred=requested??props.item.version??(explicitPlaylist?null:localStorage.getItem(versionKey))
@@ -363,7 +369,9 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     serverSubs.value=[]
     mountedSubs.value={}
     externalSubs.clear()
-    aspect.value='fit'
+    if (!carry?.qualityId && !retry) {
+      aspect.value='fit'
+    }
     adjustmentFailed.value=false
     if (!carry?.picture) {
       panel.value=undefined
@@ -388,7 +396,8 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         disableDeinterlace:localStorage.getItem('autoDeinterlace')==='off'
       }
       const beforePlayMs=Math.round(performance.now()-started)
-      const [sessionId,choices,transcoding,isDisc]=await playbackRequest('play',{id:props.item.id,key:props.item.key,version:preferred,hold:true,preparedFor,qualityFrom,bufferMib,viewMs,beforePlayMs,presentation})
+      const sharpen=Math.round(Math.max(0,Math.min(100,Number(localStorage.getItem('sharpen'))||0)))
+      const [sessionId,choices,transcoding,isDisc]=await playbackRequest('play',{id:props.item.id,key:props.item.key,version:preferred,hold:true,preparedFor,qualityFrom,bufferMib,viewMs,beforePlayMs,presentation,sharpen})
       if (revision===runtime.generation) {
         startupDeadline=performance.now()+2000
         disc=isDisc
@@ -406,9 +415,12 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
           qualityStatus.value='ready'
         }
         playbackId.value=sessionId
+        if (aspect.value!=='fit') {
+          await adjust('aspect',aspect.value)
+        }
         for (const key of adjustments) {
           const saved=Number(localStorage.getItem(key))
-          if (localStorage.getItem(key)!==null && Number.isInteger(saved) && Math.abs(saved)<=100 && revision===runtime.generation) {
+          if ((localStorage.getItem(key)!==null || model.colors.value[key]!==0) && Number.isInteger(saved) && Math.abs(saved)<=100 && revision===runtime.generation) {
             await submitControl(key,saved)
           }
         }

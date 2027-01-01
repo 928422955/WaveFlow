@@ -1,0 +1,20 @@
+export default {
+  tone:"HDR tone mapping",
+  picture:"Picture preset",
+  cinema:"Cinema",
+  natural:"Original",
+  vivid:"Vivid",
+  custom:"Custom",
+  detect:"Detect black bars",
+  noBars:"No consistent black bars",
+  save:"Save for this video",
+  series:"Save for this series",
+  forget:"Forget video preset",
+  forgetSeries:"Forget series preset",
+  discover:"Find local servers",
+  none:"No media servers found",
+  shared:"Use Windows network credentials",
+  pause:"Pause to align subtitles",
+  saved:"Saved",
+  later:"Choose recommended version"
+} as const

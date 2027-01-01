@@ -3,6 +3,8 @@ param(
     [ValidateSet('emulator-5572', 'emulator-5574')]
     [string]$Device,
     [switch]$RecoveryOnly,
+    [switch]$OfflineOnly,
+    [switch]$SeasonOnly,
     [switch]$MeteredOnly
 )
 
@@ -72,6 +74,36 @@ function Test-ProcessRecovery {
     Invoke-Suite 'RecoveryTest#recoverSyncedFileOnly' 1 @()
 }
 
+<# 已保存登录的账号在强停后由新进程自动续传；主机只负责等待残片就绪后强停。 #>
+function Test-SavedRecovery {
+    $key = [Guid]::NewGuid().ToString('N')
+    $adbPath = (Get-Command adb).Source
+    $process = Start-Process -FilePath $adbPath -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-s', $Device, 'shell', 'am', 'instrument', '-w', '-e', 'savedRecovery', $key,
+        '-e', 'class', 'dev.waveflow.android.SavedRecoveryTest#interruptSaved', $runner
+    )
+    $ready = $false
+    try {
+        for ($attempt = 0; $attempt -lt 45; $attempt++) {
+            Start-Sleep -Milliseconds 500
+            $files = Invoke-Device run-as $package ls cache
+            if ($files -contains "saved-$key") {
+                $ready = $true
+                break
+            }
+        }
+    } finally {
+        Invoke-Device am force-stop $package
+        if (!$process.WaitForExit(10000)) {
+            $process.Kill()
+        }
+    }
+    if (!$ready) {
+        throw 'The saved-account transfer did not reach the interruption point.'
+    }
+    Invoke-Suite 'SavedRecoveryTest#resumeSaved' 1 @('-e','savedRecovery',$key)
+}
+
 <# 只临时调整专用模拟器的默认 Wi-Fi，测试进程被中止时由宿主机兜底恢复。 #>
 function Test-MeteredWifi {
     $before = @(Invoke-Device cmd netpolicy list wifi-networks)
@@ -79,7 +111,12 @@ function Test-MeteredWifi {
         throw 'Requires the default AndroidWifi network without a metering override.'
     }
     try {
-        Invoke-Suite 'RecoveryTest#pauseMeteredWifi' 1 @('-e','meteredWifi','true')
+        $flags = @('-e','meteredWifi','true')
+        Invoke-Suite 'RecoveryTest#pauseMeteredWifi' 1 $flags
+        Invoke-Suite 'SavedRecoveryTest#savedAccountResumesOnFreeWifi' 1 $flags
+        Invoke-Suite 'SavedRecoveryTest#backgroundWifiWaitsForForeground' 1 $flags
+        Invoke-Suite 'SavedRecoveryTest#manualPauseStaysPaused' 1 $flags
+        Invoke-Suite 'SavedRecoveryTest#resumeAcrossSavedServers' 1 $flags
     } finally {
         if ((Invoke-Device cmd netpolicy list wifi-networks) -contains 'AndroidWifi;true') {
             Invoke-Device cmd netpolicy set metered-network AndroidWifi undefined
@@ -91,36 +128,66 @@ function Test-MeteredWifi {
     }
 }
 
+if ($SeasonOnly -and ($RecoveryOnly -or $MeteredOnly -or $OfflineOnly)) {
+    throw 'Use -SeasonOnly by itself.'
+}
+Invoke-Suite 'JourneyEnvironmentTest#isolatedBeforeLaunch' 1 @('-e','isolated','true')
+if (!$RecoveryOnly -or $MeteredOnly) {
+    $permissions = Invoke-Device dumpsys package $package
+    foreach ($permission in @('ACCESS_LOCAL_NETWORK', 'POST_NOTIFICATIONS')) {
+        if (!($permissions -match "android\.permission\.${permission}: granted=true")) {
+            throw "Grant $permission to $package on $Device before running the download journey (see apps/android/README.md)."
+        }
+    }
+}
 if ($MeteredOnly) {
     Test-MeteredWifi
     return
 }
-Test-ProcessRecovery
+if (!$SeasonOnly) {
+    Test-ProcessRecovery
+    Test-SavedRecovery
+}
 if ($RecoveryOnly) {
     return
 }
 Invoke-Device test -s /sdcard/Download/WaveFlow-fixture.mp4
-Test-MeteredWifi
 $failure = $null
 $restoreFailures = @()
 try {
-    Invoke-Suite 'PreviewUpdateTest' 4 @()
-    Invoke-Suite 'ProviderTest' 4 @()
-    Invoke-Suite 'WatchSyncTest' 3 @('-e','isolated','true','-e','reconnect','true')
-    Invoke-Suite 'LibraryPlaybackTest' 6 @()
-    Invoke-Suite 'PlaybackEndTest' 2 @('-e','isolated','true')
-    Invoke-Suite 'PlaybackSessionTest' 1 @('-e','isolated','true')
-    Invoke-Suite 'PlayerLayoutTest#gestureShortcuts' 1 @('-e','isolated','true')
-    Invoke-Suite 'PlayerLayoutTest#rateMenu' 1 @('-e','isolated','true')
-    Invoke-Suite 'HomeCacheTest' 3 @()
-    Invoke-Suite 'SubtitleSearchTest' 8 @('-e','fixture','true')
-    Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
-    Invoke-Suite 'StreamRecoveryTest' 5 @('-e','fixture','true','-e','isolated','true')
-    adb -s $Device shell test -s /sdcard/Download/WaveFlow-Letterbox.mkv
-    if ($LASTEXITCODE -eq 0) {
-        Invoke-Suite 'PlayerLayoutTest#playbackTools' 1 @('-e','isolated','true')
+    if (!$SeasonOnly) {
+        Test-MeteredWifi
     }
-    Invoke-Suite 'FnDownloadTest' 2 @('-e','fixture','true','-e','screenOff','true','-e','dropWifi','true','-e','keepSeason','true')
+    if (!$OfflineOnly -and !$SeasonOnly) {
+        Invoke-Suite 'PreviewUpdateTest' 4 @()
+        Invoke-Suite 'ProviderTest' 5 @('-e','isolated','true')
+    }
+    if (!$SeasonOnly) {
+        Invoke-Suite 'WatchSyncTest' 3 @('-e','isolated','true','-e','reconnect','true')
+    }
+    if ($OfflineOnly -or $SeasonOnly) {
+        Invoke-Suite 'PlaybackEndTest#damagedNextEpisode' 1 @('-e','isolated','true')
+    } else {
+        Invoke-Suite 'LibraryPlaybackTest' 8 @()
+        Invoke-Suite 'LibraryStateTest#playbackQuality' 1 @('-e','isolated','true')
+        Invoke-Suite 'PlaybackEndTest' 2 @('-e','isolated','true')
+        Invoke-Suite 'PlaybackSessionTest' 1 @('-e','isolated','true')
+        Invoke-Suite 'PlayerLayoutTest#gestureShortcuts' 1 @('-e','isolated','true')
+        Invoke-Suite 'PlayerLayoutTest#rateMenu' 1 @('-e','isolated','true')
+        Invoke-Suite 'HomeCacheTest' 4 @()
+        Invoke-Suite 'SubtitleSearchTest' 8 @('-e','fixture','true')
+        Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
+        Invoke-Suite 'StreamRecoveryTest' 6 @('-e','fixture','true','-e','isolated','true')
+        Invoke-Suite 'PosterMotionTest' 1 @('-e','isolated','true')
+        foreach ($case in 'rangeReadsRemainOnDevice','indexProbeResumesAtRequestedByte','stalledProbeDoesNotBlockIndex','abandonedReaderDoesNotBlockSeek','interruptedRangeAndFalseEnd','failedSeekAndResume','onlineQualityMenu') {
+            Invoke-Suite "PlaybackPerformanceTest#$case" 1 @('-e','isolated','true')
+        }
+        adb -s $Device shell test -s /sdcard/Download/WaveFlow-Letterbox.mkv
+        if ($LASTEXITCODE -eq 0) {
+            Invoke-Suite 'PlayerLayoutTest#playbackTools' 1 @('-e','isolated','true')
+        }
+    }
+    Invoke-Suite 'FnDownloadTest' 3 @('-e','fixture','true','-e','screenOff','true','-e','dropWifi','true','-e','keepSeason','true')
     Invoke-Device am force-stop $package
     Invoke-Device cmd connectivity airplane-mode enable
     Invoke-Device svc wifi disable

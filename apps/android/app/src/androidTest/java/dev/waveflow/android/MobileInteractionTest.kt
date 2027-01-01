@@ -1,6 +1,13 @@
 package dev.waveflow.android
 
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.FrameMetrics
 import android.view.KeyEvent
+import android.view.Window
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
@@ -21,6 +28,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -48,7 +56,54 @@ class MobileInteractionTest {
         createAndroidComposeRule<MainActivity>()
     }
 
-    /** 设备限制后台启动时，由调试命令显式打开开发包的主界面。 */
+    private fun measureEntry(window: Window, page: String, click: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 31) {
+            click()
+            return
+        }
+        val frames = mutableListOf<Long>()
+        val phases = listOf(FrameMetrics.UNKNOWN_DELAY_DURATION, FrameMetrics.INPUT_HANDLING_DURATION,
+            FrameMetrics.ANIMATION_DURATION, FrameMetrics.LAYOUT_MEASURE_DURATION, FrameMetrics.DRAW_DURATION,
+            FrameMetrics.SYNC_DURATION, FrameMetrics.COMMAND_ISSUE_DURATION, FrameMetrics.GPU_DURATION)
+        val samples = mutableListOf<Pair<Int, FrameMetrics>>()
+        var missed = 0
+        var lost = 0
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+            val total = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+            val deadline = metrics.getMetric(FrameMetrics.DEADLINE)
+            if (total > 0 && deadline > 0) {
+                lost += dropped
+                frames.add(total)
+                if (total > deadline) {
+                    missed++
+                    if (samples.size < 18) {
+                        samples.add(frames.size to FrameMetrics(metrics))
+                    }
+                }
+            }
+        }
+        screen.runOnUiThread { window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper())) }
+        try {
+            click()
+            val end = SystemClock.elapsedRealtime() + 850
+            screen.waitUntil(5000) { SystemClock.elapsedRealtime() >= end }
+        } finally {
+            screen.runOnUiThread {
+                window.removeOnFrameMetricsAvailableListener(listener)
+                val ordered = frames.sorted()
+                val tail = ordered.getOrNull((ordered.size * 95 + 99) / 100 - 1)?.div(1_000_000.0)
+                val slow = samples.map { (index, metrics) ->
+                    val costs = phases.joinToString("/") { (metrics.getMetric(it) / 1_000_000).toString() }
+                    "$index:${metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1_000_000}=$costs"
+                }
+                val result = "$page frames=${frames.size} missed=$missed p95Ms=$tail lost=$lost slowMs=$slow"
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                    putString("playbackMetrics", result)
+                })
+            }
+        }
+    }
+
     private fun activity(): MainActivity {
         val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
         screen.waitUntil(15_000) {
@@ -68,8 +123,10 @@ class MobileInteractionTest {
             app.source.catalog.section("Movie").isNotEmpty() && app.source.catalog.feeds.none { it.loading }
         }
         val first = app.source.catalog.section("Movie").first()
-        screen.onNode(hasText(first.entry.name) and hasClickAction() and !hasTestTag("home-feature"))
-            .performSemanticsAction(SemanticsActions.OnClick)
+        measureEntry(activity().window, "movie") {
+            screen.onNode(hasText(first.entry.name) and hasClickAction() and !hasTestTag("home-feature"))
+                .performSemanticsAction(SemanticsActions.OnClick)
+        }
         screen.waitUntil(15_000) { app.source.editions?.video?.key == first.entry.key && !app.source.loading }
         screen.waitUntil(12_000) {
             screen.onAllNodesWithTag("movie-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
@@ -146,7 +203,9 @@ class MobileInteractionTest {
         }
         screen.onNodeWithText(app.getString(R.string.my_servers)).assertDoesNotExist()
         val show = app.source.catalog.section("Series").first()
-        screen.onNode(hasText(show.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        measureEntry(activity.window, "series") {
+            screen.onNode(hasText(show.entry.name) and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        }
         screen.waitUntil(15_000) {
             app.source.folder?.show?.key == show.entry.key &&
                 screen.onAllNodesWithTag("series-art", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
@@ -261,7 +320,16 @@ class MobileInteractionTest {
                 }
                 app.source.downloads.isNotEmpty() -> screen.onNodeWithText(queue).assertIsDisplayed()
                 app.videos.none(Video::downloaded) -> screen.onNodeWithText(app.getString(R.string.no_downloads)).assertIsDisplayed()
-                else -> screen.onNodeWithText(app.getString(R.string.downloaded)).assertIsDisplayed()
+                else -> {
+                    screen.onNodeWithText(app.getString(R.string.downloaded)).assertIsDisplayed()
+                    if (!app.source.running && !app.source.restoring && !app.source.removing && !app.source.fetchingCaptions) {
+                        screen.onNodeWithText(app.getString(R.string.check_copies)).performSemanticsAction(SemanticsActions.OnClick)
+                        screen.waitUntil(8000) {
+                            screen.onAllNodesWithText(app.getString(R.string.checking_copies)).fetchSemanticsNodes().isEmpty()
+                        }
+                        screen.onNodeWithText(app.getString(R.string.downloaded)).assertIsDisplayed()
+                    }
+                }
             }
             screen.onNodeWithContentDescription(back).performSemanticsAction(SemanticsActions.OnClick)
             screen.onNodeWithText(storage).assertIsDisplayed()

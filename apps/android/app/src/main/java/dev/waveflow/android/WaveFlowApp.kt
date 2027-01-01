@@ -3,6 +3,7 @@ package dev.waveflow.android
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,6 +24,8 @@ class WaveFlowApp : Application(), Configuration.Provider {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var screens = 0
+    private var startedScreens = 0
+    internal val foreground get() = startedScreens > 0
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val network by lazy { mutableStateOf(connectivity.activeNetwork) }
     internal val defaultNetwork get() = network.value
@@ -32,9 +35,23 @@ class WaveFlowApp : Application(), Configuration.Provider {
         /** 默认网络回调按顺序交付，不在切换中同步回查可能仍指向上一条网络的系统快照。 */
         override fun onAvailable(available: Network) {
             scope.launch {
-                if (visible && network.value != available) {
+                if (network.value != available) {
                     network.value = available
-                    source.refreshHome(true)
+                    if (visible) {
+                        source.refreshHome(true)
+                    }
+                }
+                if (foreground) {
+                    source.resumePending()
+                }
+            }
+        }
+
+        /** 同一 Wi-Fi 从计费恢复为不计费时，继续等待中的已保存账号任务。 */
+        override fun onCapabilitiesChanged(current: Network, capabilities: NetworkCapabilities) {
+            scope.launch {
+                if (foreground && network.value == current && capabilities.allowsDownload()) {
+                    source.resumePending()
                 }
             }
         }
@@ -42,7 +59,7 @@ class WaveFlowApp : Application(), Configuration.Provider {
         /** 立即撤销丢失的默认网络，忽略已被新连接替代的旧回调。 */
         override fun onLost(lost: Network) {
             scope.launch {
-                if (visible && network.value == lost) {
+                if (network.value == lost) {
                     network.value = null
                     source.suspendNetwork()
                 }
@@ -65,6 +82,17 @@ class WaveFlowApp : Application(), Configuration.Provider {
             connectivity.registerDefaultNetworkCallback(monitor)
             source.refreshHome()
         }
+    }
+
+    internal fun screenStarted() {
+        startedScreens++
+        if (startedScreens == 1) {
+            source.resumePending()
+        }
+    }
+
+    internal fun screenStopped() {
+        startedScreens--
     }
 
     /** 最后一个页面退出时，正在执行的系统任务仍可使用当前内存会话。 */

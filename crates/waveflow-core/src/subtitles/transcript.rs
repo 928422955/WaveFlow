@@ -5,9 +5,9 @@ use std::{fs::File, io::Read, path::Path, sync::LazyLock};
 
 #[derive(Debug, Serialize)]
 pub struct Cue {
-    start: f64,
-    end: f64,
-    text: String,
+    pub(super) start: f64,
+    pub(super) end: f64,
+    pub(super) text: String,
 }
 
 /// 按毫秒解析时间轴；不把样式、矢量绘图和无效时间段显示为台词。

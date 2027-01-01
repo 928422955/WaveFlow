@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { forgetArt } from '@/features/library/model/customArt'
+import { useLists } from '@/features/library/stores/listStore'
 import { isMediaServer, type Source, type Item } from '@/shared/media/domain'
 import { forgetSource } from '@/shared/media/history'
 import type { DesktopWorkspace } from './useDesktopWorkspace'
@@ -16,6 +17,7 @@ export function useSourceManagement(workspace:DesktopWorkspace,actions:Pick<Retu
     localPage,menu,metadataError,progressCursors,progressGate,pushPage,invalidate,travel
   }=workspace
   const {refreshShelf,browse}=actions
+  const lists=useLists()
 
   /** 语言选择层挂在窗口根节点；切入子菜单时不关闭来源面板。 */
   function leaveSourceMenu(event:FocusEvent) {
@@ -137,6 +139,7 @@ export function useSourceManagement(workspace:DesktopWorkspace,actions:Pick<Retu
       offline.value.delete(id)
       expired.value.delete(id)
       forgetSource(id)
+      lists.reconcile(sources.value.map(entry=>entry.id),saved.value)
       updates.forget(id)
       forgetArt(id)
       saved.value=saved.value.filter(entry=>entry.id!==id)

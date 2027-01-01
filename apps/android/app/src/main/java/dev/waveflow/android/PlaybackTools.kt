@@ -7,7 +7,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,12 +42,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import uniffi.waveflow_mobile.Original
+import uniffi.waveflow_mobile.StreamQuality
 
 internal data class QueueEntry(
     val label: String,
     val active: Boolean,
     val local: Boolean,
     val number: Int?,
+    val preview: EpisodePreview? = null,
     val play: () -> Unit,
 )
 
@@ -80,7 +82,7 @@ internal class SleepTimer {
 
 /** 面板可见时才刷新倒计时，调整选项不会影响播放器时钟。 */
 @Composable
-private fun SleepOptions(sleep: SleepTimer) {
+internal fun SleepOptions(sleep: SleepTimer) {
     val deadline = sleep.until
     var remaining by remember(deadline) { mutableIntStateOf(sleep.remaining()) }
     val vibration = LocalHapticFeedback.current
@@ -90,19 +92,17 @@ private fun SleepOptions(sleep: SleepTimer) {
             remaining = sleep.remaining()
         }
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(R.string.sleep_timer), Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
-        if (remaining > 0) {
+    if (remaining > 0) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                clock(remaining), Modifier.testTag("sleep-remaining").padding(end = 6.dp),
+                clock(remaining), Modifier.weight(1f).testTag("sleep-remaining").padding(end = 6.dp),
                 color = Orange, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             )
             TextButton(
                 onClick = sleep::extend,
-                modifier = Modifier.height(40.dp).clip(CircleShape)
-                    .background(Orange.copy(alpha = 0.12f))
-                    .border(1.dp, Orange.copy(alpha = 0.24f), CircleShape),
-                contentPadding = PaddingValues(horizontal = 14.dp),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.height(40.dp).background(Orange.copy(alpha = 0.12f), RoundedCornerShape(8.dp)),
+                contentPadding = PaddingValues(horizontal = 10.dp),
             ) {
                 Text(stringResource(R.string.extend_timer), color = Orange, fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold)
@@ -119,13 +119,13 @@ private fun SleepOptions(sleep: SleepTimer) {
                         else -> stringResource(R.string.timer_minutes, minutes)
                     }
                     val active = sleep.minutes == minutes
-                    val shape = RoundedCornerShape(14.dp)
+                    val shape = RoundedCornerShape(8.dp)
                     val background by animateColorAsState(
-                        if (active) { Orange } else { Color.White.copy(alpha = 0.045f) },
+                        if (active) { Orange.copy(alpha = 0.12f) } else { Color.White.copy(alpha = 0.045f) },
                         label = "sleepBackground",
                     )
                     val border by animateColorAsState(
-                        if (active) { Orange } else { Color.White.copy(alpha = 0.07f) },
+                        if (active) { Orange.copy(alpha = 0.32f) } else { Color.White.copy(alpha = 0.07f) },
                         label = "sleepBorder",
                     )
                     Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
@@ -136,7 +136,7 @@ private fun SleepOptions(sleep: SleepTimer) {
                             sleep.set(minutes)
                         }
                         .padding(horizontal = 4.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
-                        Text(label, color = if (active) { Ink } else { Color.White }, fontSize = 14.sp,
+                        Text(label, color = if (active) { Orange } else { Color.White }, fontSize = 13.sp,
                             fontWeight = if (active) { FontWeight.SemiBold } else { FontWeight.Medium },
                             textAlign = TextAlign.Center, lineHeight = 18.sp)
                     }
@@ -149,7 +149,12 @@ private fun SleepOptions(sleep: SleepTimer) {
 /** 面板内切换章节、分集与工具，不叠加新窗口，关闭后回到原播放位置。 */
 @Composable
 internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: SleepTimer, modifier: Modifier,
-    close: () -> Unit, info: @Composable () -> Unit) {
+    close: () -> Unit, switchVersion: (suspend (Original) -> Unit)?,
+    switchStream: (suspend (StreamQuality?) -> Unit)? = null, profiles: List<StreamQuality>? = null,
+    profilesLoading: Boolean = false, profilesFailed: Boolean = false,
+    loadProfiles: (() -> Unit)? = null, retryProfiles: (() -> Unit)? = null,
+    switchScope: CoroutineScope? = null,
+    info: @Composable () -> Unit) {
     val chapters = player.chapters
     val options = remember(chapters, queue) {
         buildList {
@@ -160,16 +165,29 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
         }
     }
     var tab by remember(options) { mutableIntStateOf(options.first()) }
-    val tabOptions = options.map { label -> SheetTab(stringResource(label), "tools-$label") }
+    val tabOptions = options.map { label ->
+        val short = when (label) {
+            R.string.play_tools -> R.string.player_options_tab
+            R.string.media_info -> R.string.player_info_tab
+            else -> label
+        }
+        SheetTab(stringResource(short), "tools-$label")
+    }
+    val reserveSearch = maxOf(queue.size, chapters.size) >= DIRECTORY_SEARCH_THRESHOLD
+    val hasSearch = when (tab) {
+        R.string.play_queue -> queue.size >= DIRECTORY_SEARCH_THRESHOLD
+        R.string.chapter_list -> chapters.size >= DIRECTORY_SEARCH_THRESHOLD
+        else -> false
+    }
     val tabs = @Composable { buttons: Modifier ->
-        SheetTabRow(
+        PlayerTabs(
             options = tabOptions,
             selected = options.indexOf(tab).coerceAtLeast(0),
-            modifier = buttons,
+            modifier = if (reserveSearch && !hasSearch) { buttons.padding(end = 48.dp) } else { buttons },
             onSelect = { tab = options[it] },
         )
     }
-    Column(modifier.heightIn(max = 468.dp)) {
+    Column(modifier.testTag("playback-tools")) {
         if (tab != R.string.play_queue && tab != R.string.chapter_list) {
             tabs(Modifier.fillMaxWidth())
             HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
@@ -177,7 +195,7 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
         when (tab) {
             R.string.media_info -> info()
             R.string.play_queue -> key(tab) {
-                val rows = remember(queue) { queue.map { DirectoryItem(it.label, it.number, downloaded = it.local) } }
+                val rows = remember(queue) { queue.map { DirectoryItem(it.label, it.number, downloaded = it.local, preview = it.preview) } }
                 val active = remember(queue) { queue.indexOfFirst { it.active } }
                 PlaybackDirectory(rows, active, false, tabs) { index ->
                     val entry = queue[index]
@@ -201,17 +219,8 @@ internal fun PlaybackTools(player: LocalPlayer, queue: List<QueueEntry>, sleep: 
                     close()
                 }
             }
-            else -> LazyColumn(
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item {
-                    Adjustment(stringResource(R.string.audio_delay), "${player.audioDelay * 100} ms",
-                        player.audioDelay, -50..50, 1, change = player::adjustAudio)
-                    HorizontalDivider(Modifier.padding(top = 6.dp), color = Color.White.copy(alpha = 0.09f))
-                }
-                item { SleepOptions(sleep) }
-            }
+            else -> PlayerOptions(player, sleep, switchVersion, close, switchStream, profiles,
+                profilesLoading, profilesFailed, loadProfiles, retryProfiles, switchScope)
         }
     }
 }

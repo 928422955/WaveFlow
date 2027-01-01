@@ -1,4 +1,5 @@
 use super::{Segment, interval};
+use crate::local_audio::{RATE, decode, decoder};
 use crate::{
     Result,
     catalog::Catalog,
@@ -6,19 +7,10 @@ use crate::{
     sources::{Kind, local_path, media},
 };
 use rusqlite::params;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::{
     collections::{HashMap, HashSet},
-    env,
-    io::Read,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    path::Path,
 };
-
-const RATE: usize = 4000;
 const TICKS: usize = 10;
 const SECONDS: usize = 240;
 const MIN_MATCH: usize = 18 * TICKS;
@@ -116,88 +108,8 @@ fn common(left: &[u8], right: &[u8]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// 只从绝对 PATH 目录定位可选解码器，不在影片目录查找可执行文件。
-fn decoder() -> Option<PathBuf> {
-    let filename = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    env::split_paths(&env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(filename))
-        .find(|file| file.is_file())
-}
-
-/// 单线程读取本地容器的首条音轨，禁止网络和播放列表；切源、开始播放或超时立即终止。
 fn extract(binary: &Path, path: &Path, active: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let mut command = Command::new(binary);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let mut child = command
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-map",
-            "0:a:0",
-            "-t",
-            &SECONDS.to_string(),
-            "-ac",
-            "1",
-            "-ar",
-            &RATE.to_string(),
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let output = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        output
-            .take((SECONDS * RATE * 2 + 1) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        Some(bytes)
-    });
-    let started = Instant::now();
-    let success = loop {
-        if !active() || started.elapsed() > Duration::from_secs(20) {
-            break false;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(60)),
-            Err(_) => break false,
-        }
-    };
-    if !success {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let bytes = reader.join().ok()??;
-    if !success || bytes.len() > SECONDS * RATE * 2 {
-        return None;
-    }
-    let samples = bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
+    let samples = decode(binary, path, None, 0, SECONDS, active)?;
     Some(signature(&samples))
 }
 
@@ -315,6 +227,7 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::sources::Source;
+    use std::process::Command;
 
     /// 静音、固定提示声和整集相同的副本都不生成片头。
     #[test]

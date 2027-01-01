@@ -66,6 +66,13 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
                 .putInt("resume:$name", task.version.resumeAt)
                 .putBoolean("captions:$name", task.captions)
                 .putLong("expected:$name", task.version.bytes ?: -1)
+                .putBoolean("auto:$name", task.autoResume)
+                .putBoolean("repair:$name", task.repair)
+            if (task.account == null) {
+                editor.remove("account:$name")
+            } else {
+                editor.putString("account:$name", task.account)
+            }
             editor.putEpisode(name, task.episode)
             editor.putInfo(name, task.info)
         }
@@ -101,14 +108,18 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
                 name, item, title, original, received = bytes, total = total.takeIf { it > 0 } ?: original.bytes,
                 error = R.string.download_paused, episode = checkpoints.episode(name),
                 captions = checkpoints.getBoolean("captions:$name", true), info = checkpoints.info(name),
+                account = checkpoints.getString("account:$name", null),
+                autoResume = checkpoints.getBoolean("auto:$name", true),
+                repair = checkpoints.getBoolean("repair:$name", false),
             )
             if (library.hasCopy(file) && !part.exists()) {
                 clear(name)
                 continue
             }
+            val synced = checkpoints.getBoolean("synced:$name", false)
             val action = recoveryAction(
-                total, file.takeIf { it.isFile }?.length(), bytes.takeIf { part.isFile },
-                checkpoints.getBoolean("synced:$name", false), checkpoints.getString("etag:$name", null),
+                total, file.takeIf { it.isFile && (!task.repair || (synced && !part.exists())) }?.length(),
+                bytes.takeIf { part.isFile }, synced, checkpoints.getString("etag:$name", null),
             )
             when (action) {
                 RecoveryAction.PAUSE -> pending += task
@@ -139,6 +150,26 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         return task.copy(received = received, total = total, error = error)
     }
 
+    /** 用户主动暂停后清除自动续传标记，手动继续时重新启用。 */
+    fun disarm(ids: Set<String>) {
+        checkpoints.edit {
+            for (id in ids) {
+                if (checkpoints.contains("item:$id")) {
+                    putBoolean("auto:$id", false)
+                }
+            }
+        }
+    }
+
+    suspend fun arm(name: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        if (!checkpoints.contains("item:$name")) {
+            return@withContext
+        }
+        if (!checkpoints.edit().putBoolean("auto:$name", enabled).commit()) {
+            throw IOException()
+        }
+    }
+
     /** 取消仅删除对应的临时文件，不触碰同名正式副本。 */
     suspend fun discard(name: String) = withContext(Dispatchers.IO) {
         val part = File(directory, "$name.part")
@@ -159,7 +190,9 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
             remove("captions:$name")
             remove("synced:$name")
             remove("expected:$name")
-            for (field in listOf("item", "title", "version", "edition", "bytes", "etag", "order", "baseline", "resume", "chapters")) {
+            remove("repair:$name")
+            for (field in listOf("item", "title", "version", "edition", "bytes", "etag", "order", "baseline", "resume",
+                "chapters", "account", "auto")) {
                 remove("$field:$name")
             }
         }
@@ -226,12 +259,12 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         if (library.hasCopy(file)) {
             return@withContext file
         }
-        if (file.isFile && file.length() > 0L && checkpoints.getBoolean("synced:$name", false) &&
+        if (file.isFile && !part.exists() && file.length() > 0L && checkpoints.getBoolean("synced:$name", false) &&
             file.length() == checkpoints.getLong("bytes:$name", -1L)
         ) {
             return@withContext file
         }
-        if (file.exists() && !restart) {
+        if (file.exists() && !restart && !task.repair) {
             throw DownloadError(R.string.changed)
         }
         directory.mkdirs()
@@ -249,22 +282,25 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
         }
         try {
             transport.withDownload(network) { client ->
-                if (task.captions) {
+                if (!task.repair && task.captions) {
                     captions.fetch(name, source, client)
-                } else {
+                } else if (!task.repair) {
                     captions.remove(name, keepSelection = true)
                 }
                 client.read(request.build()) { response ->
                     if (response.code == 401 || response.code == 403) {
                         throw DownloadError(R.string.auth_failed)
                     }
-                    if (!response.isSuccessful && response.code != 416) {
-                        throw IOException()
+                    if (response.code == 404 || response.code == 410) {
+                        throw DownloadError(R.string.wrong_version)
                     }
-                    val body = response.body ?: throw IOException()
+                    if (!response.isSuccessful && response.code != 416) {
+                        throw DownloadError(R.string.download_failed)
+                    }
+                    val body = response.body ?: throw DownloadError(R.string.stream_unavailable)
                     val type = body.contentType()
                     if (response.isSuccessful && type?.type != "video" && type?.subtype != "octet-stream") {
-                        throw IOException()
+                        throw DownloadError(R.string.stream_unavailable)
                     }
                     val encoding = response.header("Content-Encoding")
                     val tag = response.header("ETag")
@@ -280,7 +316,7 @@ internal class OriginalDownload(context: WaveFlowApp, private val library: Video
                         checkpoint.totalBytes
                     } else {
                         if (response.code != 200 || length <= 0L || (encoding != null && !encoding.equals("identity", true))) {
-                            throw IOException()
+                            throw DownloadError(R.string.stream_unavailable)
                         }
                         val saved = checkpoints.edit().putLong("bytes:$name", length).putString("etag:$name", tag)
                             .remove("synced:$name").commit()

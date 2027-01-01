@@ -5,12 +5,14 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.border
 import androidx.compose.ui.draw.clip
-import androidx.activity.compose.BackHandler
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -49,6 +51,7 @@ import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -58,7 +61,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun GestureSheet(
     label: String, visible: Boolean = true, dismiss: () -> Unit, previous: (() -> Unit)? = null,
-    background: Color = Panel, dock: Modifier? = null, content: @Composable (hide: () -> Unit) -> Unit,
+    background: Color = Panel, panelWidth: Dp? = null, content: @Composable (hide: () -> Unit) -> Unit,
 ) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
@@ -79,7 +82,11 @@ internal fun GestureSheet(
         }.dropWhile { !it }.first { !it }
         onHidden()
     }
-    BackHandler(enabled = visible, onBack = previous ?: hide)
+    var progress by remember(visible) { mutableFloatStateOf(0f) }
+    val back = animateFloatAsState(progress, tween(if (progress == 0f) { 145 } else { 40 }), label = "sheetBack")
+    PanelBack(enabled = visible, progress = {
+        if (previous == null) { progress = it }
+    }, cancelled = { progress = 0f }, close = previous ?: hide)
     val host = if (visible) { Modifier } else { Modifier.clearAndSetSemantics {} }
     val show by rememberUpdatedState(visible)
     var sheetOffsetHeight by remember { mutableIntStateOf(0) }
@@ -95,18 +102,13 @@ internal fun GestureSheet(
             Box(Modifier.fillMaxSize().testTag("sheet-scrim").graphicsLayer {
                 compositingStrategy = CompositingStrategy.ModulateAlpha
                 alpha = if (sheet.hasExpandedState) {
-                    val opacity = if (dock == null) { 0.58f } else { 0.18f }
-                    opacity * ((sheetOffsetHeight - sheet.requireOffset()) / 180.dp.toPx()).coerceIn(0f, 1f)
+                    val opacity = if (panelWidth == null) { 0.58f } else { 0.2f }
+                    opacity * (1f - back.value) * ((sheetOffsetHeight - sheet.requireOffset()) / 180.dp.toPx()).coerceIn(0f, 1f)
                 } else {
                     0f
                 }
             }.background(Color.Black).semantics { contentDescription = dismissLabel }
                 .clickable(interactionSource = null, indication = null, onClick = hide))
-        }
-        val area = if (dock == null) {
-            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp)
-        } else {
-            Modifier.align(Alignment.BottomEnd).then(dock).fillMaxHeight()
         }
         BottomSheetScaffold(
             scaffoldState = rememberBottomSheetScaffoldState(bottomSheetState = sheet),
@@ -114,24 +116,32 @@ internal fun GestureSheet(
             containerColor = Color.Transparent,
             sheetContainerColor = background,
             sheetShape = WaveStyle.sheet,
-            sheetDragHandle = { SheetHandle(compact = dock != null) },
+            sheetDragHandle = { SheetHandle() },
             sheetContent = {
                 Column(Modifier.fillMaxWidth().graphicsLayer().testTag("gesture-sheet").semantics {
                     paneTitle = label
                     dismiss { hide(); true }
                 }) { content(hide) }
             },
-            modifier = area.onSizeChanged { sheetOffsetHeight = it.height },
+            modifier = Modifier.align(Alignment.BottomCenter).statusBarsPadding().navigationBarsPadding()
+                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
+                .then(if (panelWidth == null) { Modifier.fillMaxSize() } else { Modifier.width(panelWidth) })
+                .graphicsLayer {
+                    val scale = 1f - 0.045f * back.value
+                    scaleX = scale
+                    scaleY = scale
+                    translationY = 36.dp.toPx() * back.value
+                }
+                .clipToBounds().onSizeChanged { sheetOffsetHeight = it.height },
         ) {}
     }
 }
 
-/** 顶部拖拽手柄统一使用低对比度细胶囊，横屏停靠面板改为紧凑高度。 */
+/** 仅底部面板显示下拉手柄。 */
 @Composable
-private fun SheetHandle(compact: Boolean) {
+private fun SheetHandle() {
     Box(
-        Modifier.fillMaxWidth().height(if (compact) { 20.dp } else { 26.dp })
-            .padding(top = if (compact) { 0.dp } else { 8.dp }),
+        Modifier.fillMaxWidth().height(26.dp).padding(top = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.width(34.dp).height(4.dp).background(Color.White.copy(alpha = 0.22f), CircleShape))
@@ -167,7 +177,7 @@ internal fun WaveModalSheet(
                     dismiss { dismiss(); true }
                 },
         ) {
-            SheetHandle(compact = false)
+            SheetHandle()
             content()
         }
     }

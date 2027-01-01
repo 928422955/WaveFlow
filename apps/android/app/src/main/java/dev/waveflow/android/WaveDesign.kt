@@ -58,7 +58,7 @@ internal object WaveStyle {
         inverseSurface = Color(0xFF302F36), inverseOnSurface = Color.White, inversePrimary = Orange,
     )
     val gutter = 20.dp
-    val settingRowHeight = 55.dp
+    val settingRowHeight = 48.dp
     val bottomSpace = 94.dp
     val poster = RoundedCornerShape(11.dp)
     val group = RoundedCornerShape(18.dp)

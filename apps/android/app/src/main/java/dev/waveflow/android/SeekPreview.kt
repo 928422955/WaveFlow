@@ -3,6 +3,7 @@ package dev.waveflow.android
 import android.content.ContentResolver
 import android.os.ParcelFileDescriptor
 import android.media.MediaMetadataRetriever
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -50,7 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -61,6 +62,7 @@ private suspend fun readFrames(
     resolver: ContentResolver,
     player: LocalPlayer, app: WaveFlowApp,
     controls: PlayerControls,
+    frames: LruCache<Int, ImageBitmap>,
     display: (ImageBitmap) -> Unit,
 ) {
     val source = player.streamForPreview
@@ -69,27 +71,36 @@ private suspend fun readFrames(
     try {
         val reader = MediaMetadataRetriever()
         try {
-            descriptor = if (source == null) {
-                resolver.openFileDescriptor(player.uri, "r")
-            } else {
-                val remote = source.previewFile(app) ?: return
-                preview = remote
-                remote.open(app)
-            }
-            if (descriptor == null || (source != null && preview?.matches(source) != true)) {
-                return
-            }
-            reader.setDataSource(descriptor.fileDescriptor)
-            snapshotFlow { controls.preview }.filterNotNull().conflate().collect { second ->
+            snapshotFlow { controls.preview }.filterNotNull().collectLatest { second ->
+                frames.get(second)?.let {
+                    display(it)
+                    return@collectLatest
+                }
+                delay(if (source == null) { 55L } else { 160L })
+                if (descriptor == null) {
+                    descriptor = if (source == null) {
+                        resolver.openFileDescriptor(player.uri, "r")
+                    } else {
+                        val remote = source.previewFile(app) ?: throw IOException()
+                        preview = remote
+                        remote.open(app)
+                    }
+                    val handle = descriptor ?: throw IOException()
+                    if (source != null && preview?.matches(source) != true) {
+                        throw IOException()
+                    }
+                    reader.setDataSource(handle.fileDescriptor)
+                }
                 currentCoroutineContext().ensureActive()
                 val frame = reader.getScaledFrameAtTime(
                     second * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 384, 216,
-                ) ?: return@collect
+                ) ?: return@collectLatest
                 currentCoroutineContext().ensureActive()
+                val bitmap = frame.asImageBitmap()
+                frames.put(second, bitmap)
                 if (controls.preview == second) {
-                    display(frame.asImageBitmap())
+                    display(bitmap)
                 }
-                delay(if (source == null) { 90L } else { 320L })
             }
         } finally {
             reader.release()
@@ -111,6 +122,7 @@ private suspend fun readFrames(
 internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier: Modifier) {
     val app = LocalContext.current.applicationContext as WaveFlowApp
     val readerLock = remember(player) { Mutex() }
+    val frames = remember(player) { LruCache<Int, ImageBitmap>(6) }
     val active = controls.scrubbing
     AnimatedVisibility(
         visible = active, modifier = modifier,
@@ -120,11 +132,11 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
         var frame by remember(player) { mutableStateOf<ImageBitmap?>(null) }
         if (active) {
             LaunchedEffect(player) {
-                frame = null
-                delay(if (player.online) { 430L } else { 105L })
+                frame = controls.preview?.let(frames::get)
+                delay(if (player.online) { 190L } else { 40L })
                 withContext(Dispatchers.IO) {
                     readerLock.withLock {
-                        readFrames(app.contentResolver, player, app, controls) { frame = it }
+                        readFrames(app.contentResolver, player, app, controls, frames) { frame = it }
                     }
                 }
             }
@@ -152,7 +164,7 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
                 )
             }
             Row(
-                Modifier.padding(horizontal = 16.dp).padding(top = if (index >= 0) { 2.dp } else { 10.dp }, bottom = 10.dp),
+                Modifier.padding(horizontal = 16.dp).padding(top = if (index >= 0) { 2.dp } else { 10.dp }, bottom = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(clock(controls.target), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -160,6 +172,9 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
                 val sign = if (change < 0) { "−" } else { "+" }
                 Text(sign + clock(abs(change)), color = Orange, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
+            val left = ((player.duration - controls.target).coerceAtLeast(0) / player.speed).toInt()
+            Text(stringResource(R.string.remaining_time, clock(left)), Modifier.padding(bottom = 8.dp),
+                color = Muted, fontSize = 12.sp, maxLines = 1)
         }
     }
 }

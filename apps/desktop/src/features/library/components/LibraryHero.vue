@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { motion } from 'motion-v'
+import { ListPlus } from 'lucide-vue-next'
+import { useLists } from '../stores/listStore'
 import { Bookmark, Clapperboard, Info, Layers, Pencil, Play, RotateCcw, Star, Trash2 } from 'lucide-vue-next'
 import { isSeries } from '../model/collections'
 import { isSeparated, separateMovie } from '../model/movieGroups'
@@ -7,11 +9,13 @@ import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import Artwork from './Artwork.vue'
 import ArtworkEditor from './ArtworkEditor.vue'
 import TitleLogo from './TitleLogo.vue'
+import VersionComparison from './VersionComparison.vue'
 import { clock } from '@/shared/media/domain'
 import { useCinema } from '../composables/cinemaContext'
 import { toRefs } from 'vue'
 
 const ui=useCinema()
+const lists=useLists()
 const {
   hero,current,scenic,season,selectionSource,cover,position,duration,emit,primary,t,episode,verb,choose,
   details,isPinned,pin,episodeLabel,countries,genresLabel,ratingLabel,mediaVersion,minutes,libraryName,
@@ -43,6 +47,7 @@ const {selection,items,smart}=toRefs(ui.props)
           <button v-if="!selection && !season && isSeries(hero)" data-testid="episodes" :aria-label="t('episodes')" @click="choose(hero)"><Layers/></button>
           <button v-if="!selection && !current.folder" data-testid="details" :aria-label="t('details')" @click="details(current)"><Info/></button>
           <button v-if="!current.folder" :data-testid="selection?'detail-pin':'pin'" :aria-pressed="isPinned(current)" :aria-label="t(isPinned(current)?'unpin':'pin')" @click="pin(current)"><Bookmark :fill="isPinned(current)?'currentColor':'none'"/></button>
+          <button v-if="selection && !current.folder" data-testid="add-to-list" :aria-label="t('picks.add')" :title="t('picks.add')" @click="lists.offer(selection,selectionSource)"><ListPlus/></button>
           <ArtworkEditor v-if="selection || isSeries(hero)" :key="selectionSource+hero.key" :id="selectionSource" :item="hero"/>
           <button v-if="selection && smart && !selection.saved && !selection.sourceId" data-testid="correct-title" :aria-label="t('correctTitle')" @click="emit('back');emit('correct',selection)"><Pencil/></button>
           <button v-if="selection?.saved && !selection.saved.pinned && !selection.saved.remoteOnly" data-testid="forget-progress" :aria-label="t(selection.saved.finished?'forgetFinished':'clearProgress')" @click="emit('updateShelf',selection.saved,true);emit('back')"><Trash2/></button>
@@ -79,6 +84,7 @@ const {selection,items,smart}=toRefs(ui.props)
         </div>
         <small v-if="specialMismatch && !selection" data-testid="special-mismatch" role="status">{{t('specialMismatch')}}</small>
         <div v-if="selection" class="row edition">
+          <VersionComparison v-if="(selection.versions?.length??0)>1 || (work?.copies.length??0)>1" :key="selectionSource+selection.key"/>
           <ChoiceMenu v-if="selection.versions && selection.versions.length>1" test-id="detail-version" :label="t('version')" :model-value="selection.selectedVersion" :options="selection.versions.map(entry=>({value:entry.id,label:entry.title}))" @update:model-value="emit('version',$event)"/>
           <span v-else-if="selection.versions?.length" class="cut">{{selection.versions[0].title}}</span>
           <span v-if="editionFacts" data-testid="edition-facts">{{editionFacts}}</span>

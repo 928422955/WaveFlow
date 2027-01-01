@@ -200,6 +200,11 @@ fn describe(address: Url, bytes: &[u8]) -> Result<Server> {
     Err("protocol".into())
 }
 
+#[cfg(feature = "desktop")]
+pub(super) fn description_name(address: Url, bytes: &[u8]) -> Result<String> {
+    Ok(describe(address, bytes)?.name)
+}
+
 /// 对象编号是来源内的稳定主键，不持久化临时媒体链接。
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 1024 && !id.contains("://") && !id.chars().any(char::is_control)
@@ -506,7 +511,7 @@ pub(super) async fn resolve(source: &Source, key: &str) -> Result<Target> {
 }
 
 /// 目录已提供封面时不再逐张查询对象；重启后由元数据恢复，前端不能指定下载地址。
-pub(super) async fn artwork(source: &Source, key: &str, tag: &str) -> Result<Vec<u8>> {
+pub(crate) async fn artwork_url(source: &Source, key: &str, tag: &str) -> Result<Url> {
     let cached = COVERS
         .lock()
         .map_err(|_| "storage")?
@@ -525,6 +530,12 @@ pub(super) async fn artwork(source: &Source, key: &str, tag: &str) -> Result<Vec
     if cover_tag(&url) != tag || endpoint(&source.endpoint, false)?.origin() != url.origin() {
         return Err("missing".into());
     }
+    Ok(url)
+}
+
+/// 桌面端直接取图；移动端只取地址并交给按网络绑定的传输层。
+pub(super) async fn artwork(source: &Source, key: &str, tag: &str) -> Result<Vec<u8>> {
+    let url = artwork_url(source, key, tag).await?;
     checked_artwork(document(client()?.get(url)).await?)
 }
 

@@ -6,8 +6,45 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.waveflow_mobile.Original
 
 class LibraryPlaybackTest {
+    /** 连续等待才扩容，受可用内存限制，稳定后归还预算。 */
+    @Test
+    fun bufferPressure() {
+        val pressure = BufferPressure()
+        fun sample(now: Long, limit: Int = 96, stall: Boolean = false) =
+            pressure.budget(now, 300L * 1024 * 1024, 100, 2.0, false, limit, stall)
+        assertEquals(ReadBudget(24, 72, 4), sample(0, stall = true))
+        assertEquals(ReadBudget(24, 72, 4), sample(8000, stall = true))
+        assertEquals(ReadBudget(24, 48, 4), sample(16000, 48))
+        assertEquals(ReadBudget(12, 12, 2), sample(20000, 12))
+        assertEquals(ReadBudget(12, 36, 2), sample(70000))
+    }
+
+    /** 版本选择、跨剪辑断点保护与杜比视界回退不依赖真实硬件。 */
+    @Test
+    fun qualityPolicy() {
+        val quality = PlaybackQuality()
+        val movie = Original("a", "Movie · 1080p", null, 0, 100L, emptyList())
+        val large = movie.copy(id = "b", title = "Movie · 2160p", bytes = 500L)
+        val versions = listOf(movie.copy(bytes = null), large, movie)
+        assertEquals(large, quality.with(QualityField.SOURCE, QualityChoice.RESOLUTION).preferred(versions))
+        assertEquals(movie, quality.with(QualityField.SOURCE, QualityChoice.SMALL).preferred(versions))
+        val transfer = VersionHandoff(82, 100, true, 1.5, quality, false)
+        assertEquals(82, transfer.resume(102))
+        assertEquals(0, transfer.resume(84))
+        val kept = VersionHandoff(82, 100, true, 1.5, quality, false, preserve = true)
+        assertEquals(82, kept.resume(120))
+        assertEquals(29, kept.resume(30))
+        assertEquals(0, kept.resume(0))
+        val base = quality.with(QualityField.DOLBY, QualityChoice.BASE)
+        assertEquals("", base.videoFilter(5))
+        assertTrue(base.videoFilter(7).contains("dolbyvision=no"))
+        assertEquals("no", quality.decoder(false))
+        assertEquals("bt.1886", quality.picture(false)["target-trc"])
+    }
+
     /** 中文、全拼和缩写均能带年份限定搜索。 */
     @Test
     fun aliases() {
@@ -17,6 +54,9 @@ class LibraryPlaybackTest {
         assertTrue(matchesWords(label, listOf("LLDQ")))
         assertFalse(matchesWords(label, listOf("lldq", "2023")))
         assertTrue(matchesWords("重庆森林", listOf("cqsl")))
+        assertEquals(listOf("暗黑", "4K", "S03E03"), searchWords(" 暗黑４Ｋ.S03E03 / 4k "))
+        assertTrue(matchesWords(label, searchWords("流浪地球２０１９-Earth")))
+        assertFalse(matchesWords(label, searchWords("流浪地球／2020")))
     }
 
     /** 预览不显示样式指令，时间戳换算保留小数。 */
@@ -53,8 +93,11 @@ class LibraryPlaybackTest {
         assertEquals("", supportedCodecs(emptySet()))
         assertEquals("h264,av1", supportedCodecs(setOf("video/av01", "video/avc", "audio/aac")))
         assertEquals(24, readAheadMiB(0, 0, false))
-        assertEquals(40, readAheadMiB(1000L * 1024 * 1024, 100, false))
-        assertEquals(64, readAheadMiB(Long.MAX_VALUE, 10, false))
+        assertEquals(60, readAheadMiB(1000L * 1024 * 1024, 100, false))
+        assertEquals(96, readAheadMiB(Long.MAX_VALUE, 10, false))
+        assertEquals(72, readAheadMiB(600L * 1024 * 1024, 100, false, 2.0))
+        assertEquals(12, readAheadSeconds(2.0, false))
+        assertEquals(4, readAheadSeconds(2.0, true))
         assertEquals(12, readAheadMiB(Long.MAX_VALUE, 10, true))
     }
 

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -50,7 +49,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
         LocalIconButton(R.drawable.ic_back, R.string.caption_hide, background = false, click = back)
         Text(
             stringResource(R.string.caption_tune), Modifier.weight(1f), color = Color.White,
-            fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         TextButton(
             onClick = {
@@ -63,15 +62,26 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
                     player.adjustSubtitles(100, 0, 0)
                 }
             },
-            modifier = Modifier.height(40.dp).clip(CircleShape)
-                .background(Orange.copy(alpha = 0.10f))
-                .border(1.dp, Orange.copy(alpha = 0.22f), CircleShape),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.height(40.dp).background(Orange.copy(alpha = 0.10f), RoundedCornerShape(8.dp)),
             contentPadding = PaddingValues(horizontal = 13.dp),
         ) {
-            Text(stringResource(R.string.caption_reset), color = Orange)
+            Text(stringResource(R.string.caption_reset), color = Orange, fontSize = 13.sp)
         }
     }
     SheetDivider()
+    val presets = CaptionPreset.entries
+    if (!secondary && !bitmap) {
+        PlayerTabs(
+            options = presets.map { preset -> SheetTab(stringResource(preset.label), "subtitle-preset-${preset.name}") },
+            selected = presets.indexOf(player.captionPreset),
+            modifier = Modifier.fillMaxWidth(),
+            scrollable = true,
+        ) { index ->
+            player.adjustCaptionPreset(presets[index])
+        }
+        SheetDivider()
+    }
     Column(
         Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -87,7 +97,7 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
                 SheetDivider(inset = true)
             }
             val position = player.secondaryPosition
-            Adjustment(stringResource(R.string.caption_position), "$position%", position, 60..100, 2) {
+            Adjustment(stringResource(R.string.caption_position), "$position%", position, 30..100, 2) {
                 player.adjustSecondary(position = it)
             }
             return@Column
@@ -109,12 +119,11 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
         if (!bitmap && player.activeCaption != null) {
             TextButton(
                 onClick = align,
-                modifier = Modifier.height(44.dp).clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.045f))
-                    .border(1.dp, Color.White.copy(alpha = 0.07f), CircleShape),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.height(44.dp).background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(8.dp)),
                 contentPadding = PaddingValues(horizontal = 14.dp),
             ) {
-                Text(stringResource(R.string.alignment), color = Color.White, fontSize = 14.sp)
+                Text(stringResource(R.string.alignment), color = Color.White, fontSize = 13.sp)
             }
         }
         val offset = player.subtitleOffset
@@ -141,14 +150,14 @@ internal fun Adjustment(
     increase: String = stringResource(R.string.caption_more, label),
     change: (Int) -> Unit,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(8.dp)
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
-            label, Modifier.weight(1f), color = Color.White, fontSize = 15.sp,
+            label, Modifier.weight(1f), color = Color.White, fontSize = 13.sp,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
         AdjustmentButton(R.drawable.ic_minus, decrease, current > range.first) {
@@ -161,7 +170,7 @@ internal fun Adjustment(
         ) {
             Text(
                 value, textAlign = TextAlign.Center, color = Color.White,
-                fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
             )
         }
         AdjustmentButton(R.drawable.ic_plus, increase, current < range.last) {
@@ -170,7 +179,7 @@ internal fun Adjustment(
     }
 }
 
-/** 校准步进按钮统一为圆形细描边，禁用时保留占位并降低对比度。 */
+/** 校准按钮和数值框共用圆角，禁用时保留占位并降低对比度。 */
 @Composable
 private fun AdjustmentButton(icon: Int, label: String, enabled: Boolean, click: () -> Unit) {
     IconButton(
@@ -179,12 +188,12 @@ private fun AdjustmentButton(icon: Int, label: String, enabled: Boolean, click: 
         modifier = Modifier.size(48.dp).semantics { contentDescription = label },
     ) {
         Box(
-            Modifier.size(36.dp).clip(CircleShape)
+            Modifier.size(36.dp).clip(RoundedCornerShape(8.dp))
                 .background(Color.White.copy(alpha = 0.045f))
                 .border(
                     1.dp,
                     if (enabled) { Orange.copy(alpha = 0.24f) } else { Color.White.copy(alpha = 0.06f) },
-                    CircleShape,
+                    RoundedCornerShape(8.dp),
                 )
                 .graphicsLayer { alpha = if (enabled) { 1f } else { 0.42f } },
             contentAlignment = Alignment.Center,

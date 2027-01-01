@@ -37,6 +37,7 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "installerHooks": "associations.nsh",
         "compression": "zlib",
         "languages": ["English", "SimpChinese", "TradChinese"]
       }

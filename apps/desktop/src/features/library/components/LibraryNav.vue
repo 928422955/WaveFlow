@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ListMusic } from 'lucide-vue-next'
+import { useLists } from '../stores/listStore'
 import { Bookmark, ChevronDown, CirclePlay, EyeOff, Film, History, Layers, MonitorPlay, PanelLeftClose, PanelLeftOpen, Play, Search, Server, Star, Tv, Video } from 'lucide-vue-next'
 
 defineProps<{section:string,search:string,catalog:boolean,busy:boolean,empty?:boolean,multiple:boolean}>()
 const emit=defineEmits<{open:[label:string],filter:[term:string],find:[]}>()
 const {t}=useI18n()
+const lists=useLists()
 const folded=ref<string[]>([])
 const narrow=window.matchMedia('(max-width: 1050px)')
 const compact=ref(narrow.matches)
@@ -60,6 +63,7 @@ function fold(key:string) {
         @input="emit('filter',($event.target as HTMLInputElement).value)" @keydown.enter="!$event.isComposing && emit('find')"/>
     </div>
     <nav v-if="!empty" :aria-label="t('library')">
+      <button data-testid="my-lists" :title="t('picks.title')" @click="lists.open=true"><ListMusic/><span>{{t('picks.title')}}</span></button>
       <button v-if="multiple" data-testid="tab-unified" :aria-label="compact?t('unified'):undefined" :aria-current="section==='unified'?'page':undefined" :disabled="busy" @click="emit('open','unified')">
         <Layers/><span>{{t('unified')}}</span>
       </button>

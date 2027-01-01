@@ -19,10 +19,14 @@ internal data class HomeSnapshot(val sections: Map<String, List<HomeItem>>, val 
 internal data class CachedLogo(val updated: Long, val tag: String?)
 
 /** 只持久化已保存账号的片架展示信息；会话、认证头、播放地址不进数据库。 */
-internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db", null, 3) {
+internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db", null, 4) {
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+
     private val fields = listOf("item", "title", "folder", "detail", "cover", "backdrop", "overview", "genres",
         "rating", "minutes", "position", "finished", "played", "version", "work", "library", "date", "progress",
-        "people", "collection", "original")
+        "people", "collection", "original", "season")
     private val upsert = "INSERT INTO shelves(account, section, ordinal, updated, ${fields.joinToString()}) " +
         "VALUES(?, ?, ?, ?, ${fields.joinToString { "?" }}) ON CONFLICT(account,section,ordinal) DO UPDATE SET " +
         "updated=excluded.updated, " + fields.joinToString { "$it=excluded.$it" } +
@@ -37,7 +41,8 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                 cover TEXT NOT NULL, backdrop TEXT NOT NULL, overview TEXT NOT NULL, genres TEXT NOT NULL,
                 rating REAL, minutes INTEGER NOT NULL, position INTEGER NOT NULL, finished INTEGER NOT NULL,
                 played TEXT NOT NULL, version TEXT, work TEXT, library TEXT NOT NULL, date TEXT NOT NULL,
-                progress INTEGER NOT NULL, people TEXT, collection TEXT, original TEXT, PRIMARY KEY (account, section, ordinal)
+                progress INTEGER NOT NULL, people TEXT, collection TEXT, original TEXT, season TEXT,
+                PRIMARY KEY (account, section, ordinal)
             )""",
         )
         createLogos(db)
@@ -52,6 +57,9 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
         }
         if (oldVersion < 3) {
             createLogos(db)
+        }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE shelves ADD COLUMN season TEXT")
         }
     }
 
@@ -73,7 +81,7 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
             var timestamp = 0L
             readableDatabase.rawQuery(
                 """SELECT section, updated, item, title, folder, detail, cover, backdrop, overview, genres,
-                    rating, minutes, position, finished, played, version, work, library, date, progress, people, collection, original
+                    rating, minutes, position, finished, played, version, work, library, date, progress, people, collection, original, season
                     FROM shelves WHERE account = ? ORDER BY section, ordinal""",
                 arrayOf(account),
             ).use { rows ->
@@ -92,7 +100,8 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                     )
                     sections.getOrPut(rows.getString(0)) { mutableListOf() }.add(
                         HomeItem(entry, rows.getString(16), rows.getString(17), rows.getString(18), rows.getInt(19),
-                            List(people.length()) { people.getString(it) }, rows.getString(21), rows.getString(22).orEmpty()),
+                            List(people.length()) { people.getString(it) }, rows.getString(21), rows.getString(22).orEmpty(),
+                            rows.getString(23)),
                     )
                 }
             }
@@ -109,7 +118,7 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
         val timestamp = System.currentTimeMillis()
         val job = currentCoroutineContext()
         try {
-            writableDatabase.transaction {
+            writableDatabase.transaction(exclusive = false) {
                 job.ensureActive()
                 val old = mutableMapOf<String, Int>()
                 rawQuery("SELECT section, COUNT(*) FROM shelves WHERE account=? GROUP BY section", arrayOf(account)).use { rows ->
@@ -132,7 +141,7 @@ internal class HomeCache(context: Context) : SQLiteOpenHelper(context, "home.db"
                             entry.coverTag, entry.backdropTag, entry.overview, JSONArray(entry.genres).toString(),
                             entry.rating, entry.minutes, entry.position, entry.finished, entry.updated, entry.version,
                             item.work, item.library, item.date, item.progress, JSONArray(item.people).toString(),
-                            item.collection, item.originalTitle,
+                            item.collection, item.originalTitle, item.seasonKey,
                         ))
                     }
                 }

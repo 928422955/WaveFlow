@@ -49,7 +49,11 @@ internal enum class Provider(
     JELLYFIN("jellyfin", R.string.provider_jellyfin, R.drawable.ic_triangle, Color(0xFFBC94FF), true),
     LOCAL("local", R.string.provider_local, R.drawable.ic_clapperboard, Orange),
     DAV("dav", R.string.provider_dav, R.drawable.ic_cloud, Color(0xFF62CADA)),
-    HTTP("http", R.string.provider_http, R.drawable.ic_link, Color(0xFFFFC778)),
+    DLNA("dlna", R.string.provider_dlna, R.drawable.ic_cast, Color(0xFF7FD7B8), false),
+    HTTP("http", R.string.provider_http, R.drawable.ic_link, Color(0xFFFFC778));
+
+    /** DLNA 无登录凭据，但地址和名称仍值得跨启动保留。 */
+    val persistent get() = mediaServer || this == DLNA
 }
 
 /** 来源面板显示账号标识，避免同一服务器上的多个用户混淆。 */
@@ -60,7 +64,7 @@ private fun ServerIdentity(server: SavedServer, active: Boolean, modifier: Modif
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(server.label, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
             Text(
-                "${stringResource(server.type.label)} · ${server.username}",
+                listOf(stringResource(server.type.label), server.username.takeIf { it.isNotBlank() }).filterNotNull().joinToString(" · "),
                 color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -94,7 +98,10 @@ private fun ServerList(source: MediaSource, open: (SavedServer) -> Unit) {
         AlertDialog(
             onDismissRequest = { removing = null },
             title = { Text(stringResource(R.string.remove_server)) },
-            text = { Text("${server.label} · ${server.username}\n${stringResource(R.string.remove_server_hint)}") },
+            text = {
+                val label = listOf(server.label, server.username.takeIf { it.isNotBlank() }).filterNotNull().joinToString(" · ")
+                Text("$label\n${stringResource(R.string.remove_server_hint)}")
+            },
             confirmButton = {
                 TextButton(onClick = { source.removeServer(server); removing = null }) {
                     Text(stringResource(R.string.remove_server), color = Color.Red)

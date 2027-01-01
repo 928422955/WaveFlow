@@ -356,13 +356,15 @@ internal fun ShelfSettings(options: CollectionOptions, dismiss: () -> Unit) {
 
 /** 每一行只允许选一个值，各行可以叠加。 */
 @Composable
-private fun FilterStrip(label: Int, options: List<Pair<String, String>>, selected: String, select: (String) -> Unit) {
+private fun FilterStrip(
+    label: Int, options: List<Pair<String, String>>, selected: String, tag: String, select: (String) -> Unit,
+) {
     if (options.isEmpty()) {
         return
     }
     Text(stringResource(label), Modifier.padding(horizontal = 20.dp, vertical = 10.dp), color = Muted, fontSize = 13.sp)
     val choices = listOf("" to stringResource(R.string.start_filter)) + options
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+    LazyRow(Modifier.testTag(tag), horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp)) {
         items(choices, key = { it.first }) { (value, name) ->
             val active = selected == value
@@ -422,11 +424,11 @@ internal fun FilterSheet(source: MediaSource, local: List<Video>, remote: List<H
         LazyColumn(Modifier.weight(1f, fill = false)) {
             item {
                 FilterStrip(R.string.kind, listOf("movie" to stringResource(R.string.kind_movie),
-                    "series" to stringResource(R.string.kind_show)), draft.kind) { draft = draft.copy(kind = it) }
-                FilterStrip(R.string.year_filter, years, draft.year) { draft = draft.copy(year = it) }
-                FilterStrip(R.string.genre_filter, genres, draft.genre) { draft = draft.copy(genre = it) }
+                    "series" to stringResource(R.string.kind_show)), draft.kind, "filter-kind") { draft = draft.copy(kind = it) }
+                FilterStrip(R.string.year_filter, years, draft.year, "filter-year") { draft = draft.copy(year = it) }
+                FilterStrip(R.string.genre_filter, genres, draft.genre, "filter-genre") { draft = draft.copy(genre = it) }
                 if (sources.size > 1 || draft.source.isNotEmpty()) {
-                    FilterStrip(R.string.source_filter, sources, draft.source) { draft = draft.copy(source = it) }
+                    FilterStrip(R.string.source_filter, sources, draft.source, "filter-source") { draft = draft.copy(source = it) }
                 }
             }
         }

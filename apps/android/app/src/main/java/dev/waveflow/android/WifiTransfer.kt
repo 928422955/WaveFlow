@@ -17,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -39,6 +40,8 @@ internal class WifiSession(
     var unregister: (() -> Unit)? = null
     @Volatile private var stopped = false
     @Volatile private var active: Call? = null
+    private var pinnedHost: String? = null
+    private var pinnedClient: OkHttpClient? = null
 
     /** 响应头返回后仍需取消正在读取的响应体，不能只取消调度器里的请求。 */
     fun cancel() {
@@ -57,10 +60,14 @@ internal class WifiSession(
     }
 
     /** 在线读取在独立文件线程执行，保留当前请求以便退出时打断阻塞。 */
-    fun openRange(request: Request): Response {
+    fun cancelRange() {
+        active?.cancel()
+    }
+
+    fun openRange(request: Request, current: () -> Boolean = { true }): Response {
         val call = mediaCall(request)
         active = call
-        if (stopped || !allowed()) {
+        if (stopped || !allowed() || !current()) {
             throw DownloadError(networkError)
         }
         return call.execute()
@@ -83,7 +90,20 @@ internal class WifiSession(
         if (!localAddress(url.host) || url.username.isNotEmpty() || url.password.isNotEmpty()) {
             throw DownloadError(R.string.secure_address)
         }
-        val address = InetAddresses.parseNumericAddress(url.host)
+        val pinned = request.newBuilder()
+            .url(url.newBuilder().host(LOCAL_MEDIA_HOST).build())
+            .header("Host", url.toUri().rawAuthority)
+            .build()
+        return localClient(url.host).newCall(pinned)
+    }
+
+    /** 同一会话连续读取同一内网 IP 时复用 DNS 实例和连接，不跨地址复用绑定。 */
+    @Synchronized
+    private fun localClient(host: String): OkHttpClient {
+        if (host == pinnedHost) {
+            return checkNotNull(pinnedClient)
+        }
+        val address = InetAddresses.parseNumericAddress(host)
         val local = client.newBuilder().dns(object : Dns {
             /** 解析器只服务于本次请求，不允许别的域名复用目标。 */
             override fun lookup(hostname: String) = if (hostname == LOCAL_MEDIA_HOST) {
@@ -92,11 +112,9 @@ internal class WifiSession(
                 throw UnknownHostException()
             }
         }).build()
-        val pinned = request.newBuilder()
-            .url(url.newBuilder().host(LOCAL_MEDIA_HOST).build())
-            .header("Host", url.toUri().rawAuthority)
-            .build()
-        return local.newCall(pinned)
+        pinnedHost = host
+        pinnedClient = local
+        return local
     }
 
     /** 同一会话内字幕和视频按顺序读取，每次发送前重新检查网络。 */
@@ -202,8 +220,10 @@ internal class WifiTransfer(private val app: WaveFlowApp) {
         network: Network,
         networkError: Int = R.string.network_changed,
         permitted: (NetworkCapabilities) -> Boolean = { true },
+        events: EventListener = EventListener.NONE,
     ): WifiSession {
         val client = OkHttpClient.Builder()
+            .eventListener(events)
             .socketFactory(network.socketFactory)
             .dns(object : Dns {
                 /** 域名解析和请求使用同一个获准网络。 */

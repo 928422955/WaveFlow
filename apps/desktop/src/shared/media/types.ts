@@ -103,10 +103,12 @@ export interface CachedSubtitle {
 }
 
 export interface Snapshot {
+  revision?:number
   sourceFps?:number
   conserve?:boolean
   frameReady?:boolean
   audioRevision?:number
+  previewReverted?:boolean
   bitstream?:boolean
   network?:boolean
   staleOpening?:boolean
@@ -148,6 +150,9 @@ export interface Snapshot {
     dynamicRange?:string
     upscaler?:string
     deband?:boolean
+    sharpen?:number
+    shaderCount?:number
+    shaderFailed?:boolean
     deinterlacing?:boolean
     displayHdr?:boolean|null
     targetPrimaries:string
@@ -197,6 +202,7 @@ export interface Snapshot {
   renderer:string
   width:number
   height:number
+  sourceRotation?:number
   dropped:number
   decoderDropped:number
   avsync:number|null

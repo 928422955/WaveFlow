@@ -56,7 +56,7 @@
 .style-pane input::-webkit-inner-spin-button { appearance: none }
 .style-pane label { font-size: 13px; font-variant-numeric: tabular-nums }
 .subtitle-style { gap: 6px; padding: 6px 13px 0 5px }
-.sub-samples { display: grid; grid-template-columns: repeat(4,1fr); gap: 8px; margin-bottom: 6px }
+.sub-samples { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; margin-bottom: 6px }
 .player .sub-samples button { flex-direction: column; gap: 1px; height: 54px; padding: 0; font-size: 11px; color: var(--muted); border-radius: 10px; background: #121214; box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .16s,scale .2s var(--settle) }
 .player .sub-samples button:hover { background: #1b1b1e }
 .player .sub-samples button[aria-pressed=true] { color: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent) }

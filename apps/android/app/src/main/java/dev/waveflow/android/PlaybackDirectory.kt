@@ -6,9 +6,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +59,7 @@ internal data class DirectoryItem(
     val number: Int?,
     val time: String = "",
     val downloaded: Boolean = false,
+    val preview: EpisodePreview? = null,
 )
 
 /** 纯数字精确匹配集号或章号，其他关键词按名称和时间过滤，始终返回原列表下标。 */
@@ -77,6 +79,8 @@ internal fun directoryMatches(rows: List<DirectoryItem>, query: String): List<In
     }
 }
 
+internal const val DIRECTORY_SEARCH_THRESHOLD = 8
+
 /** 长列表才显示检索入口；搜索使用单独的滚动位置，退出后恢复原目录。 */
 @Composable
 internal fun PlaybackDirectory(
@@ -90,7 +94,7 @@ internal fun PlaybackDirectory(
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf<String?>(null) }
     val term = query
-    val longList = rows.size >= 8
+    val longList = rows.size >= DIRECTORY_SEARCH_THRESHOLD
     val indices = remember(rows, term) { directoryMatches(rows, term.orEmpty()) }
     val state = if (term == null) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -125,9 +129,11 @@ internal fun PlaybackDirectory(
         LaunchedEffect(term) { filtered.scrollToItem(0) }
         filtered
     }
-    HorizontalDivider(Modifier.padding(bottom = 5.dp), color = Color.White.copy(alpha = 0.11f))
-    val body = if (longList) { Modifier.height(392.dp) } else { Modifier }
-    LazyColumn(body.fillMaxWidth().testTag("playback-directory"), state = state) {
+    HorizontalDivider(color = Color.White.copy(alpha = 0.11f))
+    LazyColumn(
+        Modifier.fillMaxWidth().testTag("playback-directory"), state = state,
+        contentPadding = PaddingValues(top = 5.dp, bottom = 16.dp),
+    ) {
         if (indices.isEmpty()) {
             item {
                 Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
@@ -148,7 +154,7 @@ internal fun PlaybackDirectory(
                     row.title
                 }
             }
-            val shape = RoundedCornerShape(14.dp)
+            val shape = RoundedCornerShape(8.dp)
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape)
                     .background(if (current) { Orange.copy(alpha = 0.12f) } else { Color.Transparent })
@@ -166,14 +172,22 @@ internal fun PlaybackDirectory(
                     Text(number.toString().padStart(2, '0'), Modifier.width(32.dp), if (current) { Orange } else { Muted },
                         fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
-                Text(title, Modifier.weight(1f), color, fontSize = 15.sp, lineHeight = 20.sp,
-                    fontWeight = if (current) { FontWeight.SemiBold } else { FontWeight.Normal },
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val preview = row.preview
+                if (preview != null) { EpisodeThumb(preview) }
+                Column(Modifier.weight(1f)) {
+                    Text(title, color = color, fontSize = 13.sp, lineHeight = 18.sp,
+                        fontWeight = if (current) { FontWeight.SemiBold } else { FontWeight.Normal },
+                        maxLines = if (preview == null) { 2 } else { 1 }, overflow = TextOverflow.Ellipsis)
+                    if (preview != null && preview.overview.isNotBlank()) {
+                        Text(preview.overview, color = Muted, fontSize = 11.sp,
+                            lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 if (current && !chapters) {
                     Icon(painterResource(R.drawable.ic_play), null, Modifier.size(14.dp), Orange)
                 }
                 if (row.time.isNotEmpty()) {
-                    Text(row.time, color = if (current) { Orange } else { Muted }, fontSize = 13.sp)
+                    Text(row.time, color = if (current) { Orange } else { Muted }, fontSize = 11.sp)
                 }
                 if (row.downloaded) {
                     DownloadMark(Modifier)
@@ -196,11 +210,11 @@ private fun DirectorySearch(query: String, chapters: Boolean, change: (String) -
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         LocalIconButton(R.drawable.ic_back, R.string.back, background = false, click = back)
-        val shape = RoundedCornerShape(14.dp)
+        val shape = RoundedCornerShape(8.dp)
         BasicTextField(
             value = query, onValueChange = { if (it.length <= 100) { change(it) } },
             singleLine = true, cursorBrush = SolidColor(Orange),
-            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
             modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = hint }
@@ -211,7 +225,7 @@ private fun DirectorySearch(query: String, chapters: Boolean, change: (String) -
             decorationBox = { field ->
                 Box {
                     if (query.isEmpty()) {
-                        Text(hint, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(hint, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     field()
                 }

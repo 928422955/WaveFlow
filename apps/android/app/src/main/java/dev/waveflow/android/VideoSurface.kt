@@ -23,16 +23,20 @@ import android.view.PixelCopy
 import android.view.SurfaceView
 import androidx.core.graphics.createBitmap
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.coroutines.resume
@@ -112,19 +116,68 @@ private suspend fun sample(view: SurfaceView, area: Rect): IntArray? =
         IntArray(128 * 80).also { bitmap.getPixels(it, 0, 128, 0, 0, 128, 80) }
     }
 
-/** 播放重启后限时确认表面已有可读帧，失败也不阻碍播放；智能画幅仍需两次一致采样。 */
+/** 横竖屏共用同一组缓冲区，转屏只在窗口里等比缩放，不让旧帧按新行宽显示。 */
 @Composable
 internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boolean, next: (() -> Unit)?,
     onFrame: (() -> Unit)? = null,
 ) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val viewport = IntSize(constraints.maxWidth, constraints.maxHeight)
+        if (viewport.width > 0 && viewport.height > 0) {
+            VideoOutput(player, viewport, miniature, allowPip, next, onFrame)
+        }
+    }
+}
+
+/** 缓冲区按片源方向分配，画中画位置用窗口坐标，黑边采样用缓冲区坐标。 */
+@Composable
+private fun VideoOutput(
+    player: LocalPlayer, size: IntSize, miniature: Boolean, allowPip: Boolean, next: (() -> Unit)?, onFrame: (() -> Unit)?,
+) {
     val activity = LocalActivity.current as? MainActivity
-    var size by remember { mutableStateOf(IntSize.Zero) }
+    val aspect = player.aspect
+    val longEdge = maxOf(size.width, size.height)
+    val shortEdge = minOf(size.width, size.height)
+    val buffer = if (aspect > 0f && aspect < 1f) { IntSize(shortEdge, longEdge) } else { IntSize(longEdge, shortEdge) }
+    val picture = remember(buffer, aspect) { contentRect(buffer.width, buffer.height, aspect) }
+    val fitWidth = size.width.toFloat() / picture.width()
+    val fitHeight = size.height.toFloat() / picture.height()
+    val target = if (player.cropped) { maxOf(fitWidth, fitHeight) } else { minOf(fitWidth, fitHeight) }
+    val scale = animateFloatAsState(
+        target, tween(if (miniature || !player.ready) { 0 } else { 230 }, easing = FastOutSlowInEasing),
+        label = "videoViewport",
+    )
     val surface = remember(player) {
-        SurfaceView(requireNotNull(activity)).apply { holder.addCallback(player) }
+        SurfaceView(requireNotNull(activity)).apply {
+            holder.setFixedSize(buffer.width, buffer.height)
+            holder.addCallback(player)
+        }
+    }
+    DisposableEffect(surface) {
+        onDispose {
+            surface.holder.removeCallback(player)
+            player.surfaceDestroyed(surface.holder)
+        }
+    }
+    LaunchedEffect(surface, buffer) {
+        if (surface.holder.surfaceFrame.width() != buffer.width || surface.holder.surfaceFrame.height() != buffer.height) {
+            surface.holder.setFixedSize(buffer.width, buffer.height)
+        }
+    }
+    LaunchedEffect(player, size.width < size.height) {
+        player.subtitleViewport(size.width < size.height)
     }
     AndroidView(
         factory = { surface },
-        modifier = Modifier.fillMaxSize().onSizeChanged { size = it },
+        modifier = Modifier.fillMaxSize().layout { measurable, constraints ->
+            val factor = scale.value
+            val width = (buffer.width * factor).roundToInt().coerceAtLeast(1)
+            val height = (buffer.height * factor).roundToInt().coerceAtLeast(1)
+            val view = measurable.measure(Constraints.fixed(width, height))
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                view.place((constraints.maxWidth - width) / 2, (constraints.maxHeight - height) / 2)
+            }
+        },
         update = { view ->
             view.keepScreenOn = !player.paused && !player.completed && !player.failed && !player.closing
         },
@@ -134,19 +187,21 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
         if (!player.ready || onFrame == null || miniature) {
             return@LaunchedEffect
         }
-        withTimeoutOrNull(280L) {
+        withTimeoutOrNull(if (player.awaitingPicture) { 12_000L } else { 280L }) {
             while (true) {
-                withFrameNanos { }
-                if (surface.holder.surface.isValid && surface.width > 0 && surface.height > 0 &&
+                if (!player.redrawingSurface && surface.holder.surface.isValid && surface.width > 0 && surface.height > 0 &&
                     readSurface(surface, Rect(0, 0, 1, 1), 1, 1) { Unit } != null
                 ) {
+                    player.pictureReady()
                     break
                 }
+                withFrameNanos { }
             }
         }
-        frameCallback?.invoke()
+        if (!player.awaitingPicture && !player.failed && !player.closing) {
+            frameCallback?.invoke()
+        }
     }
-    val aspect = player.aspect
     val area = remember(size, aspect) { contentRect(size.width, size.height, aspect) }
     val enabled = allowPip && player.ready && !player.paused && !player.completed && !player.failed && !player.closing
     val advance by rememberUpdatedState(next)
@@ -196,11 +251,14 @@ internal fun VideoSurface(player: LocalPlayer, miniature: Boolean, allowPip: Boo
         if (!player.smartFrame || !player.ready || miniature || area.isEmpty || aspect <= 0f) {
             return@LaunchedEffect
         }
+        while (player.redrawingSurface) {
+            withFrameNanos { }
+        }
         player.scale(1f)
         var previous = 0f
         repeat(5) {
             delay(480)
-            val pixels = sample(surface, area) ?: return@repeat
+            val pixels = sample(surface, picture) ?: return@repeat
             val factor = withContext(Dispatchers.Default) {
                 borderZoom(pixels, 128, 80, aspect, size.width.toFloat() / size.height)
             } ?: return@repeat

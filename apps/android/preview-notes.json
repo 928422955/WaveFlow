@@ -1,20 +1,23 @@
 {
   "zh": [
-    "首页栏目支持拖动排序，可单独设置显示或隐藏。",
-    "双击画面暂停或继续，长按临时加速。快进、后退秒数和长按倍速可分别设置。",
-    "调整字幕字号时可直接预览效果，搜索时过滤已确认损坏的字幕文件。",
-    "优化下载管理、选集面板和横屏播放控件。"
+    "资料库新增 DLNA，支持按演员、拼音、首字母和年份搜索。",
+    "继续观看优先显示未看完的分集，切集时沿用音轨、字幕、倍速和画幅偏好。",
+    "播放中可切换画质、版本和解码方式，调整 HDR、杜比视界和声音。",
+    "新增章节查找、定时暂停和本季片头片尾标记。",
+    "字幕搜索可按语言与 SRT、ASS 格式组合筛选，支持导入和删除本机外挂字幕。"
   ],
   "zh-Hant": [
-    "首頁欄目支援拖曳排序，可分別設定顯示或隱藏。",
-    "輕點兩下畫面暫停或繼續，長按暫時加速。快轉、倒轉秒數與長按倍速可分別設定。",
-    "調整字幕字級時可直接預覽效果，搜尋時過濾已確認損壞的字幕檔。",
-    "改善下載管理、選集面板和橫向播放控制項。"
+    "媒體庫新增 DLNA，支援依演員、拼音、首字母和年份搜尋。",
+    "繼續觀看優先顯示未看完的集數，換集時沿用音軌、字幕、倍速和畫幅偏好。",
+    "播放時可切換畫質、版本和解碼方式，調整 HDR、杜比視界和聲音。",
+    "新增章節搜尋、定時暫停和當季片頭片尾標記。",
+    "字幕搜尋可依語言與 SRT、ASS 格式組合篩選，支援匯入和刪除本機外掛字幕。"
   ],
   "en": [
-    "Drag to reorder home shelves and choose which ones to show.",
-    "Double-tap to pause or resume. Set separate skip intervals and a temporary speed for long presses.",
-    "Preview subtitle sizes in settings. Subtitle search now filters out files confirmed to be corrupt.",
-    "Updated download management, the episode picker and landscape playback controls."
+    "Add DLNA servers and search by cast, pinyin, initials or year.",
+    "Resume unfinished episodes and keep audio, subtitle, speed and aspect ratio preferences across episodes.",
+    "Switch quality, editions and decoders, or adjust HDR, Dolby Vision and audio during playback.",
+    "Find chapters, set a sleep timer and mark intros and credits for a season.",
+    "Filter subtitles by language and SRT or ASS format. Import or remove local subtitle files."
   ]
 }

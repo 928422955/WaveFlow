@@ -13,7 +13,8 @@ val bridge = layout.buildDirectory.dir("generated/bridge")
 val nativeInputs = files(
     fileTree(nativeDir) { include("Cargo.toml", "Cargo.lock", "src/**") },
     rootProject.file("../../crates/waveflow-core/src/sources.rs"),
-    rootProject.file("../../crates/waveflow-core/src/fnos/client.rs"),
+    fileTree(rootProject.file("../../crates/waveflow-core/src/sources")) { include("**/*.rs") },
+    fileTree(rootProject.file("../../crates/waveflow-core/src/fnos")) { include("**/*.rs") },
 )
 abstract class NativeGenerator : Exec() {
     @get:OutputDirectory
@@ -125,6 +126,7 @@ dependencies {
     implementation(libs.libmpv)
     implementation(libs.okhttp)
     implementation(libs.work)
+    implementation(libs.sqlite.bundled)
     implementation(libs.jna) {
         artifact { type = "aar" }
     }

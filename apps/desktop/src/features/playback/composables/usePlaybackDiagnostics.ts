@@ -89,6 +89,9 @@ export function usePlaybackDiagnostics(names:Ref<Intl.DisplayNames>,seekSerial:(
       add('pictureProcessing',signal.deband?t('reduceBanding'):'',signal.upscaler==='ewa_lanczossharp'?'EWA LanczosSharp':'')
     }
     add('frameLoss',snap.decoderDropped+' / '+snap.dropped)
+    if (signal.sharpen || signal.shaderCount || signal.shaderFailed) {
+      add('shaders',signal.sharpen?t('sharpness')+' '+signal.sharpen+'%':'',signal.shaderFailed?t('shaderStopped'):signal.shaderCount?'GLSL × '+signal.shaderCount:'')
+    }
     if (audioTrack) {
       rows.push([t('audio'),''])
       add('audioInput',audioTrack.codec?.toUpperCase(),signal.audioChannels,signal.audioRate && signal.audioRate/1000+' kHz')

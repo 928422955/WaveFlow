@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.jdtech.mpv.MPVLib
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -43,6 +44,14 @@ class AudioDecodeTest {
             }
             screen.waitUntil(12_000) { player.ready }
             assertEquals(listOf("AC3", "EAC3", "TRUEHD"), player.audio.map { it.codec })
+            val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
+            screen.runOnIdle {
+                assertTrue(player.allowsChoice(QualityChoice.NIGHT))
+                assertTrue(player.adjustQuality(QualityField.SOUND, QualityChoice.NIGHT))
+                assertEquals(1.0, engine.getPropertyDouble("options/ad-lavc-ac3drc"))
+                assertTrue(player.adjustQuality(QualityField.SOUND, QualityChoice.ORIGINAL))
+                assertEquals(0.0, engine.getPropertyDouble("options/ad-lavc-ac3drc"))
+            }
             val expected = listOf("Dolby Digital", "Dolby Digital Plus", "Dolby TrueHD")
             for ((index, track) in player.audio.withIndex()) {
                 val start = screen.runOnIdle {
@@ -51,6 +60,7 @@ class AudioDecodeTest {
                 }
                 screen.waitUntil(5_000) { player.seconds > start && player.audio.singleOrNull { it.selected }?.id == track.id }
                 val info = screen.runOnIdle { player.mediaInfo(activity).toMap() }
+                assertEquals(index != 2, screen.runOnIdle { player.allowsChoice(QualityChoice.NIGHT) })
                 assertEquals(info.toString(), expected[index], info[R.string.audio_codec])
                 assertTrue(info.toString(), info[R.string.audio_output]?.endsWith(" · PCM") == true)
             }

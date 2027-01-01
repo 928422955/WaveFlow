@@ -40,6 +40,7 @@ class RecoveryTest {
     private val data = ByteArray(4 * 1024 * 1024) { (it % 251).toByte() }
     private val startByte = AtomicLong(-1)
     private val paths = CopyOnWriteArrayList<String>()
+    private val homeMetadata = setOf("/Users/test/Views", "/Users/test/Items/Resume")
 
     /** 在模拟器进程内重建同一个来源，首次限速，重启后只允许强校验的正确区间。 */
     private fun fixture(port: Int, key: String, knownSize: Boolean = true, resumeFrom: () -> Long): MockWebServer {
@@ -50,7 +51,9 @@ class RecoveryTest {
             /** 仅提供本次回归的条目；任何意外的整片重下都失败。 */
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = requireNotNull(request.requestUrl).encodedPath
-                paths.add(path)
+                if (path !in homeMetadata || request.method != "GET" || request.getHeader("Range") != null) {
+                    paths.add(path)
+                }
                 return when (path) {
                     "/Users/AuthenticateByName" -> MockResponse().setBody(
                         """{"User":{"Id":"test"},"AccessToken":"test-only"}""",
@@ -58,6 +61,7 @@ class RecoveryTest {
                     "/Users/test/Views" -> MockResponse().setBody(
                         """{"Items":[{"Id":"$key","Name":"Interrupted sample","Type":"Movie"}]}""",
                     )
+                    "/Users/test/Items/Resume" -> MockResponse().setBody("""{"Items":[]}""")
                     "/Users/test/Items/$key", "/Items/$key/PlaybackInfo" -> MockResponse().setBody(metadata)
                     "/caption.srt" -> MockResponse().setBody("1\n00:00:01,000 --> 00:00:02,000\nCaption\n")
                     "/damaged.ass" -> MockResponse().setBody(Buffer().writeUtf8("\uFFFD\uFFFD")
@@ -206,7 +210,7 @@ class RecoveryTest {
             try {
                 screen.waitUntil(15_000) { part.length() >= 128 * 1024 && source.running }
                 val count = paths.size
-                val transferRequests = { paths.drop(count).filterNot { it == "/Users/test/Views" } }
+                val transferRequests = { paths.drop(count) }
                 try {
                     shell("cmd netpolicy set metered-network AndroidWifi true")
                     screen.waitUntil(15_000) {

@@ -16,7 +16,6 @@ import android.content.pm.ActivityInfo
 import android.net.Network
 import android.net.Uri
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -28,7 +27,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -56,6 +56,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -63,6 +64,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import uniffi.waveflow_mobile.Original
+import uniffi.waveflow_mobile.MediaException
+import uniffi.waveflow_mobile.StreamOutput
+import uniffi.waveflow_mobile.StreamQuality
 import kotlinx.coroutines.withContext
 
 private class PickVideos : ActivityResultContracts.OpenMultipleDocuments() {
@@ -84,10 +89,15 @@ class MainActivity : ComponentActivity() {
     private var openTracks = false
     private var backgroundAt = 0L
     private var previousRotationAnimation: Int? = null
+    private val playbackDisplay = PlaybackDisplay(this)
     private var videoName by mutableStateOf("")
     private var failed by mutableStateOf(false)
+    private data class PlayerChange(val original: LocalPlayer, val paused: Boolean)
+    private var change: PlayerChange? = null
+    private var frozen = false
     private var launchArt: ImageBitmap? = null
     private var launchTime = 0L
+    private var presented by mutableStateOf(false)
     private var startingPlayer by mutableStateOf(false)
     private var startup: Job? = null
     @Volatile private var startingStream: OnlineFile? = null
@@ -150,10 +160,10 @@ class MainActivity : ComponentActivity() {
                                 leavePlayback(video)
                             }
                         }
-                        LaunchedEffect(active.ready) {
-                            if (active.ready) {
+                        LaunchedEffect(active.ready, presented) {
+                            if (active.ready && presented) {
                                 source.noteSeason(active.season)
-                                active.origin?.let(source.catalog::noteEpisode)
+                                active.origin?.let(source.catalog::notePlayback)
                             }
                         }
                         val confirm = rememberTransferAction(playing = true)
@@ -178,7 +188,9 @@ class MainActivity : ComponentActivity() {
                                 remote != null && !source.offline -> source.episodeStates(remote).map { row ->
                                     QueueEntry(row.entry.detail + "  " + row.entry.name,
                                         row.entry.key == active.origin?.entry?.key, row.copy != null,
-                                        row.entry.detail.removePrefix("#").toIntOrNull()) {
+                                        row.entry.detail.removePrefix("#").toIntOrNull(),
+                                        EpisodePreview(row.entry.overview, row.position, row.duration, row.finished,
+                                            row.copy) { source.previewArt(row.entry, null)?.asImageBitmap() }) {
                                         if (row.copy != null) {
                                                 playLocal(row.copy)
                                         } else {
@@ -192,31 +204,47 @@ class MainActivity : ComponentActivity() {
                                 }
                                 else -> videos.filter { it.downloaded && it.episode?.season == season }
                                     .sortedBy { it.episode?.number }.map { video ->
-                                        QueueEntry(video.title, video.uri == active.uri, true, video.episode?.number) {
+                                        QueueEntry(video.title, video.uri == active.uri, true, video.episode?.number,
+                                            EpisodePreview(video.info.overview, video.position, video.duration, video.finished, video)) {
                                             playLocal(video)
                                         }
                                     }
                             }
                         }
+                        LaunchedEffect(active, active.failed, presented) {
+                            if (change != null && !presented) {
+                                if (!active.failed) {
+                                    delay(12_000)
+                                }
+                                settleChange(active, false)
+                            }
+                        }
                         Playback(active, window, videoName, { leavePlayback() }, episode, next, playLocal, openTracks,
                             onlineNext, queue, nextUnavailable = checked?.issue != null,
-                            launchArt = launchArt, launchTime = launchTime) {
-                            retryStream(active, it)
-                        }
+                            launchArt = launchArt, onPresented = { settleChange(active, true); presented = true },
+                            switchVersion = { switchVersion(active, it) },
+                            retry = { approved, wifi -> retryStream(active, approved, wifi) },
+                            loadStreamQualities = { loadStreamQualities(active) },
+                            switchStream = { switchStreamQuality(active, it) })
                     }
                 }
-                var waiting by remember { mutableStateOf(false) }
-                LaunchedEffect(startingPlayer) {
-                    if (startingPlayer) {
-                        delay(450)
+                val awaitingFrame = startingPlayer || (active != null && !presented && !active.failed &&
+                    !active.completed && !active.closing && !miniature)
+                var waiting by remember(launchTime) { mutableStateOf(false) }
+                LaunchedEffect(awaitingFrame, launchTime) {
+                    if (awaitingFrame) {
+                        delay((450L - (SystemClock.elapsedRealtime() - launchTime)).coerceAtLeast(0L))
+                        waiting = true
                     }
-                    waiting = startingPlayer
                 }
                 BackHandler(enabled = startingPlayer, onBack = ::cancelStart)
-                if (betweenEpisodes) {
-                    PlaybackCover(launchArt)
+                AnimatedVisibility(
+                    visible = awaitingFrame, enter = EnterTransition.None,
+                    exit = if (presented && active != null && !miniature) { fadeOut(tween(160)) } else { ExitTransition.None },
+                ) {
+                    PlaybackCover(launchArt, frozen)
                 }
-                if (startingPlayer) {
+                if (awaitingFrame) {
                     Box(Modifier.fillMaxSize().pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
@@ -225,12 +253,14 @@ class MainActivity : ComponentActivity() {
                         }
                     })
                 }
-                AnimatedVisibility(waiting && startingPlayer, enter = fadeIn(tween(100)), exit = fadeOut(tween(90))) {
+                if (waiting && awaitingFrame) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Row(Modifier.background(Panel.copy(alpha = 0.94f), CircleShape).padding(start = 16.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            TextButton(onClick = ::cancelStart) { Text(stringResource(R.string.cancel)) }
+                            TextButton(onClick = {
+                                if (startingPlayer) { cancelStart() } else { leavePlayback() }
+                            }) { Text(stringResource(R.string.cancel)) }
                         }
                     }
                 }
@@ -273,7 +303,7 @@ class MainActivity : ComponentActivity() {
     private fun open(video: Video, tracks: Boolean = false) = launchPlayer(video.title, tracks, video.launchImage()) {
         val file = contentResolver.openFileDescriptor(video.uri, "r") ?: throw IOException()
         try {
-            if (video.downloaded && !library.validSize(video.uri.toString(), file.statSize)) {
+            if (video.downloaded && (!library.validSize(video.uri.toString(), file.statSize) || library.inspect(video).issue != null)) {
                 throw IOException()
             }
             LocalPlayer(applicationContext, video.uri, file, library.captions.files(video.uri))
@@ -285,7 +315,11 @@ class MainActivity : ComponentActivity() {
 
     /** 原片绑定到发起播放时的网络；初始化失败时释放文件和网络会话。 */
     private fun stream(movie: OnlineMovie, tracks: Boolean) = launchPlayer(movie.title, tracks,
-        movie.origin?.let { source.posters.peek(it.owner, it.entry)?.asImageBitmap() },
+        movie.origin?.let { origin ->
+            val show = source.folder?.show?.takeIf { source.sameSeason(origin) }
+            (source.posters.peek(origin.owner, origin.entry) ?: show?.let { source.posters.peek(origin.owner, it) })
+                ?.asImageBitmap()
+        },
     ) {
         val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
         startingStream = input
@@ -293,33 +327,270 @@ class MainActivity : ComponentActivity() {
             input.close()
             currentCoroutineContext().ensureActive()
         }
-        val file = input.open(applicationContext)
+        openOriginal(app, movie, input)
+    }
+
+    /** 按原账号和本次播放的网络校验目标版本，首段可读后才交接画面。 */
+    private suspend fun switchVersion(current: LocalPlayer, version: Original) {
+        val origin = current.origin ?: return
+        val network = current.streamNetwork ?: return
+        if (version !in origin.versions || version.id == origin.version.id || current !== player || current.closing) {
+            return
+        }
+        val transfer = WifiTransfer(app)
+        if (transfer.streamNetwork(network) != network) {
+            throw DownloadError(R.string.network_changed)
+        }
+        val start = SystemClock.elapsedRealtime()
+        if (change != null || startingStream != null) { return }
+        val movie = source.reconnect(origin.copy(version = version), network)
+        if (movie.network != network || current !== player || current.closing) {
+            throw DownloadError(R.string.network_changed)
+        }
+        val input = OnlineFile(movie, transfer.openSession(network))
+        startingStream = input
+        var pending: LocalPlayer? = null
+        var transferred = false
         try {
-            LocalPlayer(applicationContext, movie.uri, file, library.captions.files(movie.uri), input, movie.resumeAt)
-        } catch (failure: Exception) {
-            input.close()
-            file.close()
-            throw failure
+            withContext(Dispatchers.IO) { input.preparePlayback() }
+            val handoff = VersionHandoff(current.seconds, current.duration, current.paused, current.speed,
+                current.quality, current.statistics)
+            withContext(Dispatchers.IO) {
+                pending = LocalPlayer(applicationContext, movie.uri, null,
+                    library.captions.files(movie.uri), input, handoff = handoff)
+            }
+            if (player !== current || current.closing || current.completed || current.failed ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || transfer.streamNetwork(network) != network) {
+                return
+            }
+            transferred = handOver(current, checkNotNull(pending), start, network)
+        } finally {
+            if (startingStream === input) {
+                startingStream = null
+            }
+            if (!transferred) {
+                pending?.close() ?: input.close()
+            }
         }
     }
 
     /** 原片首段校验通过后才移交新输入；失败或取消时保留原页面，并释放未接管的文件。 */
-    private suspend fun retryStream(current: LocalPlayer, approved: Network?) {
+    private suspend fun handOver(current: LocalPlayer, next: LocalPlayer, start: Long, network: Network): Boolean {
+        val frame = current.transitionFrame()?.asImageBitmap()
+        if (player !== current || current.closing || change != null || isDestroyed ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || app.defaultNetwork != network) {
+            return false
+        }
+        next.measureStartup(start)
+        if (!current.failed) {
+            change = PlayerChange(current, current.paused)
+            next.awaitingPicture = true
+            current.pause()
+        } else {
+            stopTranscode(current)
+            current.close()
+        }
+        launchArt = frame ?: launchArt
+        frozen = frame != null
+        launchTime = start
+        presented = false
+        openTracks = false
+        player = next
+        return true
+    }
+
+    private fun settleChange(active: LocalPlayer, success: Boolean) {
+        val pending = change ?: return
+        if (active !== player) {
+            return
+        }
+        change = null
+        if (success) {
+            stopTranscode(pending.original)
+            pending.original.finishSwitch()
+            return
+        }
+        stopTranscode(active)
+        active.finishSwitch()
+        player = pending.original
+        presented = true
+        if (!pending.paused && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            pending.original.toggle()
+        }
+        Toast.makeText(this, R.string.quality_failed, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun stopTranscode(target: LocalPlayer) {
+        val id = target.transcodeId ?: return
+        val owner = target.origin?.owner ?: return
+        source.connectionFor(owner)?.stopTranscode(id)
+    }
+
+    private suspend fun loadStreamQualities(current: LocalPlayer): List<StreamQuality> {
+        val origin = current.origin ?: return emptyList()
+        if (!origin.fnos || origin.trailer) {
+            return emptyList()
+        }
+        val connection = source.connectionFor(origin.owner) ?: throw DownloadError(R.string.server_expired)
+        try {
+            return connection.streamQualities(origin.entry.key, origin.version.id)
+        } catch (failure: MediaException) {
+            throw DownloadError(failure.label())
+        } catch (_: IllegalStateException) {
+            currentCoroutineContext().ensureActive()
+            throw DownloadError(R.string.server_expired)
+        }
+    }
+
+    private fun streamOutput(current: LocalPlayer): StreamOutput {
+        current.sourceOutput?.let { return it }
+        val audioTracks = current.audio.filterNot { it.external }
+        val audioOrdinal = audioTracks.indexOfFirst { it.selected }.coerceAtLeast(0)
+        val audioTrack = audioTracks.getOrNull(audioOrdinal)
+        val subtitleTracks = current.subtitles.filterNot { it.external }
+        val selectedSubtitle = current.subtitles.firstOrNull { it.selected && !it.external }
+        val subtitleOrdinal = selectedSubtitle?.let { track -> subtitleTracks.indexOf(track).coerceAtLeast(0) } ?: 0
+        return StreamOutput(
+            duration = current.duration.coerceAtLeast(0).toDouble(),
+            audioIndex = audioTrack?.streamIndex?.takeIf { it >= 0 },
+            audioOrdinal = audioOrdinal,
+            subtitleIndex = selectedSubtitle?.streamIndex?.takeIf { it >= 0 },
+            subtitleOrdinal = subtitleOrdinal,
+            subtitleEnabled = selectedSubtitle != null,
+            stereo = (audioTrack?.channels ?: 2) <= 2,
+            sdr = !current.hdrDisplay || current.quality[QualityField.OUTPUT] != QualityChoice.AUTO,
+        )
+    }
+
+    private suspend fun switchStreamQuality(
+        current: LocalPlayer,
+        quality: StreamQuality?,
+        force: Boolean = false,
+        approved: Network? = null,
+    ) {
+        val origin = current.origin ?: return
+        if (!origin.fnos || origin.trailer || current !== player || current.closing) {
+            return
+        }
+        if (!force && (current.failed || current.completed || quality == current.streamQuality)) {
+            return
+        }
+        if (change != null || startingStream != null) { return }
+        val pinned = current.streamNetwork ?: return
+        val transfer = WifiTransfer(app)
+        val network = if (force) {
+            transfer.streamNetwork(approved)
+        } else {
+            val active = transfer.streamNetwork(pinned)
+            if (active != pinned) {
+                throw DownloadError(R.string.network_changed)
+            }
+            pinned
+        }
+        val connection = source.connectionFor(origin.owner) ?: throw DownloadError(R.string.server_expired)
+        val start = SystemClock.elapsedRealtime()
+        val position = current.displaySeconds.coerceAtLeast(0).let { seconds ->
+            if (current.duration > 0) {
+                seconds.coerceAtMost((current.duration - 1).coerceAtLeast(0))
+            } else {
+                seconds
+            }
+        }
+        val handoff = VersionHandoff(
+            position, current.duration, current.paused, current.speed,
+            current.quality, current.statistics, preserve = true,
+        )
+        val movie = source.reconnect(origin, network)
+        if (movie.network != network || current !== player || current.closing ||
+            (!force && (current.completed || current.failed))) {
+            throw DownloadError(R.string.network_changed)
+        }
+        val input = OnlineFile(movie, transfer.openSession(network))
+        startingStream = input
+        val oldId = current.transcodeId
+        var newId: String? = null
+        var pending: LocalPlayer? = null
+        var transferred = false
+        try {
+            if (quality != null) {
+                val id = UUID.randomUUID().toString()
+                newId = id
+                val output = streamOutput(current)
+                val stream = try {
+                    if (oldId != null) {
+                        connection.changeTranscode(id, oldId, origin.entry.key, origin.version.id,
+                            quality, position.toLong(), output)
+                    } else {
+                        connection.startTranscode(id, origin.entry.key, origin.version.id,
+                            quality, position.toLong(), output)
+                    }
+                } catch (failure: Throwable) {
+                    connection.stopTranscode(id)
+                    throw failure
+                }
+                withContext(Dispatchers.IO) {
+                    pending = LocalPlayer(applicationContext, movie.uri, null,
+                        library.captions.files(movie.uri), input, handoff = handoff,
+                        streamUrl = stream.address, transcodeId = stream.id, streamQuality = quality,
+                        sourceOutput = output)
+                }
+            } else {
+                withContext(Dispatchers.IO) {
+                    input.preparePlayback()
+                    pending = LocalPlayer(applicationContext, movie.uri, null,
+                        library.captions.files(movie.uri), input, handoff = handoff)
+                }
+            }
+            val invalid = player !== current || current.closing ||
+                (!force && (current.completed || current.failed)) ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                transfer.streamNetwork(network) != network
+            if (invalid) {
+                return
+            }
+            transferred = handOver(current, checkNotNull(pending), start, network)
+        } catch (failure: MediaException) {
+            throw DownloadError(failure.label())
+        } catch (_: IllegalStateException) {
+            currentCoroutineContext().ensureActive()
+            throw DownloadError(R.string.server_expired)
+        } finally {
+            if (startingStream === input) {
+                startingStream = null
+            }
+            if (!transferred) {
+                newId?.let(connection::stopTranscode)
+                pending?.close() ?: input.close()
+            }
+        }
+    }
+
+    private suspend fun retryStream(current: LocalPlayer, approved: Network?, wifi: Network?) {
+        val quality = current.streamQuality
+        if (current.transcodeId != null && quality != null) {
+            switchStreamQuality(current, quality, force = true, approved = approved)
+            return
+        }
         val origin = current.origin ?: return
         val movie = source.reconnect(origin, approved)
         currentCoroutineContext().ensureActive()
         if (current !== player || current.closing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             return
         }
-        val input = OnlineFile(movie, WifiTransfer(app).openSession(movie.network))
+        val transfer = WifiTransfer(app)
+        val session = if (wifi == null) {
+            transfer.openSession(movie.network)
+        } else {
+            if (wifi != movie.network || wifi != transfer.downloadNetwork() || current.paused) { return }
+            transfer.openSession(wifi, permitted = { it.allowsDownload() })
+        }
+        val input = OnlineFile(movie, session)
         startingStream = input
-        var pending: ParcelFileDescriptor? = null
         try {
-            withContext(Dispatchers.IO) { pending = input.open(applicationContext) }
+            withContext(Dispatchers.IO) { input.preparePlayback() }
             if (current === player && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                current.resumeStream(input, checkNotNull(pending))
+                current.resumeStream(input)
             ) {
-                pending = null
                 startingStream = null
             }
         } finally {
@@ -327,7 +598,6 @@ class MainActivity : ComponentActivity() {
                 startingStream = null
                 input.close()
             }
-            pending?.close()
         }
     }
 
@@ -344,6 +614,8 @@ class MainActivity : ComponentActivity() {
         }
         opening = true
         launchTime = SystemClock.elapsedRealtime()
+        presented = false
+        frozen = false
         launchArt = art
         startingPlayer = true
         failed = false
@@ -357,13 +629,14 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
                 openTracks = tracks
+                pending?.measureStartup(launchTime)
                 player = pending
                 pending = null
                 videoName = title
                 if (previousRotationAnimation == null) {
                     previousRotationAnimation = window.attributes.rotationAnimation
                     window.attributes = window.attributes.apply {
-                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
+                        rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE
                     }
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 }
@@ -423,13 +696,18 @@ class MainActivity : ComponentActivity() {
     private fun leavePlayback(next: Video? = null, online: OnlineMovie? = null) {
         val current = player ?: return
         startingStream?.close()
+        settleChange(current, true)
         current.release {
+            stopTranscode(current)
             if (isDestroyed || player !== current) {
                 return@release
             }
             player = null
             launchArt = null
             app.refreshPlayback(current.uri)
+            if (current.verifiedEnd && next == null && online == null && !source.sameSeason(current.origin)) {
+                current.origin?.let(source.catalog::completed)
+            }
             if (online != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 stream(online, false)
                 return@release
@@ -442,8 +720,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal fun syncDisplayMode(fps: Double?, enabled: Boolean) {
+        player?.let { playbackDisplay.sync(it, fps, enabled) }
+    }
     /** 离开播放器才恢复旋转与系统栏，连续切集不闪回竖屏。 */
     private fun restoreWindow() {
+        playbackDisplay.restore(player)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             show(WindowInsetsCompat.Type.systemBars())
@@ -479,10 +761,12 @@ class MainActivity : ComponentActivity() {
             source.refreshHome(reload = true)
         }
         backgroundAt = 0L
+        app.screenStarted()
     }
 
     /** 应用不可见时不继续播放声音。 */
     override fun onStop() {
+        app.screenStopped()
         backgroundAt = SystemClock.elapsedRealtime()
         cancelStart()
         player?.let { current ->
@@ -494,8 +778,12 @@ class MainActivity : ComponentActivity() {
 
     /** 页面销毁时释放尚未退出的播放器。 */
     override fun onDestroy() {
+        player?.let { settleChange(it, true) }
         app.detach()
-        player?.close()
+        player?.let { current ->
+            stopTranscode(current)
+            current.close()
+        }
         super.onDestroy()
     }
 }

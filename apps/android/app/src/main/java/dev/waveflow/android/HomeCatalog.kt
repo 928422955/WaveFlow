@@ -29,9 +29,21 @@ import uniffi.waveflow_mobile.MediaLibrary
 
 private const val HOME_FRESH_MS = 120_000L
 
-internal data class HomeTitle(val feed: ServerFeed, val item: HomeItem, val season: String? = null) {
+internal data class HomeTitle(
+    val feed: ServerFeed, val item: HomeItem,
+    val season: String? = item.seasonKey?.let { key -> feed.owner?.let { downloadId(it, key, "season") } },
+    val following: LibraryEntry? = null,
+) {
     val entry get() = item.entry
     val key = feed.id + ":" + entry.key
+    val searchText: String by lazy {
+        listOf(entry.name, entry.detail, entry.genres.joinToString(" "), item.library, item.originalTitle,
+            item.collection.orEmpty(), item.people.joinToString(" ")).joinToString(" ")
+    }
+    val seriesGroup: String? by lazy {
+        item.seasonKey?.let { directory -> feed.owner?.let { seriesGroup(it, directory) } }
+            ?: season ?: key.takeIf { entry.detail.startsWith("#") }
+    }
     val workKey = item.work?.takeUnless { it.startsWith("Episode:") } ?: key
     val playedAt: Long by lazy {
         try {
@@ -131,6 +143,7 @@ internal class ServerFeed(
         val visited = mutableSetOf<String>()
         val rows = linkedMapOf<String, HomeItem>()
         var requests = 0
+        var verifiedAccess = false
         while (folders.isNotEmpty()) {
             val (parent, label) = folders.removeFirst()
             if (!visited.add(parent)) {
@@ -142,7 +155,18 @@ internal class ServerFeed(
                 if (!connected() || ++requests > 1500) {
                     return null
                 }
-                val page = library.catalogPage(parent, offset)
+                val page = try {
+                    library.catalogPage(parent, offset)
+                } catch (failure: MediaException.Auth) {
+                    if (type != Provider.FN || parent.isEmpty() || offset != 0 || !connected()) {
+                        throw failure
+                    }
+                    if (!verifiedAccess) {
+                        library.children("")
+                        verifiedAccess = true
+                    }
+                    break
+                }
                 if (page.items.isNotEmpty() && !pages.add(page.items.first().entry.key to page.items.last().entry.key)) {
                     return null
                 }
@@ -175,42 +199,87 @@ internal class ServerFeed(
         private set
     var unavailable by mutableStateOf(false)
         private set
-    var playedEpisodes by mutableStateOf(emptyList<HomeTitle>())
+    var playedTitles by mutableStateOf(emptyList<HomeTitle>())
         private set
-    private var saveEpisodes: Job? = null
+    private var saveTitles: Job? = null
+    private var nextLookup: Job? = null
 
-    /** 仅记录实际进入播放的分集。持久账号可恢复展示信息，进度始终从原片断点读取。 */
-    fun noteEpisode(scope: CoroutineScope, origin: PlaybackOrigin) {
-        if (origin.owner != owner || expired || origin.entry.folder) {
-            return
-        }
-        val season = origin.season
-        if (season == null && !origin.entry.detail.startsWith("#")) {
+    /** 只登记真正播放的媒体原片，保留相邻分集的展示信息，不保存播放地址。 */
+    fun notePlayback(scope: CoroutineScope, origin: PlaybackOrigin) {
+        if (origin.trailer || origin.owner != owner || expired || !origin.entry.key.startsWith("video:") || origin.entry.folder) {
             return
         }
         val entry = origin.entry.copy(version = origin.version.id)
-        val item = HomeItem(entry, null, "", Instant.now().toString(), 0, emptyList(), null, "")
-        val title = HomeTitle(this, item, season)
-        playedEpisodes = (listOf(title) + playedEpisodes.filterNot { it.key == title.key }).take(48)
-        if (server != null) {
-            val rows = playedEpisodes.groupBy({ it.season.orEmpty() }, HomeTitle::item)
-            saveEpisodes?.cancel()
-            saveEpisodes = scope.launch { cache.replace("episodes:$id", rows) }
+        val item = HomeItem(entry, null, "", Instant.now().toString(), 0, emptyList(), null, "", origin.seasonKey)
+        val title = HomeTitle(this, item, origin.season, origin.following)
+        playedTitles = (listOf(title) + playedTitles.filterNot { it.key == title.key }).take(48)
+        persistTitles(scope)
+    }
+
+    /** 首页直接开播没有选集页上下文。在线自然完播后仅核对这一季，不探测原片或跨季。 */
+    fun findFollowing(scope: CoroutineScope, origin: PlaybackOrigin) {
+        val directory = origin.seasonKey ?: return
+        val library = connection ?: return
+        val route = posters.unmeteredRoute ?: return
+        val record = playedTitles.firstOrNull { it.entry.key == origin.entry.key } ?: return
+        if (expired || owner != origin.owner || record.following != null || !directory.startsWith("season:")) {
+            return
+        }
+        nextLookup?.cancel()
+        nextLookup = scope.launch {
+            val entries = try {
+                library.children(directory)
+            } catch (_: MediaException) {
+                return@launch
+            } catch (_: IllegalStateException) {
+                return@launch
+            }
+            ensureActive()
+            if (connection !== library || posters.unmeteredRoute != route || record !in playedTitles) {
+                return@launch
+            }
+            val current = entries.singleOrNull { it.key == record.entry.key && it.detail == record.entry.detail } ?: return@launch
+            val next = entries.adjacentTo(current) ?: return@launch
+            val prefix = record.entry.name.removeSuffix(current.name).removeSuffix(" · ")
+            val label = when {
+                prefix == record.entry.name || prefix.isBlank() -> "${next.detail} · ${next.name}"
+                prefix.endsWith("E${current.detail.removePrefix("#")}") ->
+                    "${prefix.substringBeforeLast("E")}E${next.detail.removePrefix("#")} · ${next.name}"
+                else -> "$prefix · ${next.detail} · ${next.name}"
+            }
+            playedTitles = playedTitles.map { if (it === record) { it.copy(following = next.copy(name = label)) } else { it } }
+            persistTitles(scope)
         }
     }
 
-    /** 按账号和季标识恢复最近播过的集，不把它们并入常规电影或剧集目录。 */
-    private suspend fun restoreEpisodes() {
+    /** 同一账号的记录与后继集在一次事务内写入，临时登录只留内存。 */
+    private fun persistTitles(scope: CoroutineScope) {
+        if (server != null) {
+            val rows = playedTitles.groupBy({ it.season.orEmpty() }, HomeTitle::item).toMutableMap()
+            for (record in playedTitles) {
+                val next = record.following ?: continue
+                rows["next:${record.entry.key}"] = listOf(record.item.copy(entry = next))
+            }
+            saveTitles?.cancel()
+            saveTitles = scope.launch { cache.replace("episodes:$id", rows) }
+        }
+    }
+
+    /** 相邻集仅用于完播推荐，不能作为实际观看记录恢复。 */
+    private suspend fun restoreTitles() {
         val account = server ?: return
-        if (playedEpisodes.isNotEmpty()) {
+        if (playedTitles.isNotEmpty()) {
             return
         }
         val saved = cache.read("episodes:$id") ?: return
-        if (saved.timestamp < account.savedAt || playedEpisodes.isNotEmpty()) {
+        if (saved.timestamp < account.savedAt || playedTitles.isNotEmpty()) {
             return
         }
-        playedEpisodes = saved.sections.flatMap { (season, entries) ->
-            entries.map { HomeTitle(this, it, season.ifEmpty { null }) }
+        playedTitles = saved.sections.filterKeys { !it.startsWith("next:") }.flatMap { (season, entries) ->
+            entries.map {
+                val next = saved.sections["next:${it.entry.key}"]?.singleOrNull()?.entry
+                HomeTitle(this, it, season.ifEmpty { null }, next)
+            }
         }.sortedByDescending { it.playedAt }
     }
 
@@ -237,7 +306,7 @@ internal class ServerFeed(
                     publish(snapshot.sections)
                     loading = false
                 }
-                restoreEpisodes()
+                restoreTitles()
                 indexLibrary(scope, library)
                 if (!force && snapshot != null && sections.isNotEmpty()) {
                     val age = System.currentTimeMillis() - snapshot.timestamp
@@ -265,9 +334,10 @@ internal class ServerFeed(
             } finally {
                 if (isActive) {
                     if (expired) {
+                        nextLookup?.cancel()
                         indexJob?.cancel()
-                        saveEpisodes?.cancel()
-                        playedEpisodes = emptyList()
+                        saveTitles?.cancel()
+                        playedTitles = emptyList()
                         index = emptyList()
                         indexing = false
                         sections = emptyMap()
@@ -285,8 +355,17 @@ internal class ServerFeed(
 
     /** 所有栏目一次发布，内容一致时 Compose 保留当前页码、滚动位置和位图。 */
     private fun publish(items: Map<String, List<HomeItem>>) {
-        sections = items.filterValues { it.isNotEmpty() }.mapValues { (_, rows) ->
-            rows.map { HomeTitle(this, it) }
+        val previous = sections
+        sections = items.filterValues { it.isNotEmpty() }.mapValues { (section, rows) ->
+            val old = previous[section].orEmpty()
+            if (old.size == rows.size && rows.indices.all { old[it].item == rows[it] }) {
+                old
+            } else {
+                val indexed = old.associateBy { it.entry.key }
+                rows.map { row ->
+                    indexed[row.entry.key]?.takeIf { it.item == row } ?: HomeTitle(this, row)
+                }
+            }
         }
     }
 
@@ -337,6 +416,7 @@ internal class ServerFeed(
 
     /** 网络消失时中断分页和轮询，保留当前快照并允许下次刷新。 */
     fun suspendNetwork() {
+        nextLookup?.cancel()
         indexJob?.cancel()
         indexJob = null
         job?.cancel()
@@ -347,9 +427,10 @@ internal class ServerFeed(
 
     /** 只关闭片架自己恢复的会话，临时连接由浏览器管理。 */
     override fun close() {
+        nextLookup?.cancel()
         job?.cancel()
         indexJob?.cancel()
-        saveEpisodes?.cancel()
+        saveTitles?.cancel()
         if (temporary == null) {
             connection?.close()
         }
@@ -427,22 +508,36 @@ internal class HomeCatalog(
     }
 
     /** 本机断点按账号、分集和版本读取；已完播和主动退回片头的记录也要遮住旧服务器快照。 */
-    private var localEpisodes by mutableStateOf(emptyList<HomeTitle>())
+    private var localTitles by mutableStateOf(emptyList<HomeTitle>())
 
-    /** 保存分集上下文，不会触发进度上传或刷新资料库。 */
-    fun noteEpisode(origin: PlaybackOrigin) {
-        feeds.firstOrNull { it.owner == origin.owner }?.noteEpisode(scope, origin)
+    /** 保存原片上下文，不会触发进度上传或刷新资料库。 */
+    fun notePlayback(origin: PlaybackOrigin) {
+        feeds.firstOrNull { it.owner == origin.owner }?.notePlayback(scope, origin)
     }
 
-    private val sections = listOf("Movie", "Series", "Resume").associateWith { type ->
+    /** 本机副本没有在线播放来源，缺集时绝不主动访问服务器。 */
+    fun completed(origin: PlaybackOrigin) {
+        if (!offline() && origin.seasonKey != null && origin.following == null) {
+            feeds.firstOrNull { it.owner == origin.owner }?.findFollowing(scope, origin)
+        }
+    }
+
+    private val history by derivedStateOf {
+        val records = localTitles.filter { it.feed in feeds && !it.feed.expired }
+        val online = feeds.flatMap { it.sections["Resume"].orEmpty() }
+        val watched = feeds.flatMap { it.sections["Movie"].orEmpty() }.filter { it.entry.finished && it.entry.updated.isNotEmpty() }
+            .map { it.copy(item = it.item.copy(date = it.entry.updated)) }
+        (records + online + watched).distinctBy { it.key }.filter { it.entry.finished || it.entry.position > 0 }
+            .sortedByDescending { it.playedAt }
+    }
+
+    private val sections = listOf("Movie", "Series", "Resume", "History").associateWith { type ->
         derivedStateOf {
-            val rows = feeds.flatMap { it.sections[type].orEmpty() }
-            if (type == "Resume") {
-                (localEpisodes.filter { it.feed in feeds && !it.feed.expired } + rows)
-                    .distinctBy { it.key }.filter { !it.entry.finished && it.entry.position > 0 }
-                    .sortedByDescending { it.playedAt }
-            } else {
-                rows.sortedByDescending { it.item.date }.distinctBy { it.item.work ?: it.key }
+            when (type) {
+                "History" -> history
+                "Resume" -> history.filterNot { it.entry.finished }
+                else -> feeds.flatMap { it.sections[type].orEmpty() }
+                    .sortedByDescending { it.item.date }.distinctBy { it.item.work ?: it.key }
             }
         }
     }
@@ -459,20 +554,24 @@ internal class HomeCatalog(
 
     init {
         scope.launch {
-            snapshotFlow { app.playbackRevision to feeds.flatMap { it.playedEpisodes } }.collectLatest { (_, episodes) ->
-                localEpisodes = withContext(Dispatchers.Default) {
+            snapshotFlow { app.playbackRevision to feeds.flatMap { it.playedTitles } }.collectLatest { (_, episodes) ->
+                localTitles = withContext(Dispatchers.Default) {
                     episodes.mapNotNull { title ->
                         val owner = title.feed.owner ?: return@mapNotNull null
                         val state = app.library.episodeState(owner, title.entry, null, title.entry.version)
                         if (state.played <= 0L) {
                             return@mapNotNull null
                         }
-                        val entry = title.entry.copy(position = state.position, finished = state.finished)
+                        val date = Instant.ofEpochMilli(state.played).toString()
+                        val entry = title.entry.copy(position = state.position, finished = state.finished, updated = date)
                         val progress = if (state.duration > 0 && state.position > 0) {
                             (100L * state.position / state.duration).toInt().coerceIn(1, 100)
                         } else { 0 }
-                        title.copy(item = title.item.copy(entry = entry, progress = progress,
-                            date = Instant.ofEpochMilli(state.played).toString()))
+                        val next = title.following?.takeIf { candidate ->
+                            val status = app.library.episodeState(owner, candidate, null)
+                            !status.finished && status.position == 0
+                        }
+                        title.copy(item = title.item.copy(entry = entry, progress = progress, date = date), following = next)
                     }
                 }
             }

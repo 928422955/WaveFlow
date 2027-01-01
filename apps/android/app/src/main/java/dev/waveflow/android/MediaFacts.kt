@@ -55,7 +55,9 @@ private fun mediaSection(label: Int): Int = when (label) {
     R.string.media_filename, R.string.media_added -> R.string.file_info
     R.string.audio, R.string.subtitles, R.string.audio_codec, R.string.audio_output, R.string.audio_track,
     R.string.subtitle_track -> R.string.tracks
-    R.string.decode_type, R.string.stream_ahead, R.string.frame_drops -> R.string.playback_status
+    R.string.decode_type, R.string.stream_ahead, R.string.frame_drops, R.string.first_frame_time, R.string.quality_cache,
+    R.string.resolve_stream, R.string.range_time, R.string.seek_time, R.string.rebuffer_time,
+    R.string.stream_stalls, R.string.first_stream_data, R.string.stream_read_rate -> R.string.playback_status
     else -> R.string.video_info
 }
 

@@ -22,6 +22,7 @@ const {
       <OnlineSubtitles v-if="online && playbackId && state?.loaded" :ref="ui.onlinePanel" :key="playbackId" :generation="playbackId" :item="subtitleItem" :duration="state.duration" :position="currentPosition" :profile="subtitleVersion" :preferred="preferredSub" @back="online=false" @close="panel=undefined" @applied="chooseExternal"/>
     <SubtitleTranscript v-else-if="dialogue && primarySubtitle?.external && state" :key="playbackId+':'+selectedSub" :track="selectedSub"
       :generation="playbackId" :position="currentPosition" :delay="state.subDelay" :language="primarySubtitle.lang || preferredSub"
+      :playback="state"
       v-model:anchor="syncAnchor" :calibrated="primarySubtitle.calibrated" @feedback="notice?.show(Captions,t($event))"
       @back="dialogue=false" @close="panel=undefined" @seek="seek($event,t('dialogue'))" @delay="adjustDelay"/>
     <SubtitleStylePanel v-else-if="styling"/>

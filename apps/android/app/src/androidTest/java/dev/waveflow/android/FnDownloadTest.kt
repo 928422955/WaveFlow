@@ -36,6 +36,7 @@ import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
@@ -173,12 +174,12 @@ class FnDownloadTest {
             }
             val paused = part.length()
             val resume = context.getString(R.string.download_continue)
-            val action = if (screen.onAllNodesWithText(resume).fetchSemanticsNodes().isNotEmpty()) {
-                resume
-            } else {
-                context.getString(R.string.retry)
+            val action = hasText(resume) or hasText(context.getString(R.string.retry))
+            screen.waitUntil(15_000) {
+                manager.activeNetwork == (context as WaveFlowApp).defaultNetwork &&
+                    screen.onAllNodes(action).fetchSemanticsNodes().size == 1
             }
-            click(action)
+            screen.onNode(action).performClick()
             screen.waitForIdle()
             assertTrue(runCatching { WifiTransfer(context as WaveFlowApp).downloadNetwork() }.exceptionOrNull() is DownloadError)
             assertEquals(resolved, resolutions.get())
@@ -186,21 +187,27 @@ class FnDownloadTest {
             assertEquals(paused, part.length())
         } finally {
             shell("svc wifi enable")
-            screen.waitUntil(15_000) {
-                active()?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-                    active()?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+            screen.waitUntil(45_000) {
+                active()?.allowsDownload() == true && manager.activeNetwork == (context as WaveFlowApp).defaultNetwork
             }
         }
+        assertEquals(resolved, resolutions.get())
+        assertEquals(downloaded, streams.get())
     }
 
     /** 整季取消其中一集，核对多版本选择、下载顺序和缺集时的停止行为。 */
     @Test
-    fun seasonWithGap() {
+    fun seasonWithGap() = downloadSeason(false)
+
+    @Test
+    fun damagedCopyAndMissingOriginal() = downloadSeason(true)
+
+    private fun downloadSeason(damage: Boolean) {
         val context = screen.activity.applicationContext
         val library = VideoLibrary(context)
         val journey = context.getSharedPreferences("test_journey", Context.MODE_PRIVATE)
         val priorCopies = journey.getStringSet("copies", emptySet()).orEmpty()
-        if (priorCopies.isNotEmpty() && InstrumentationRegistry.getArguments().getString("fixture") == "true") {
+        if (!damage && priorCopies.isNotEmpty() && InstrumentationRegistry.getArguments().getString("fixture") == "true") {
             val previous = library.videos().filter { it.downloaded && it.uri.toString() in priorCopies }
             runBlocking {
                 for (copy in previous) {
@@ -287,6 +294,9 @@ class FnDownloadTest {
                                 .setHeader("Content-Range", "bytes 0-0/${bytes.size}").setBody(Buffer().write(bytes, 0, 1))
                         }
                         requests.add(url.pathSegments[1] + ":" + url.queryParameter("MediaSourceId"))
+                        if (damage && (path == "/Videos/ep1/stream" || requests.size == 4)) {
+                            return MockResponse().setResponseCode(404)
+                        }
                         MockResponse().setHeader("Content-Type", "video/mp4").setBody(Buffer().write(bytes))
                     }
                     else -> MockResponse().setResponseCode(404)
@@ -340,6 +350,43 @@ class FnDownloadTest {
             assertEquals(listOf("ep1:hd", "ep2:second", "ep4:hd"), probes.toList())
             assertTrue(requests.isEmpty())
             click(context.getString(R.string.batch_start, 3))
+            if (damage) {
+                screen.waitUntil(30_000) { !source.running && requests.size == 3 }
+                assertEquals(listOf("ep1:hd", "ep2:second", "ep4:hd"), requests.toList())
+                val failed = source.downloads.single { it.item == "video:ep1" }
+                assertEquals(R.string.wrong_version, failed.error)
+                assertTrue(!failed.autoResume)
+                screen.runOnIdle { source.discard(failed) }
+                screen.waitUntil(8_000) { !source.restoring }
+                val copies = library.videos().filter { it.title in titles.values }.sortedBy { it.episode?.number }
+                assertEquals(listOf(2, 4), copies.map { it.episode?.number })
+                val copy = copies.first()
+                val file = File(requireNotNull(copy.uri.path))
+                RandomAccessFile(file, "rw").use { output ->
+                    output.write(bytes.first().toInt() xor 1)
+                }
+                assertEquals(R.string.copy_damaged, library.inspect(copy).issue)
+                screen.runOnIdle { assertTrue(source.repair(copy)) }
+                screen.waitUntil(12_000) { !source.running && requests.size == 4 }
+                assertTrue(file.exists() && file.length() == bytes.size.toLong())
+                assertEquals(R.string.copy_damaged, library.inspect(copy).issue)
+                val pending = source.downloads.single { it.item == "video:ep2" }
+                assertTrue(pending.repair)
+                screen.runOnIdle { source.retry(pending) }
+                screen.waitUntil(12_000) { !source.running && requests.size == 5 }
+                assertEquals(listOf("ep2:second", "ep2:second"), requests.takeLast(2))
+                assertArrayEquals(bytes, file.readBytes())
+                assertTrue(library.inspect(copy).issue == null)
+                assertEquals(1, subtitleRequests.get())
+                assertTrue(library.captions.files(copy.uri).single().delete())
+                assertTrue(library.inspect(copy).missingCaptions)
+                screen.runOnIdle { source.fetchCaptions(copy) }
+                screen.waitUntil(8_000) { !source.fetchingCaptions }
+                assertEquals(2, subtitleRequests.get())
+                assertTrue(!library.inspect(copy).missingCaptions)
+                assertEquals(5, requests.size)
+                return
+            }
             screen.waitUntil(30_000) { library.videos().count { it.title in titles.values } == 3 }
             assertEquals(listOf("ep1:hd", "ep2:second", "ep4:hd"), requests.toList())
             val copies = library.videos().filter { it.title in titles.values }.sortedBy { it.episode?.number }

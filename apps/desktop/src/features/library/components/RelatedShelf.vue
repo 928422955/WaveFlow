@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import CastShelf from './CastShelf.vue'
+import PersonProfile from './PersonProfile.vue'
 import ShelfNavigation from './ShelfNavigation.vue'
 import { fileKey } from '../model/movieGroups'
 import MediaInfo from './MediaInfo.vue'
@@ -23,6 +24,7 @@ const {
         <h2 class="cut">{{relatedHeading}}</h2>
         <button v-if="filmography" class="see-all" data-testid="close-person" @click="filmography=undefined">{{t('close')}}</button>
       </div>
+      <PersonProfile v-if="filmography" :person="filmography.person" :source="selectionSource" :items="related"/>
       <div v-if="filmography && !related.length" class="row" role="status" data-testid="person-status">
         <small>{{t(filmography.status==='loading'?'loading':filmography.status==='failed'?'personFailed':'noPersonFilms')}}</small>
         <button v-if="filmography.status==='failed'" class="see-all" data-testid="retry-person" @click="featurePerson(filmography.person)">{{t('retry')}}</button>

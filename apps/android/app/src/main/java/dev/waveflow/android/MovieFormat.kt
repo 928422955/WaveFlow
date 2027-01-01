@@ -159,15 +159,6 @@ internal fun MovieFormat(
             Icon(painterResource(R.drawable.ic_down), null, Modifier.size(14.dp), Muted)
         }
     }
-    val quality = when (media?.resolution?.substringBefore(" × ")?.toIntOrNull()) {
-        7680, 8192 -> "8K"
-        3840, 4096 -> "4K"
-        1920 -> "FHD"
-        1280 -> "HD"
-        else -> null
-    }
-    val marks = remember(media) { media?.audio.orEmpty().mapNotNull { it.audioMark() }.distinct() }
-    val stereo = media?.audio.orEmpty().any { it.channels == 2 }
     FlowRow(Modifier.fillMaxWidth().testTag("movie-format"), horizontalArrangement = Arrangement.spacedBy(11.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         if (media != null) {
@@ -177,21 +168,27 @@ internal fun MovieFormat(
             if (media.audio.isNotEmpty()) {
                 TrackSummary(media.audio, true, busy, playWithTracks)
             }
-            if (quality != null) {
-                FormatMark(quality, resolution = true)
-            }
-            if (media.dynamicRange.isNotBlank()) {
-                FormatMark(media.dynamicRange)
-            }
-            for (mark in marks) {
-                FormatMark(mark)
-            }
-            if (stereo) {
-                FormatMark(stringResource(R.string.audio_stereo))
-            }
+            MediaMarks(media)
         }
         if (downloaded) {
             Icon(painterResource(R.drawable.ic_download), stringResource(R.string.downloaded), Modifier.size(15.dp), Orange)
         }
     }
+}
+
+@Composable
+internal fun MediaMarks(media: EpisodeMedia) {
+    val quality = when (media.resolution.substringBefore(" × ").toIntOrNull()) {
+        7680, 8192 -> "8K"
+        3840, 4096 -> "4K"
+        1920 -> "FHD"
+        1280 -> "HD"
+        else -> null
+    }
+    val marks = remember(media) { media.audio.mapNotNull { it.audioMark() }.distinct() }
+    if (quality != null) { FormatMark(quality, resolution = true) }
+    if (media.videoCodec.isNotBlank()) { FormatMark(media.videoCodec) }
+    if (media.dynamicRange.isNotBlank()) { FormatMark(media.dynamicRange) }
+    for (mark in marks) { FormatMark(mark) }
+    if (media.audio.any { it.channels == 2 }) { FormatMark(stringResource(R.string.audio_stereo)) }
 }

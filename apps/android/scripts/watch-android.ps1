@@ -3,18 +3,22 @@ param(
     [switch]$Smoke,
     [string]$AndroidRoot = 'E:\Android',
     [switch]$Status,
-    [switch]$Stop
+    [switch]$Stop,
+    [ValidateSet('emulator-5572', 'emulator-5574')]
+    [string]$Device = 'emulator-5572'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $root '..\..'))
 $shared = Join-Path $root '..\..\crates\waveflow-core'
 $AndroidRoot = (Resolve-Path -LiteralPath $AndroidRoot).Path
 $output = Join-Path $AndroidRoot 'WaveFlow\debug'
 $workspace = Join-Path $output 'workspace\apps\android'
 $sourceFolders = @('app\src','core\offline\src','native\src','gradle')
+$sharedFolders = @('..\..\crates\waveflow-core\src\sources','..\..\crates\waveflow-core\src\fnos')
 $state = Join-Path $output 'local-check'
-$device = 'emulator-5572'
+$expected = if ($Device -eq 'emulator-5574') { 'WaveFlow_Series_37' } else { 'WaveFlow_API37' }
 $package = 'dev.waveflow.android.debug'
 $statusPath = Join-Path $state 'status.json'
 $stopPath = Join-Path $state 'stop'
@@ -58,7 +62,7 @@ function Invoke-Checked([string]$Command, [string[]]$Arguments) {
 <# 在任何安装或网络操作之前核对专用模拟器身份，不启动或切换其他设备。 #>
 function Assert-Device {
     $name = adb -s $device emu avd name | Select-Object -First 1
-    if (!$name -or $name.Trim() -ne 'WaveFlow_API37' -or
+    if (!$name -or $name.Trim() -ne $expected -or
         (adb -s $device shell getprop ro.kernel.qemu) -ne '1' -or
         (adb -s $device shell getprop ro.build.version.sdk) -ne '37' -or
         (adb -s $device shell getprop ro.product.cpu.abi) -ne 'x86_64' -or
@@ -70,29 +74,37 @@ function Assert-Device {
 <# 仅在指定的 Android 17 模拟器上执行本地交互回归，不改变网络或登录状态。 #>
 function Invoke-Smoke {
     Assert-Device
+    Invoke-Checked 'adb' @('-s',$device,'shell','am','force-stop',$package)
+    Invoke-Checked 'adb' @('-s',$device,'shell','settings','put','system','accelerometer_rotation','0')
+    Invoke-Checked 'adb' @('-s',$device,'shell','settings','put','system','user_rotation','0')
     Invoke-Checked 'adb' @('-s',$device,'shell','test','-s','/sdcard/Download/WaveFlow-fixture.mp4')
+    Invoke-Checked 'adb' @('-s',$device,'shell','test','-s','/sdcard/Download/WaveFlow-Letterbox.mkv')
     $suite = @(
-        'LibraryPlaybackTest','HomeCacheTest','CollectionTest','SubtitleSearchTest',
+        'LibraryPlaybackTest','HomeCacheTest','CollectionTest','SubtitleSearchTest','PlaybackBatchTest',
         'LibraryStateTest#offlineActions','LibraryStateTest#headerFollowsScroll','LibraryStateTest#playbackDirectory',
-        'LibraryStateTest#gestureSettings','PlaybackSessionTest',
+        'LibraryStateTest#gestureSettings','LibraryStateTest#playbackQuality','PlaybackSessionTest',
         'MobileInteractionTest#movieOverviewAndToolbar',
         'MobileInteractionTest#trackSelectionKeepsColumnsAligned',
         'MobileInteractionTest#downloadsOpenFromProfileAndStorage'
     ) | ForEach-Object { "dev.waveflow.android.$_" }
     $report = adb -s $device shell am instrument -w -e isolated true -e fixture true -e class ($suite -join ',') "$package.test/androidx.test.runner.AndroidJUnitRunner"
-    if ($LASTEXITCODE -or !($report -match '^OK \(28 tests\)')) {
+    if ($LASTEXITCODE -or !($report -match '^OK \(43 tests\)')) {
         $summary = $report | Where-Object { $_ -match 'Error in |Exception|AssertionError|Tests run:|INSTRUMENTATION_|at dev\.waveflow' } | Select-Object -First 12
         throw "Android 17: $($summary -join [Environment]::NewLine)"
     }
-    Write-Host 'Android 17: OK (28 tests)'
+    Write-Host 'Android 17: OK (43 tests)'
 }
 
 <# 让 Kotlin 源码和生成代码同盘，仅同步构建输入，删除仅限副本中的过期源码。 #>
 function Sync-BuildInputs {
     $files = @('build.gradle.kts','settings.gradle.kts','gradle.properties','gradlew.bat',
         'app\build.gradle.kts','app\proguard-rules.pro','core\offline\build.gradle.kts',
-        'native\Cargo.toml','native\Cargo.lock','..\..\crates\waveflow-core\src\sources.rs',
-        '..\..\crates\waveflow-core\src\fnos\client.rs')
+        'native\Cargo.toml','native\Cargo.lock','..\..\crates\waveflow-core\src\sources.rs')
+    foreach ($folder in $sharedFolders) {
+        $files += Get-ChildItem -LiteralPath "$root\$folder" -Recurse -File | ForEach-Object {
+            '..\..\' + $_.FullName.Substring($repoRoot.Length + 1)
+        }
+    }
     foreach ($folder in $sourceFolders) {
         $files += Get-ChildItem -LiteralPath "$root\$folder" -Recurse -File | ForEach-Object {
             $_.FullName.Substring($root.Length + 1)
@@ -222,7 +234,8 @@ try {
     Add-Watch "$root\app" 'proguard-rules.pro'
     Add-Watch "$root\native" 'Cargo.*'
     Add-Watch "$shared\src" 'sources.rs'
-    Add-Watch (Join-Path $shared 'src\fnos') 'client.rs'
+    Add-Watch (Join-Path $shared 'src\sources') '*' $true
+    Add-Watch (Join-Path $shared 'src\fnos') '*' $true
     Add-Watch $PSScriptRoot 'check-*.ps1'
     Add-Watch $state 'stop'
     while (!(Test-Path -LiteralPath $stopPath)) {

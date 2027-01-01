@@ -6,6 +6,10 @@ import { getVersion } from '@tauri-apps/api/app'
 import { open } from '@tauri-apps/plugin-dialog'
 import { ArrowLeft, ChevronRight, CircleArrowUp, CirclePlay, Folder, Server, SlidersHorizontal, Subtitles, Trash2, AudioLines } from 'lucide-vue-next'
 import WindowButtons from '@/components/WindowButtons.vue'
+import EqualizerSettings from './EqualizerSettings.vue'
+import CaptionSettings from './CaptionSettings.vue'
+import ShaderSettings from './ShaderSettings.vue'
+import DesktopSettings from './DesktopSettings.vue'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import { byteSize } from '@/shared/media/playbackStats'
 import { audioRoute, channelChoices, modeChoices, outputKey } from '@/shared/media/audioRoute'
@@ -86,7 +90,7 @@ watch(endpoint,target=>{
 },{immediate:true})
 
 /** 仅保存正在显示的端点，切换设备或暂时掉线不覆盖其他配置。 */
-function saveOutput(key:'channels'|'nightMode'|'mode',value:string) {
+function saveOutput(key:'channels'|'nightMode'|'mode'|'eq'|'replayGain',value:string) {
   localStorage.setItem(outputKey(endpoint.value,key),value)
   output.value=audioRoute(endpoint.value,name=>localStorage.getItem(name),'')
 }
@@ -120,7 +124,7 @@ const subOptions=computed(()=>[{value:'zh',label:'简体中文'},{value:'zh-Hant
 const deviceOptions=computed(()=>[{value:'auto',label:t('defaultDevice')},...devices.value.map(([value,label])=>({value,label:label||value}))])
 const rates=[0.5,0.75,1,1.25,1.5,1.75,2].map(rate=>({value:String(rate),label:rate+'×'}))
 const colors=reactive(['brightness','contrast','saturation'].map(key=>({key,value:setting(key,'0')})))
-const presets=computed(()=>['standard','warm','serif','contrast'].map(value=>({value,label:t('subPresets.'+value)})))
+const presets=computed(()=>['standard','warm','serif','contrast','custom'].map(value=>({value,label:t(value==='custom'?'eq_custom':'subPresets.'+value)})))
 
 /** 清理需要用户逐类确认；某类读取失败不影响其他类别。 */
 async function readCache(kind:CacheKind,clear=false) {
@@ -214,6 +218,7 @@ onMounted(async()=>{
           <template v-if="section==='general'">
             <small>{{t('settings.ui')}}</small>
             <slot name="general"/>
+            <DesktopSettings :version="version"/>
             <small>{{t('settings.cache')}}</small>
             <div v-for="kind in caches" :key="kind" class="pref">
               <span>{{t('settings.'+kind)}}
@@ -261,10 +266,12 @@ onMounted(async()=>{
             <div class="pref">{{t('outputDevice')}}<ChoiceMenu :model-value="availableOutput(device,devices)" test-id="default-device" :options="deviceOptions" :label="t('outputDevice')" @update:model-value="device=$event"/></div>
             <div v-if="endpoint.startsWith('wasapi/')" class="pref">
               <span>{{t('outputMode')}}<small v-if="output.mode==='bitstream'">{{t('bitstreamHint')}}</small></span>
-              <ChoiceMenu :model-value="output.mode" test-id="default-mode" :options="modeChoices(t)" :label="t('outputMode')" @update:model-value="saveOutput('mode',$event)"/>
+              <span v-if="output.processing">{{t('effectsPcm')}}</span>
+              <ChoiceMenu v-else :model-value="output.mode" test-id="default-mode" :options="modeChoices(t)" :label="t('outputMode')" @update:model-value="saveOutput('mode',$event)"/>
             </div>
             <div class="pref">{{t('channelMode')}}<ChoiceMenu :model-value="output.channels" test-id="default-channels" :options="channelChoices(t)" :label="t('channelMode')" @update:model-value="saveOutput('channels',$event)"/></div>
             <label class="pref auth-choice"><span>{{t('nightMode')}}<small>{{t('nightModeHelp')}}</small></span><input :checked="output.night" type="checkbox" role="switch" data-testid="default-night" @change="saveOutput('nightMode',String(!output.night))"/></label>
+            <EqualizerSettings :bands="output.eq" :gain="output.replayGain" @save="saveOutput"/>
             <small>{{t('picture')}}</small>
             <div class="pref">{{t('decode')}}<ChoiceMenu v-model="decoder" test-id="default-decoder" :label="t('decode')" :options="[{value:'auto',label:t('transferAuto')},{value:'compatible',label:t('compatibleDecode')},{value:'software',label:t('soft')}]"/></div>
             <div class="pref">{{t('hdrMode')}}<ChoiceMenu :model-value="sdr?'sdr':'auto'" test-id="default-hdr" :options="[{value:'auto',label:t('followDisplay')},{value:'sdr',label:t('mapSdr')}]" label="HDR" @update:model-value="sdr=$event==='sdr'"/></div>
@@ -277,6 +284,7 @@ onMounted(async()=>{
               <label v-for="item in processing" :key="item.id" class="pref auth-choice">
                 {{t(item.label)}}<input v-model="item.enabled" type="checkbox" role="switch" :data-testid="item.id"/>
               </label>
+              <ShaderSettings/>
             </template>
             <label class="pref auth-choice"><span>{{t('matchRefresh')}}<small>{{t('refreshHint')}}</small></span><input v-model="matchRefresh" type="checkbox" role="switch" data-testid="match-refresh"/></label>
             <label class="pref auth-choice">{{t('dimDisplays')}}<input v-model="dimDisplays" type="checkbox" role="switch" data-testid="dim-displays"/></label>
@@ -309,7 +317,8 @@ onMounted(async()=>{
             <small>{{t('settings.display')}}</small>
             <div class="pref">{{t('subPreset')}}<ChoiceMenu v-model="preset" test-id="default-preset" :options="presets" :label="t('subPreset')"/></div>
             <label class="pref">{{t('scale')}}<span class="row"><input v-model="scale" type="range" min=".5" max="2.5" step=".1"/><output>{{Number(scale).toFixed(1)}}×</output></span></label>
-            <div class="sample" :class="preset" :style="{fontSize:20*Number(scale)+'px'}">{{t('settings.preview')}}</div>
+            <CaptionSettings v-if="preset==='custom'" :scale="Number(scale)" @reset="preset='standard';scale='1'"/>
+            <div v-else class="sample" :class="preset" :style="{fontSize:20*Number(scale)+'px'}">{{t('settings.preview')}}</div>
           </template>
           <div v-else id="update-panel"></div>
         </div>

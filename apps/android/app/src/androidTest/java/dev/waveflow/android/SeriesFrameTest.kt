@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -79,17 +80,22 @@ class SeriesFrameTest {
         val frames = mutableListOf<Long>()
         val costs = mutableListOf<List<Long>>()
         val offsets = mutableListOf<Long>()
+        val deadlines = mutableListOf<Long>()
+        var lost = 0
         var started = 0L
         var lastVsync = -1L
-        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
             val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
             val vsync = metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP)
             if (vsync != lastVsync && duration > 0 && metrics.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
                 lastVsync = vsync
                 offsets.add((vsync - started) / 1_000_000)
                 frames.add(duration)
+                lost += dropped
+                deadlines.add(if (Build.VERSION.SDK_INT >= 31) { metrics.getMetric(FrameMetrics.DEADLINE) } else { -1L })
                 costs.add(listOf(FrameMetrics.UNKNOWN_DELAY_DURATION, FrameMetrics.ANIMATION_DURATION,
-                    FrameMetrics.LAYOUT_MEASURE_DURATION, FrameMetrics.DRAW_DURATION)
+                    FrameMetrics.LAYOUT_MEASURE_DURATION, FrameMetrics.DRAW_DURATION, FrameMetrics.SYNC_DURATION,
+                    FrameMetrics.COMMAND_ISSUE_DURATION)
                     .map { metrics.getMetric(it) / 1_000_000 })
             }
         }
@@ -108,6 +114,8 @@ class SeriesFrameTest {
                 }
                 started = System.nanoTime()
                 offsets.clear()
+                deadlines.clear()
+                lost = 0
                 frames.clear()
                 costs.clear()
                 host.window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
@@ -116,7 +124,7 @@ class SeriesFrameTest {
             try {
                 SystemClock.sleep(950)
                 awaitReady {
-                    val opened = if (movie) { source.editions?.video?.key == title.entry.key } else { source.folder?.show != null }
+                    val opened = if (movie) { source.editions?.video?.key == title.entry.key } else { source.folder?.show?.key == title.entry.key }
                     opened && !source.loading
                 }
             } finally {
@@ -124,10 +132,13 @@ class SeriesFrameTest {
             }
             val ordered = frames.sorted()
             check(ordered.isNotEmpty())
-            val entrance = frames.filterIndexed { index, _ -> offsets[index] <= 300 }
+            val entrance = frames.indices.filter { offsets[it] in 0L..300L }
+            val measured = frames.indices.filter { deadlines[it] > 0L }
+            val missed = measured.filter { frames[it] > deadlines[it] }
             val report = "$section round=$round frames=${ordered.size} over32ms=${ordered.count { it > 32_000_000 }} " +
-                "p95=${ordered[(ordered.size - 1) * 95 / 100] / 1000}us worst=${ordered.last() / 1000}us " +
-                "delay/animation/layout/draw=${costs[frames.indexOf(ordered.last())]}ms " +
+                "missed=${missed.size}/${measured.size} lost=$lost firstMissed=${missed.count { it in entrance }} " +
+                "p95=${ordered[(ordered.size * 95 + 99) / 100 - 1] / 1000}us worst=${ordered.last() / 1000}us " +
+                "delay/animation/layout/draw/sync/command=${costs[frames.indexOf(ordered.last())]}ms " +
                 "first300ms=${entrance.size} slowAt=${offsets.filterIndexed { index, _ -> frames[index] > 32_000_000 }}ms\n"
             instrumentation.sendStatus(0, Bundle().apply { putString("stream", report) })
             instrumentation.runOnMainSync { host.onBackPressedDispatcher.onBackPressed() }

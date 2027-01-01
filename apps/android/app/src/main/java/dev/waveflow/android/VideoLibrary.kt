@@ -19,7 +19,7 @@ import uniffi.waveflow_mobile.Original
 
 internal data class PendingWatch(val uri: Uri, val revision: Long, val watch: LocalWatch?)
 internal data class CopyKey(val id: String, val item: String, val version: String)
-internal data class CopyCheck(val issue: Int? = null, val tracks: Int = 0)
+internal data class CopyCheck(val issue: Int? = null, val tracks: Int = 0, val missingCaptions: Boolean = false)
 
 internal data class EpisodeState(
     val entry: LibraryEntry,
@@ -91,6 +91,7 @@ internal class VideoLibrary(context: Context) {
         }
         history.edit {
             putInt(key, position)
+            putLong("played:$key", System.currentTimeMillis())
             putBoolean("finished:$uri", finished)
             if (uri.scheme != "file" || duration <= 0) {
                 return@edit
@@ -139,7 +140,33 @@ internal class VideoLibrary(context: Context) {
         if (key !in history.getStringSet("videos", emptySet()).orEmpty() || !file.isFile) {
             return false
         }
-        return validSize(key, file.length())
+        return validSize(key, file.length()) && validSample(key, file)
+    }
+
+    private fun validSample(key: String, file: File): Boolean {
+        val saved = history.getLong("sample:$key", -1)
+        if (saved < 0L) {
+            return true
+        }
+        return try {
+            sampleCopy(file) == saved
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    fun repairTask(video: Video): Download? {
+        val key = video.uri.toString()
+        val id = video.uri.lastPathSegment ?: return null
+        if (!video.downloaded || video.uri != copyUri(id)) {
+            return null
+        }
+        val item = history.getString("item:$key", null) ?: return null
+        val version = history.getString("version:$key", null) ?: return null
+        val original = Original(version, history.getString("edition:$key", null) ?: video.title,
+            history.getString("baseline:$key", null), video.position, video.bytes.takeIf { it > 0L }, history.chapters(key))
+        return Download(id, item, video.title, original, episode = video.episode, info = video.info,
+            account = history.getString("account:$key", null), repair = true)
     }
 
     /** 播放前核对已经打开的描述符，避免截断的影片被误记为自然完播。 */
@@ -165,7 +192,11 @@ internal class VideoLibrary(context: Context) {
                     return unavailable
                 }
             }
-            CopyCheck(tracks = captions.files(video.uri).size)
+            if (!validSample(video.uri.toString(), file)) {
+                return CopyCheck(R.string.copy_damaged)
+            }
+            val files = captions.files(video.uri)
+            CopyCheck(tracks = files.size, missingCaptions = captions.missing(file.name, files))
         } catch (_: IOException) {
             unavailable
         } catch (_: SecurityException) {
@@ -273,6 +304,9 @@ internal class VideoLibrary(context: Context) {
             putString("name:$key", name)
             if (task != null) {
                 putLong("length:$key", bytes)
+                putLong("sample:$key", sampleCopy(File(requireNotNull(uri.path))))
+                putString("edition:$key", task.version.title)
+                putString("account:$key", task.account)
                 putInfo(key, task.info)
                 putChapters(key, task.version.chapters)
             }
@@ -460,7 +494,8 @@ internal class VideoLibrary(context: Context) {
             for (field in listOf("name", "added", "aspect", "favorite", "length", "local-size", "resolution", "aid", "sid")) {
                 remove("$field:$key")
             }
-            for (field in listOf("item", "version", "chapters", "online-label", "last-sid", "second", "framing")) {
+            for (field in listOf("item", "version", "chapters", "online-label", "last-sid", "second", "framing",
+                "sample", "edition", "account")) {
                 remove("$field:$key")
             }
             if (history.getString("uri", null) == key) {

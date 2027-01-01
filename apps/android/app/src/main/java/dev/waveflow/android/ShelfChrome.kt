@@ -95,10 +95,12 @@ internal fun Modifier.frostedTop(height: Dp, reveal: () -> Float): Modifier {
     val strip = rememberGraphicsLayer()
     return drawWithCache {
         val edge = height.toPx().coerceAtMost(size.height)
-        val sample = IntSize((size.width / 2).toInt(), ((edge + 16.dp.toPx()) / 2).toInt())
+        val factor = if (size.width > 1080) { 3f } else { 2f }
+        val sample = IntSize((size.width / factor).toInt(), ((edge + 16.dp.toPx()) / factor).toInt())
         val blur = Build.VERSION.SDK_INT >= 31 && sample.width > 0 && sample.height > 0
         if (blur) {
-            strip.renderEffect = BlurEffect(6.dp.toPx(), 6.dp.toPx(), TileMode.Clamp)
+            val radius = 12.dp.toPx() / factor
+            strip.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
         }
         onDrawWithContent {
             val progress = reveal().coerceIn(0f, 1f)
@@ -115,10 +117,10 @@ internal fun Modifier.frostedTop(height: Dp, reveal: () -> Float): Modifier {
             clipRect(bottom = edge) {
                 if (blur) {
                     strip.record(size = sample) {
-                        scale(0.5f, pivot = Offset.Zero) { drawLayer(scene) }
+                        scale(1f / factor, pivot = Offset.Zero) { drawLayer(scene) }
                     }
                     strip.alpha = progress
-                    scale(2f, pivot = Offset.Zero) { drawLayer(strip) }
+                    scale(factor, pivot = Offset.Zero) { drawLayer(strip) }
                 }
                 drawRect(Ink, alpha = progress * if (blur) { 0.64f } else { 0.96f })
                 drawLine(Color.White, Offset(0f, edge - 0.5f), Offset(size.width, edge - 0.5f), alpha = 0.12f * progress)

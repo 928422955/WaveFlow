@@ -1,4 +1,9 @@
 export default {
+  alignDialogue:'自动对齐',
+  analyzingDialogue:'正在比对台词…',
+  alignmentUnknown:'未找到固定偏移',
+  alignmentMatches:'对白已对齐',
+  applyOffset:'应用偏移 {offset} 秒',
   syncAll:'整片',
   syncDrift:'两点校准',
   syncCut:'从这句起',

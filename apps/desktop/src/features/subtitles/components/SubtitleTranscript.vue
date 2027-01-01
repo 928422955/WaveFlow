@@ -3,11 +3,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { ArrowLeft, LocateFixed, RotateCcw, ThumbsUp, ThumbsDown, X } from 'lucide-vue-next'
-import { clock, type CachedSubtitle } from '@/shared/media/domain'
+import { clock, type CachedSubtitle, type Snapshot } from '@/shared/media/domain'
+import DialogueAlignment from './DialogueAlignment.vue'
 
 interface Cue {start:number;end:number;text:string}
 interface Anchor {start:number;offset:number}
-const props=defineProps<{generation:number;position:number;delay:number;language:string;track?:number;calibrated?:boolean;candidate?:CachedSubtitle;request?:string;busy?:boolean;canRate?:boolean;vote?:-1|1}>()
+const props=defineProps<{generation:number;position:number;delay:number;language:string;track?:number;playback?:Snapshot;calibrated?:boolean;candidate?:CachedSubtitle;request?:string;busy?:boolean;canRate?:boolean;vote?:-1|1}>()
 const emit=defineEmits<{back:[],close:[],seek:[seconds:number],delay:[seconds:number],apply:[],resolved:[id?:number],rate:[vote:-1|1],feedback:[message:string]}>()
 const anchor=defineModel<Anchor>('anchor')
 const modes=['syncAll','syncDrift','syncCut'] as const
@@ -26,6 +27,17 @@ const rowHeight=58
 const first=computed(()=>Math.max(0,Math.floor(offset.value/rowHeight)-3))
 const visible=computed(()=>cues.value.slice(first.value,first.value+18))
 const time=computed(()=>props.position-props.delay)
+const alignmentKey=computed(()=>{
+  const state=props.playback
+  if (!state?.loaded || state.failed || state.ended || (state.network && (!state.paused || state.conserve || state.cache<8)) || state.duration<135 || state.buffering ||
+    state.seeking || state.avsync==null || Math.abs(state.avsync)>0.1 || props.calibrated || cues.value.length<24) {
+    return
+  }
+  const audio=state.tracks.find(track=>track.kind==='audio' && track.selected && !track.external)
+  if (audio) {
+    return [props.generation,props.track,props.delay,audio.id,state.audioDelay,state.network?props.position:''].join(':')
+  }
+})
 let active=true
 onBeforeUnmount(()=>{active=false})
 
@@ -100,11 +112,15 @@ async function revise(edit:'undo'|'reset'|{apply:{first:Anchor;second?:Anchor}})
 }
 
 /** 整片使用绝对延迟，分段和两点模式仅校正扣除已有延迟后的差值。 */
+function applyOffset(value:number) {
+  previous.value=props.delay
+  emit('delay',value)
+}
+
 function align(start:number) {
   warning.value=''
   if (mode.value==='syncAll') {
-    previous.value=props.delay
-    emit('delay',props.position-start)
+    applyOffset(props.position-start)
     return
   }
   const point={start,offset:time.value-start}
@@ -151,6 +167,9 @@ onMounted(load)
     <div v-if="!candidate && !failed && !pending" class="sync-modes" role="group" :aria-label="t('dialogue')">
       <button v-for="item in modes" :key="item" :data-testid="item" :aria-pressed="mode===item" :disabled="editing" @click="selectMode(item)">{{t(item)}}</button>
     </div>
+    <small v-if="mode==='syncAll' && playback?.network && !playback.paused && playback.duration>=135 && !calibrated && cues.length>=24">{{t('studio.pause')}}</small>
+    <DialogueAlignment v-if="mode==='syncAll' && alignmentKey && track" :key="alignmentKey"
+      :generation="generation" :track="track" :language="language" :delay="delay" @apply="applyOffset"/>
     <small v-if="warning || mode==='syncDrift'" role="status" class="sync-hint">{{warning?t(warning):anchor?t('syncNext',{time:clock(anchor.start+delay)}):t('syncFirst')}}</small>
     <small v-if="failed || pending" role="status" class="sub-status">{{t(failed?'cueUnavailable':'loading')}}</small>
     <div v-else ref="pane" class="panel-scroll spacer" @scroll="offset=($event.currentTarget as HTMLElement).scrollTop">

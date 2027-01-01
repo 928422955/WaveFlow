@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import QualityPanel from './QualityPanel.vue'
+import LivePicture from './LivePicture.vue'
+import FrameControls from './FrameControls.vue'
+import PictureStyles from './PictureStyles.vue'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import { ChevronRight } from 'lucide-vue-next'
 import { usePlaybackUi } from '../composables/playbackContext'
@@ -29,6 +32,9 @@ const {
     <button :ref="ui.colorButton" data-testid="picture-colors" @click="showColors(true)">
       <span class="spacer">{{t('colorSettings')}}</span><ChevronRight/>
     </button>
+    <PictureStyles/>
+    <LivePicture/>
+    <FrameControls/>
     <small v-if="adjustmentFailed" role="status">{{t('adjustError')}}</small>
   </div>
 </template>

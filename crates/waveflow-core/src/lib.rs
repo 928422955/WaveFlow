@@ -11,6 +11,10 @@ pub mod history;
 #[cfg(feature = "desktop")]
 pub mod library;
 #[cfg(feature = "desktop")]
+mod local_audio;
+#[cfg(feature = "desktop")]
+pub use local_audio::local as is_local_disk_path;
+#[cfg(feature = "desktop")]
 pub mod metadata;
 #[cfg(feature = "desktop")]
 pub mod player;

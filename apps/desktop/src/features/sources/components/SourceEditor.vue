@@ -7,6 +7,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { sharedFolder, type ProviderKind } from '../model/sharedFolder'
 import { isMediaServer, type Item, type Source } from '@/shared/media/domain'
 import { icons } from '../model/sourceIcons'
+import MediaDevices from './MediaDevices.vue'
 import { useDesktopPart } from '@/desktop/context'
 
 const {t}=useI18n()
@@ -126,7 +127,7 @@ async function add() {
       input.endpoint=path
       input.name=form.value.name.trim()||path.split('\\').at(-1)||t('smb')
     }
-    if (input.kind==='dav' && !requiresLogin.value) {
+    if ((input.kind==='dav' || form.value.kind==='smb') && !requiresLogin.value) {
       input.username=''
       input.password=''
     }
@@ -142,6 +143,10 @@ async function add() {
   } catch (error) {
     if (form.value.kind==='dlna' && ['invalid','missing','protocol','auth'].includes(String(error))) {
       failure.value='dlnaUnavailable'
+      return
+    }
+    if(error==='shareConflict'){
+      failure.value='cinemaTools.conflict'
       return
     }
     fail(error)
@@ -205,8 +210,9 @@ defineExpose({showEditor,close,open:visible})
             </div>
             <small>{{t(form.kind==='local'?'localSummary':form.kind+'Tip')}}</small>
           </template>
-          <label v-if="form.kind==='dav'" class="auth-choice">{{t('requiresLogin')}}<input type="checkbox" role="switch" v-model="requiresLogin" @change="form.password='';revealPassword=false"/></label>
-          <template v-if="serverForm||(form.kind==='dav' && requiresLogin)">
+          <MediaDevices v-if="form.kind==='dlna'" @choose="form.endpoint=$event;failure=''"/>
+          <label v-if="form.kind==='dav'||form.kind==='smb'" class="auth-choice">{{t(form.kind==='smb'?'cinemaTools.account':'requiresLogin')}}<input type="checkbox" role="switch" v-model="requiresLogin" @change="form.password='';form.username='';revealPassword=false"/></label>
+          <template v-if="serverForm||(['dav','smb'].includes(form.kind) && requiresLogin)">
             <div class="input-group">
               <div class="connection-field">
                 <label for="account">{{t('user')}}</label>
@@ -214,7 +220,7 @@ defineExpose({showEditor,close,open:visible})
               </div>
               <div class="connection-field">
                 <label for="secret">{{t('password')}}</label>
-                <input id="secret" v-model="form.password" data-testid="password" :type="revealPassword?'text':'password'" :required="serverForm" autocomplete="off" spellcheck="false"/>
+                <input id="secret" v-model="form.password" data-testid="password" :type="revealPassword?'text':'password'" :required="serverForm||form.kind==='smb'" autocomplete="off" spellcheck="false"/>
                 <button type="button" :aria-label="t(revealPassword?'hidePassword':'showPassword')" @click="revealPassword=!revealPassword"><EyeOff v-if="revealPassword"/><Eye v-else/></button>
               </div>
             </div>

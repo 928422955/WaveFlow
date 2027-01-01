@@ -42,8 +42,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,11 +86,20 @@ import uniffi.waveflow_mobile.SeriesDetails
 
 internal enum class SeriesPanel { GRID, EPISODE, DOWNLOAD, INFO, TRACKS, MORE }
 
-/** 优先本机最近续播，其次服务器断点，全部看完才回到第一集。 */
+/** 优先最近的未完断点，再看完播集的紧邻集；没有记录时定位第一集。 */
 internal fun List<EpisodeState>.watchIndex(): Int {
+    val recent = compareBy<Int>({ this[it].played }, { this[it].entry.updated })
     val started = indices.filter { !this[it].finished && this[it].position > 0 }
-    return started.maxWithOrNull(compareBy({ this[it].played }, { this[it].entry.updated }))
-        ?: indexOfFirst { !it.finished }.coerceAtLeast(0)
+    started.maxWithOrNull(recent)?.let { return it }
+    val watched = indices.filter { this[it].finished && (this[it].played > 0 || this[it].entry.updated.isNotEmpty()) }
+        .maxWithOrNull(recent)
+    if (watched != null) {
+        val next = map { it.entry }.adjacentTo(this[watched].entry)
+        if (next != null) {
+            indices.firstOrNull { !this[it].finished && this[it].entry.key == next.key }?.let { return it }
+        }
+    }
+    return indexOfFirst { !it.finished }.coerceAtLeast(0)
 }
 
 /** 显示服务器集号；缺集时不把数组下标当作真实集号。 */
@@ -135,12 +142,15 @@ internal fun SeriesScreen(
 ) {
     val show = folder.show
     val listState = remember(show?.key ?: folder.key) { folder.listState }
-    var stage by remember(folder) { mutableIntStateOf(0) }
-    LaunchedEffect(folder) {
-        if (pending == null) {
-            if (folder.listState !== listState) {
-                listState.requestScrollToItem(0)
-            }
+    val prepared by key(folder, source.artworkOwner) {
+        produceState<List<EpisodeState>?>(null, source.videos, source.playbackRevision) {
+            value = source.prepareEpisodes(folder)
+        }
+    }
+    val episodes = prepared.orEmpty()
+    var stage by remember(listState) { mutableIntStateOf(0) }
+    LaunchedEffect(listState, pending == null, prepared != null) {
+        if (pending == null && prepared != null && stage == 0) {
             for (step in 1..5) {
                 withFrameNanos { stage = step }
             }
@@ -156,7 +166,6 @@ internal fun SeriesScreen(
             }
         }
     }
-    val episodes = remember(folder, source.videos, source.playbackRevision) { source.episodeStates(folder) }
     val current = remember(episodes) { episodes.watchIndex() }
     val watching = episodes.getOrNull(current)
     var filter by remember(folder) { mutableStateOf(LibraryGroup.ALL) }
@@ -180,7 +189,7 @@ internal fun SeriesScreen(
     val watch = rememberTransferAction(playing = true)
     var panel by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
     var cached by remember(folder) { mutableStateOf<SeriesPanel?>(null) }
-    var focused by remember(folder) { mutableIntStateOf(current) }
+    var focused by remember(folder, prepared != null) { mutableIntStateOf(current) }
     var expanded by rememberSaveable(show?.key) { mutableStateOf(false) }
     var hidden by rememberSaveable { mutableStateOf(false) }
     val glassHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 56.dp
@@ -258,7 +267,7 @@ internal fun SeriesScreen(
                 }
                 return@LazyColumn
             }
-            if (stage < 1) {
+            if (stage < 1 || prepared == null) {
                 return@LazyColumn
             }
             if (watching != null) {
@@ -306,11 +315,17 @@ internal fun SeriesScreen(
             item("season") {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.series_choose), color = Color.White, fontSize = WaveStyle.section, fontWeight = FontWeight.Bold)
                     if (folder.seasons.size > 1 && season != null) {
-                        SeasonMenu(source, folder, season)
+                        val tabs = remember(folder.seasons) {
+                            folder.seasons.mapIndexed { index, item -> SheetTab(item.name, "series-season-$index") }
+                        }
+                        SheetTabRow(tabs, folder.seasons.indexOf(season), Modifier.weight(1f), enabled = !source.loading) {
+                            source.chooseSeason(folder.seasons[it])
+                        }
+                    } else {
+                        Text(stringResource(R.string.series_choose), Modifier.weight(1f), color = Color.White,
+                            fontSize = WaveStyle.section, fontWeight = FontWeight.Bold)
                     }
-                    Box(Modifier.weight(1f))
                     if (watching != null) {
                         TextButton(onClick = { open(SeriesPanel.GRID, current) }, modifier = Modifier.testTag("series-all")) {
                             Text(pluralStringResource(R.plurals.series_total, episodes.size, episodes.size), color = Muted)
@@ -417,7 +432,33 @@ private fun LazyListState.heroBottom(): Int {
     return first.offset + first.size
 }
 
-/** 只在横幅滚出屏幕后淡入标题，避免首屏重复显示剧名。 */
+@Composable
+internal fun SeriesPreview(source: MediaSource, pending: HomeTitle, back: () -> Unit) {
+    val entry = pending.entry
+    val art = entry.takeIf { it.backdropTag.isNotBlank() || it.coverTag.isNotBlank() }
+    val logo = titleArtwork(source, entry, null, feed = pending.feed, wait = true)
+    val library = source.libraryName.ifBlank { source.provider?.let { stringResource(it.label) }.orEmpty() }
+    Box(Modifier.fillMaxSize().background(Ink).navigationBarsPadding().testTag("series-detail")) {
+        Column(Modifier.fillMaxWidth()) {
+            SeriesHero(source, art, entry.name, logo, pending)
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 5.dp)) {
+                TitleMetadata(entry.titleSummary(), "", library, entry.rating)
+            }
+            if (!source.loading && source.openingTitle == pending) {
+                TextButton(onClick = { source.openTitle(pending) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text(stringResource(R.string.retry))
+                }
+            }
+        }
+        Box(Modifier.statusBarsPadding().padding(horizontal = 10.dp, vertical = 4.dp)) {
+            RoundIcon(R.drawable.ic_back, R.string.back, click = back)
+        }
+        source.error?.let {
+            Text(stringResource(it), Modifier.align(Alignment.BottomCenter).background(Panel).padding(12.dp), Orange)
+        }
+    }
+}
+
 @Composable
 private fun CollapsedSeriesTitle(title: String, compact: Boolean) {
     AnimatedVisibility(visible = compact) {
@@ -431,7 +472,7 @@ private fun SeriesHero(
     source: MediaSource, artwork: LibraryEntry?, title: String, logo: TitleLogo,
     pending: HomeTitle?,
 ) {
-    val image = heroImage(source, artwork, pending)
+    val image = heroImage(source, artwork, pending, holdPreview = pending != null)
     val alpha = animateFloatAsState(if (image == null) { 0f } else { 1f }, tween(250), label = "series-art")
     val size = if (artwork == null) { Modifier.height(195.dp) } else { Modifier.heroFrame(detail = true) }
     Box(Modifier.fillMaxWidth().then(size).background(Panel)) {
@@ -442,24 +483,6 @@ private fun SeriesHero(
         Box(Modifier.matchParentSize().background(WaveStyle.heroShade))
         TitleHeading(title, logo, "series-logo", Modifier.align(Alignment.BottomStart)
             .padding(horizontal = 20.dp, vertical = 7.dp))
-    }
-}
-
-/** 换季只替换本页分集，不增加返回层级。 */
-@Composable
-private fun SeasonMenu(source: MediaSource, folder: Folder, current: LibraryEntry) {
-    var menu by remember { mutableStateOf(false) }
-    Box {
-        TextButton(onClick = { menu = true }, enabled = !source.loading) {
-            Text(current.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(painterResource(R.drawable.ic_down), null, Modifier.size(16.dp))
-        }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Panel) {
-            for (season in folder.seasons) {
-                DropdownMenuItem(text = { Text(season.name, color = if (season == current) { Orange } else { Color.White }) },
-                    onClick = { menu = false; source.chooseSeason(season) })
-            }
-        }
     }
 }
 

@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, shallowRef, watch, type Component } from 'vue'
-import { Captions, MonitorPlay } from 'lucide-vue-next'
+import { Captions, MonitorPlay, AudioLines } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 
-const props=defineProps<{belowHeader:boolean,dragging?:'video'|'subtitle'}>()
+const props=defineProps<{belowHeader:boolean,dragging?:'video'|'subtitle'|'audio'}>()
 const {t}=useI18n()
 const transient=shallowRef<{icon:Component,label:string,value:string}>()
 const current=computed(()=>{
   if (!props.dragging) {
     return transient.value
+  }
+  if (props.dragging==='audio') {
+    return {icon:AudioLines,label:t('addAudioFile'),value:''}
   }
   const subtitle=props.dragging==='subtitle'
   return {icon:subtitle?Captions:MonitorPlay,label:t(subtitle?'dropSubtitle':'dropSwitch'),value:''}

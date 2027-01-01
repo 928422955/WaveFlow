@@ -4,6 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -100,7 +104,7 @@ internal enum class Tab(@StringRes val label: Int, @DrawableRes val icon: Int) {
     PROFILE(R.string.profile, R.drawable.ic_profile),
 }
 
-private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS, GESTURES, CAPTIONS }
+private enum class Page { BROWSE, DETAIL, LIBRARY, STORAGE, DOWNLOADS, QUALITY, GESTURES, CAPTIONS, AUDIO }
 
 private data class LibraryRoute(val page: Page, val browser: BrowserFrame? = null) {
     val detail get() = page == Page.DETAIL || browser?.detail == true
@@ -271,7 +275,7 @@ internal fun LibraryScreen(
         Unit
     }
     BackHandler(enabled = page == Page.STORAGE) { storage = false }
-    BackHandler(enabled = page == Page.GESTURES || page == Page.CAPTIONS) { preferencePage = null }
+    BackHandler(enabled = preferencePage != null) { preferencePage = null }
     BackHandler(enabled = page == Page.DETAIL || (page == Page.LIBRARY && tab != Tab.HOME)) {
         when {
             detail != null -> detailKey = null
@@ -322,7 +326,7 @@ internal fun LibraryScreen(
                 transitionSpec = {
                     when {
                         targetState.browser?.pending?.entry?.folder == false && selection.origin != null ->
-                            fadeIn(tween(165)).togetherWith(fadeOut(tween(150)))
+                            fadeIn(tween(165)).togetherWith(ExitTransition.KeepUntilTransitionsFinished)
                         targetState.detail ->
                             (fadeIn(tween(165)) + scaleIn(tween(235), initialScale = 0.965f))
                                 .togetherWith(fadeOut(tween(150)))
@@ -333,7 +337,7 @@ internal fun LibraryScreen(
                                 .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 4 })
                         else -> (fadeIn(tween(180)) + slideInHorizontally(tween(250)) { it / 5 })
                             .togetherWith(fadeOut(tween(120)))
-                    }
+                    }.using(null)
                 },
                 label = "library-page",
             ) { destination ->
@@ -344,8 +348,10 @@ internal fun LibraryScreen(
                             downloads = false
                         }
                         Page.STORAGE -> StorageScreen(source, copies, !opening, openDownloads) { storage = false }
+                        Page.QUALITY -> QualityPreferences { preferencePage = null }
                         Page.GESTURES -> GesturePreferences { preferencePage = null }
                         Page.CAPTIONS -> CaptionPreferences { preferencePage = null }
+                        Page.AUDIO -> AudioPreferences { preferencePage = null }
                         Page.BROWSE -> pages.SaveableStateProvider("browser:${destination.detail}") {
                             var last by remember { mutableStateOf(requireNotNull(destination.browser)) }
                             val frame = if (destination === destinationKey) { requireNotNull(base.browser) } else { last }
@@ -367,7 +373,7 @@ internal fun LibraryScreen(
                             val noLocal = videos.isEmpty() && !source.restoring
                             val noNetwork = disconnected && noLocal
                             val unavailable = noLocal && !disconnected && !source.listingServers &&
-                                feeds.isNotEmpty() && feeds.all { it.unavailable && it.sections.isEmpty() && it.playedEpisodes.isEmpty() }
+                                feeds.isNotEmpty() && feeds.all { it.unavailable && it.sections.isEmpty() && it.playedTitles.isEmpty() }
                             if (failed || source.removeFailed) {
                                 val message = if (failed) { R.string.cannot_open } else { R.string.remove_copies_failed }
                                 Text(stringResource(message), Modifier.statusBarsPadding().padding(20.dp), MaterialTheme.colorScheme.error)
@@ -408,7 +414,7 @@ internal fun LibraryScreen(
                                             when (section) {
                                                 Tab.HOME -> {
                                                     if (videos.isNotEmpty() || source.restoring || source.listingServers ||
-                                                        feeds.any { it.loading || it.sections.isNotEmpty() || it.playedEpisodes.isNotEmpty() }) {
+                                                        feeds.any { it.loading || it.sections.isNotEmpty() || it.playedTitles.isNotEmpty() }) {
                                                         Home(videos, onPlay, show, quick, browse, source, openTitle, playTitle, scroll)
                                                     } else {
                                                         Box(inset) {
@@ -452,8 +458,10 @@ internal fun LibraryScreen(
                                                 Tab.PROFILE -> SettingsScreen(
                                                     source, scroll, browse, { choosing = true }, openDownloads,
                                                     storage = { storage = true },
+                                                    quality = { preferencePage = Page.QUALITY },
                                                     gestures = { preferencePage = Page.GESTURES },
                                                     captions = { preferencePage = Page.CAPTIONS },
+                                                    audio = { preferencePage = Page.AUDIO },
                                                 )
                                             }
                                         }
@@ -484,14 +492,28 @@ internal fun LibraryScreen(
         }
         AnimatedVisibility(
             visibleState = seriesVisibility,
-            enter = fadeIn(tween(155)) + slideInHorizontally(tween(235)) { it / 12 },
-            exit = fadeOut(tween(145)) + slideOutHorizontally(tween(180)) { it / 12 },
+            enter = EnterTransition.None,
+            exit = ExitTransition.None,
         ) {
+            val slide = transition.animateFloat(
+                transitionSpec = { tween(if (targetState == EnterExitState.Visible) { 235 } else { 180 }) },
+                label = "series-offset",
+            ) { state -> if (state == EnterExitState.Visible) { 0f } else { 1f / 12 } }
+            val fade = transition.animateFloat(
+                transitionSpec = { tween(if (targetState == EnterExitState.Visible) { 155 } else { 145 }) },
+                label = "series-fade",
+            ) { state -> if (state == EnterExitState.Visible) { 1f } else { 0f } }
             var last by remember { mutableStateOf(series) }
-            val frame = series ?: last ?: return@AnimatedVisibility
+            val preview = remember { series?.takeIf { it.pending != null } }
+            val frame = if (!seriesVisibility.currentState && preview != null) {
+                preview
+            } else {
+                series ?: last ?: return@AnimatedVisibility
+            }
             SideEffect { last = frame }
             Box(Modifier.fillMaxSize().graphicsLayer {
-                translationX = size.width * backProgress * 0.16f
+                translationX = size.width * (slide.value + backProgress * 0.16f)
+                alpha = fade.value
                 scaleX = 1f - backProgress * 0.08f
                 scaleY = scaleX
             }.pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent() } } }) {

@@ -79,10 +79,14 @@ class PlaybackSessionTest {
             transport.pause()
             transport.seekTo(12_800L)
             screen.waitUntil(5000) { player.seconds == 12 && controller.playbackState?.position == 12_000L }
+            player.eventProperty("time-pos", 1L)
+            screen.runOnIdle { assertEquals(12, player.seconds) }
             transport.fastForward()
             screen.waitUntil(5000) { player.seconds == 27 }
             transport.rewind()
             screen.waitUntil(5000) { player.seconds == 22 }
+            player.eventProperty("time-pos", 27L)
+            screen.runOnIdle { assertEquals(22, player.seconds) }
             assertTrue(player.paused)
             assertEquals(0, advances.get())
             screen.runOnIdle { next.value = downloaded }

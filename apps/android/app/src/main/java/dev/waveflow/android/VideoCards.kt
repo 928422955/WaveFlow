@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.border
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateColorAsState
@@ -50,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
@@ -143,7 +145,7 @@ internal fun Artwork(video: Video, modifier: Modifier, portrait: Boolean = false
 
 /** 仅显示有可靠时长的本地断点。 */
 @Composable
-private fun Progress(video: Video, modifier: Modifier) {
+internal fun Progress(video: Video, modifier: Modifier) {
     if (video.duration <= 0 || video.position <= 0) {
         return
     }
@@ -153,10 +155,13 @@ private fun Progress(video: Video, modifier: Modifier) {
     }
 }
 
-/** 本地和在线断点按观看时间混排；缺少有效时间的服务端记录保留原顺序。 */
-private sealed class ResumeCard(val key: String, val played: Long) {
-    class Local(val video: Video) : ResumeCard("local:${video.uri}", video.played)
-    class Remote(val title: HomeTitle) : ResumeCard("remote:${title.key}", title.playedAt)
+/** 在分集卡上区分下一集和原片断点，不用进度比例倒推时长。 */
+@Composable
+private fun remainingLabel(position: Int, duration: Int, upcoming: Boolean): String = when {
+    upcoming -> stringResource(R.string.next_episode)
+    position > 0 && duration > position -> stringResource(R.string.movie_remaining, clock(duration - position))
+    position > 0 -> clock(position)
+    else -> ""
 }
 
 /** 有断点时优先继续观看，否则展示最近加入的影片，横向滑动切换主视觉。 */
@@ -174,34 +179,35 @@ internal fun Home(
 ) {
     val options = source.collection
     val hidden = options.hidden
-    val featured by remember(videos, options) {
-        derivedStateOf {
-            videos.asSequence().filter { video ->
-                video.position > 0 && options.visible(video.uri.toString(), video.played.toString())
-            }.sortedByDescending { it.played }.take(8).toList()
-        }
-    }
     val favorites = remember(videos) { videos.filter(Video::favorite).take(12) }
     val remoteFavorites = catalogRows(source, LibraryGroup.FAVORITES)?.first.orEmpty()
     val catalog = source.catalog
     val localOnly = source.offline || catalog.feeds.isEmpty()
-    val history = remember(videos) { videos.filter { it.played > 0L && (it.position > 0 || it.finished) }.sortedByDescending { it.played }.take(12) }
-    val activeShows = remember(videos) {
-        videos.filter { it.position > 0 && it.episode != null }.sortedByDescending { it.played }.distinctBy { it.episode?.season }
+    val rows by remember(videos, source) {
+        derivedStateOf { watchRows(videos, catalog.section("History"), options::visible, source::homeCopy) }
     }
-    val resume by remember(source) {
-        derivedStateOf { catalog.section("Resume").filter { options.visible(it.key, it.item.date) && source.homeCopy(it) == null } }
+    val candidates = rows.candidates
+    val checks by key(candidates) {
+        produceState(emptyMap<Uri, CopyCheck>()) {
+            if (candidates.isNotEmpty()) {
+                value = source.inspectCopies(candidates)
+            }
+        }
     }
+    val watching = remember(rows, checks) { rows.verified(checks) }
+    val resume = watching.resume
+    val history = watching.history
+    val activeShows = watching.shows
     val movies by remember(source) { derivedStateOf { catalog.section("Movie").map(source::playableTitle) } }
     val shows = catalog.section("Series")
     val highlights = remember(movies, shows, resume) {
-        val continuing = resume.mapTo(hashSetOf()) { it.key }
+        val continuing = resume.filterIsInstance<ResumeCard.Remote>().mapTo(hashSetOf()) { it.title.key }
         (movies + shows).filterNot { it.key in continuing || it.item.progress > 0 }
             .sortedByDescending { it.item.date }.take(6)
     }
     val hasRows = options.order.any { shelf ->
         shelf.name !in hidden && when (shelf) {
-            Shelf.RESUME -> featured.isNotEmpty() || resume.isNotEmpty() || highlights.isNotEmpty() ||
+            Shelf.RESUME -> resume.isNotEmpty() || highlights.isNotEmpty() ||
                 (localOnly && videos.any { it.position == 0 })
             Shelf.HISTORY -> history.isNotEmpty()
             Shelf.UNFINISHED -> activeShows.isNotEmpty()
@@ -222,23 +228,27 @@ internal fun Home(
         }
         return
     }
-    val local = remember(videos, featured, highlights, localOnly, source.listingServers) {
+    val promoted = if (highlights.isEmpty()) { resume.firstOrNull() } else { null }
+    val local = remember(videos, promoted, highlights, localOnly, source.listingServers, candidates) {
+        val first = (promoted as? ResumeCard.Local)?.video
         when {
-            highlights.isNotEmpty() -> emptyList()
-            !localOnly || source.listingServers -> featured.take(1)
-            else -> featured.take(1) + videos.asSequence().filter { it.position == 0 }.take(5).toList()
+            highlights.isNotEmpty() || promoted is ResumeCard.Remote -> emptyList()
+            !localOnly || source.listingServers -> listOfNotNull(first)
+            else -> listOfNotNull(first) + videos.asSequence().filter { it.position == 0 && it.uri != first?.uri && it !in candidates }
+                .take(5).toList()
         }
     }
-    val promoteRemote = highlights.isEmpty() && local.isEmpty()
-    val remote = if (promoteRemote) { resume.take(1) } else { highlights }
-    val localRow = if (local.isEmpty()) { featured } else { featured.drop(1) }
-    val remoteRow = if (promoteRemote) { resume.drop(1) } else { resume }
-    val cards = remember(localRow, remoteRow) {
-        (localRow.map(ResumeCard::Local) + remoteRow.map(ResumeCard::Remote)).sortedByDescending { it.played }
-    }
+    val remote = if (promoted is ResumeCard.Remote) { listOf(promoted.title) } else { highlights }
+    val cards = if (promoted == null) { resume } else { resume.drop(1) }
     val immersive = options.order.firstOrNull { it.name !in hidden } == Shelf.RESUME &&
         (local.isNotEmpty() || remote.isNotEmpty())
     val state = rememberLazyListState()
+    DisposableEffect(state, immersive, remote.isNotEmpty(), cards.firstOrNull()?.key) {
+        if (!state.isScrollInProgress && !state.canScrollBackward) {
+            state.requestScrollToItem(0)
+        }
+        onDispose {}
+    }
     scroll.Track(state)
     LazyColumn(
         state = state,
@@ -252,10 +262,10 @@ internal fun Home(
             when (shelf) {
                 Shelf.RESUME -> {
                     if (local.isNotEmpty()) {
-                        item("local-feature") { LocalFeature(local, onPlay, show, quick) }
+                        item("local-feature") { LocalFeature(local, onPlay, show, quick, promoted?.upcoming == true) }
                     }
                     if (remote.isNotEmpty()) {
-                        item("remote-feature") { FeaturedTitles(remote, source, openTitle, playTitle) }
+                        item("remote-feature") { FeaturedTitles(remote, source, openTitle, playTitle, promoted?.upcoming == true) }
                     }
                     if (cards.isNotEmpty()) {
                         item("continue-watching:${cards.first().key}") {
@@ -265,9 +275,15 @@ internal fun Home(
                                 items(cards, key = { it.key }) { card ->
                                     if (card is ResumeCard.Local) {
                                         val video = card.video
-                                        ResumeTile(video.title, video.subtitle(), Modifier.fillParentMaxWidth(0.55f),
+                                        val label = listOfNotNull(remainingLabel(video.position, video.duration, card.upcoming),
+                                            video.episode?.label?.ifBlank { null }).joinToString(" · ")
+                                        ResumeTile(video.title, label, Modifier.fillParentMaxWidth(0.56f),
+                                            episode = video.episode?.number, upcoming = card.upcoming,
                                             play = { onPlay(video) }, more = { quick(video) }) {
                                             Artwork(video, Modifier.fillMaxSize())
+                                            if (video.downloaded) {
+                                                DownloadMark(Modifier.align(Alignment.TopStart).padding(7.dp))
+                                            }
                                             Progress(video, Modifier.align(Alignment.BottomCenter))
                                         }
                                         return@items
@@ -275,16 +291,23 @@ internal fun Home(
                                     val title = (card as ResumeCard.Remote).title
                                     val menu = LocalPosterMotion.current?.menu
                                     val label = listOfNotNull(
-                                        title.entry.position.takeIf { it > 0 }?.let { clock(it) },
+                                        remainingLabel(title.entry.position, title.entry.minutes * 60, card.upcoming),
                                         title.item.library.ifBlank { title.feed.server?.label.orEmpty() }.ifBlank { null },
+                                        title.feed.server?.label?.takeIf {
+                                            title.item.library.isNotBlank() && source.catalog.feeds.size > 1 && it != title.item.library
+                                        },
                                     ).joinToString(" · ")
                                     ResumeTile(title.entry.name, label, Modifier.fillParentMaxWidth(0.56f),
+                                        episode = title.entry.detail.removePrefix("#").toIntOrNull()?.takeIf { card.series != null },
+                                        upcoming = card.upcoming,
                                         play = { playTitle(title) }, more = { menu?.invoke(title) }) {
                                         HomeImage(title, Modifier.fillMaxSize(), wide = true)
-                                        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp)
-                                            .background(Color.White.copy(alpha = 0.2f))) {
-                                            Box(Modifier.fillMaxWidth((title.item.progress / 100f).coerceIn(0f, 1f))
-                                                .height(3.dp).background(Orange))
+                                        if (title.item.progress > 0) {
+                                            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp)
+                                                .background(Color.White.copy(alpha = 0.2f))) {
+                                                Box(Modifier.fillMaxWidth((title.item.progress / 100f).coerceIn(0f, 1f))
+                                                    .height(3.dp).background(Orange))
+                                            }
                                         }
                                     }
                                 }
@@ -293,10 +316,10 @@ internal fun Home(
                     }
                 }
                 Shelf.HISTORY -> if (history.isNotEmpty()) {
-                    item("history") { VideoShelf(history, shelf.label, show, quick) { browse(LibraryGroup.HISTORY) } }
+                    item("history") { WatchShelf(history, shelf.label, show, quick, playTitle, openTitle) { browse(LibraryGroup.HISTORY) } }
                 }
                 Shelf.UNFINISHED -> if (activeShows.isNotEmpty()) {
-                    item("unfinished") { VideoShelf(activeShows, shelf.label, show, quick) { browse(LibraryGroup.STARTED) } }
+                    item("unfinished") { WatchShelf(activeShows, shelf.label, onPlay, quick, playTitle, openTitle) }
                 }
                 Shelf.SETS -> for ((name, films) in catalog.collections.entries.take(6)) {
                     item("set:$name") {
@@ -328,14 +351,24 @@ internal fun Home(
 /** 横向续播卡点按即播放，长按保留详情与管理入口。 */
 @Composable
 private fun ResumeTile(
-    title: String, description: String, modifier: Modifier,
+    title: String, description: String, modifier: Modifier, episode: Int?, upcoming: Boolean,
     play: () -> Unit, more: () -> Unit, content: @Composable BoxScope.() -> Unit,
 ) {
-    Column(modifier.combinedClickable(onClick = play, onLongClick = more)) {
+    val touches = remember { MutableInteractionSource() }
+    val pressed by touches.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) { 0.97f } else { 1f }, tween(120), label = "resume-press")
+    Column(modifier.graphicsLayer { scaleX = scale; scaleY = scale }
+        .combinedClickable(interactionSource = touches, indication = null, onClick = play, onLongClick = more)) {
         Box(Modifier.fillMaxWidth().aspectRatio(1.78f).clip(WaveStyle.poster)) {
             content()
             Box(Modifier.matchParentSize().padding(bottom = 3.dp).background(WaveStyle.tileShade))
-            Icon(painterResource(R.drawable.ic_play), stringResource(R.string.resume),
+            if (episode != null) {
+                Text(stringResource(R.string.series_number, episode),
+                    Modifier.align(Alignment.BottomEnd).padding(10.dp)
+                        .background(Ink.copy(alpha = 0.72f), CircleShape).padding(horizontal = 8.dp, vertical = 4.dp),
+                    color = Color.White, fontWeight = FontWeight.Medium, fontSize = WaveStyle.note, maxLines = 1)
+            }
+            Icon(painterResource(R.drawable.ic_play), stringResource(if (upcoming) { R.string.next_episode } else { R.string.resume }),
                 Modifier.align(Alignment.BottomStart).padding(10.dp).size(28.dp)
                     .background(Ink.copy(alpha = 0.42f), CircleShape)
                     .border(1.dp, Color.White.copy(alpha = 0.56f), CircleShape).padding(7.dp), Color.White)
@@ -349,7 +382,9 @@ private fun ResumeTile(
 
 /** 有本机影片时才创建轮播，断网时保留原有的续播交互。 */
 @Composable
-private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit, quick: (Video) -> Unit) {
+private fun LocalFeature(
+    featured: List<Video>, onPlay: (Video) -> Unit, show: (Video) -> Unit, quick: (Video) -> Unit, upcoming: Boolean,
+) {
     val pager = rememberPagerState { featured.size }
     HorizontalPager(
         state = pager,
@@ -359,7 +394,11 @@ private fun LocalFeature(featured: List<Video>, onPlay: (Video) -> Unit, show: (
         val video = featured[index]
         val anchor = "hero:${video.uri}"
         val motion = LocalPosterMotion.current
-        val action = if (video.position > 0) { R.string.resume } else { R.string.play }
+        val action = when {
+            index == 0 && upcoming -> R.string.next_episode
+            video.position > 0 -> R.string.resume
+            else -> R.string.play
+        }
         val description = stringResource(action)
         Box(
             Modifier.heroFrame().clipToBounds().graphicsLayer {
@@ -423,6 +462,24 @@ internal fun FeatureDots(current: Int, count: Int, modifier: Modifier) {
             val width by animateDpAsState(if (selected) { 20.dp } else { 5.dp }, tween(180), label = "page-dot")
             Box(Modifier.width(width).height(5.dp)
                 .background(if (selected) { Color.White } else { Color.White.copy(alpha = 0.35f) }, CircleShape))
+        }
+    }
+}
+
+/** 本机和服务器共用一排，分集直接播放，电影仍可进入详情。 */
+@Composable
+private fun WatchShelf(
+    rows: List<ResumeCard>, label: Int, show: (Video) -> Unit, quick: (Video) -> Unit,
+    play: (HomeTitle) -> Unit, open: (HomeTitle) -> Unit, more: (() -> Unit)? = null,
+) {
+    Section(label, more)
+    LazyRow(contentPadding = PaddingValues(horizontal = WaveStyle.gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        items(rows, key = { it.key }) { card ->
+            val modifier = Modifier.fillParentMaxWidth(0.31f)
+            when (card) {
+                is ResumeCard.Local -> Poster(card.video, modifier, show, quick, label)
+                is ResumeCard.Remote -> HomePoster(card.title, modifier, if (card.series != null) { play } else { open }, "watch:$label")
+            }
         }
     }
 }
@@ -696,114 +753,5 @@ internal fun SearchResults(
                 Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(18.dp), Muted)
             }
         }
-    }
-}
-
-/** 详情展示同一文件的进度和收藏状态；移除需要确认且不删除原片。 */
-@Composable
-internal fun VideoDetails(
-    video: Video,
-    videos: List<Video>,
-    source: MediaSource,
-    show: (Video) -> Unit,
-    failed: Boolean,
-    play: (Video) -> Unit,
-    favorite: (Video) -> Unit,
-    remove: (Video) -> Unit,
-    back: () -> Unit,
-) {
-    var confirm by rememberSaveable(video.uri) { mutableStateOf(false) }
-    key(video.uri) {
-        val cover = remember(video.uri, video.added) {
-            video.launchImage()
-        }
-        MoviePage(
-            tone = artworkTone(cover), title = video.title, summary = video.info.summary, overview = video.info.overview,
-            library = stringResource(if (video.downloaded) { R.string.downloaded } else { R.string.on_device }),
-            duration = video.duration, position = video.position, finished = source.collection.seen(video.uri.toString(), video.finished),
-            back = back, play = { play(video) }, artwork = { Artwork(video, it) },
-            actions = {
-                MovieFavorite(video.favorite) { favorite(video) }
-                val removable = !video.downloaded || (!source.running && !source.restoring && !source.fetchingCaptions && !source.removing)
-                MovieAction(R.drawable.ic_trash, R.string.remove, removable) { confirm = true }
-            },
-        ) {
-            if (failed) {
-                Text(stringResource(R.string.cannot_open), Modifier.padding(18.dp), MaterialTheme.colorScheme.error)
-            }
-            video.episode?.let { episode ->
-                val copies = remember(videos, episode.season) {
-                    videos.filter { it.episode?.season == episode.season }.sortedBy { it.episode?.number }
-                }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(episode.label, Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
-                    Text(stringResource(R.string.downloaded_episodes), color = Muted, fontSize = 13.sp)
-                }
-                val start = copies.indexOfFirst { it.uri == video.uri }.coerceAtLeast(0)
-                LazyRow(
-                    state = rememberLazyListState(initialFirstVisibleItemIndex = start),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(copies, key = { it.uri.toString() }) { entry ->
-                        val selected = video.uri == entry.uri
-                        Column(Modifier.width(162.dp)) {
-                            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9).clip(WaveStyle.poster)
-                                .clickable(onClickLabel = stringResource(R.string.play)) { play(entry) }) {
-                                Artwork(entry, Modifier.fillMaxSize())
-                                Icon(painterResource(R.drawable.ic_play), stringResource(R.string.play),
-                                    Modifier.align(Alignment.BottomStart).padding(8.dp).size(28.dp)
-                                        .background(Ink.copy(alpha = 0.7f), CircleShape).padding(7.dp), Color.White)
-                                Progress(entry, Modifier.align(Alignment.BottomCenter))
-                            }
-                            Text(
-                                "#${entry.episode?.number}  ${entry.title}",
-                                Modifier.fillMaxWidth().clickable { show(entry) }.padding(vertical = 10.dp),
-                                color = if (selected) { Orange } else { Color.White }, fontSize = 13.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-            if (video.downloaded) {
-                val check by produceState<CopyCheck?>(null, video.uri, source.captionStatus) {
-                    value = null
-                    value = source.inspectCopies(listOf(video))[video.uri]
-                }
-                check?.takeIf { it.issue != null || it.tracks > 0 }?.let {
-                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
-                }
-            }
-            if (video.downloaded && !source.offline) {
-                if (source.canFetchCaptions(video)) {
-                    TextButton(
-                        onClick = { source.fetchCaptions(video) }, modifier = Modifier.padding(start = 8.dp),
-                        enabled = !source.fetchingCaptions && !source.removing && !source.restoring,
-                    ) { Text(stringResource(R.string.fetch_subtitles)) }
-                    source.captionStatus?.takeIf { it.uri == video.uri }?.let {
-                        Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted)
-                    }
-                }
-            }
-            MovieFacts(video.bytes, listOf(R.string.resolution to video.resolution))
-        }
-    }
-    if (confirm) {
-        AlertDialog(
-            onDismissRequest = { confirm = false },
-            title = { Text(stringResource(R.string.remove)) },
-            text = {
-                val prompt = if (video.downloaded) {
-                    R.string.delete_copy
-                } else {
-                    R.string.remove_desc
-                }
-                Text(stringResource(prompt))
-            },
-            confirmButton = { TextButton(onClick = { remove(video) }) { Text(stringResource(R.string.remove_confirm)) } },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.cancel)) } },
-        )
     }
 }

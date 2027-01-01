@@ -37,7 +37,7 @@ export function preferenceScopes(item:Selection,version?:string) {
 }
 
 /** 保留旧版全局键，其余档位在来源移除时由现有清理逻辑回收。 */
-export function preferenceKey(scopes:Map<Scope,string[]>,scope:Scope,field:Preference|'audioProfile') {
+export function preferenceKey(scopes:Map<Scope,string[]>,scope:Scope,field:Preference|'audioProfile'|'picture') {
   const parts=scopes.get(scope)
   if (!parts) {
     throw new Error('invalid scope')

@@ -67,7 +67,9 @@ internal fun heroImage(source: MediaSource, entry: LibraryEntry?, pending: HomeT
     val owner = pending?.feed?.owner ?: source.artworkOwner
     return key(owner, entry.key) {
         val first = remember { source.previewArt(entry, pending)?.asImageBitmap() }
-        val image by produceState(first, entry.coverTag, entry.backdropTag, pending == null) {
+        val defer = holdPreview && first != null
+        val image by produceState(first, entry.coverTag, entry.backdropTag, pending == null, defer) {
+            if (defer) { return@produceState }
             val art = if (pending != null) { pending.feed.poster(entry, true) } else { source.poster(entry, true) }
             if (art != null) {
                 value = art.asImageBitmap()
@@ -103,6 +105,7 @@ internal fun HomeImage(title: HomeTitle, modifier: Modifier, wide: Boolean = fal
 @Composable
 internal fun FeaturedTitles(
     titles: List<HomeTitle>, source: MediaSource, open: (HomeTitle) -> Unit, play: (HomeTitle) -> Unit,
+    upcoming: Boolean = false,
 ) {
     val pager = rememberPagerState { titles.size }
     LaunchedEffect(pager.settledPage, titles) {
@@ -126,12 +129,16 @@ internal fun FeaturedTitles(
         val motion = LocalPosterMotion.current
         val anchor = "feature:${title.key}"
         val progress = title.item.progress
-        val action = stringResource(if (progress > 0) { R.string.resume } else { R.string.play })
+        val action = stringResource(when {
+            upcoming -> R.string.next_episode
+            title.entry.position > 0 -> R.string.resume
+            else -> R.string.play
+        })
         Box(
             Modifier.heroFrame()
                 .testTag("home-feature").combinedClickable(onLongClick = { motion?.menu?.invoke(title) }) {
                     motion?.selection?.origin = anchor.takeUnless { title.entry.folder }
-                    open(title)
+                    if (title.seriesGroup != null) { play(title) } else { open(title) }
                 },
         ) {
             val art = Modifier.fillMaxSize()
@@ -142,7 +149,7 @@ internal fun FeaturedTitles(
                     .padding(horizontal = WaveStyle.gutter, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                val logo = if (title.item.work?.startsWith("Episode:") != true) {
+                val logo = if (title.seriesGroup == null) {
                     titleArtwork(source, title.entry, null, title.feed)
                 } else {
                     TitleLogo.Absent

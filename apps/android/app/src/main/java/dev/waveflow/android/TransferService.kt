@@ -174,7 +174,7 @@ class TransferService : JobService() {
             slot.publish = null
             val source = (application as WaveFlowApp).source
             if (source.slot === slot) {
-                source.pause()
+                source.interrupt()
             }
         }
         return false
@@ -205,7 +205,7 @@ class TransferWorker(context: Context, params: WorkerParameters) : CoroutineWork
         } finally {
             withContext(NonCancellable) {
                 if (source.slot === slot && !slot.done.isCompleted) {
-                    source.pause()
+                    source.interrupt()
                 }
             }
         }

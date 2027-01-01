@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useLists } from '../stores/listStore'
+import { usePosterClip } from '../composables/usePosterClip'
 import { ChevronRight, Folder, Info, Play, Star } from 'lucide-vue-next'
 import type { Card } from '@/shared/media/domain'
 import Artwork from './Artwork.vue'
@@ -7,6 +9,8 @@ import { clock } from '@/shared/media/domain'
 import { useCinema } from '../composables/cinemaContext'
 
 const ui=useCinema()
+const lists=useLists()
+const {clip,hover,reset}=usePosterClip()
 const {
   season,previewEpisode,cancelPreview,focusCard,details,choose,newEpisode,t,posterFacts,progressByKey,
   cardRecord,sourceId
@@ -23,13 +27,15 @@ const percent=computed(()=>{
 </script>
 
 <template>
-  <div class="tile">
+  <div class="tile" @contextmenu.prevent="!item.folder && !item.setName && lists.offer(item,source)"
+    @pointerenter="!season && !ui.props.playing && !ui.props.unavailable.has(source) && hover($event,item,ui.props.sources.find(entry=>entry.id===source))" @pointerleave="reset" @pointerdown="reset">
     <button class="cover-card" :data-testid="item.setName?'film-set':item.saved?(item.saved.pinned?'favorite':item.saved.finished?'finished':'continue'):item.folder?'folder':'video'" :title="!item.setName && shape==='poster' && item.feature?.overview?undefined:item.name"
       :class="{'current-episode':current}" :aria-current="season && current?'true':undefined"
       @pointerenter="season && $event.pointerType==='mouse' && previewEpisode(item)" @pointerleave="cancelPreview" :data-card="JSON.stringify([label,source,item.key,item.saved?.version])" @focus="focusCard($event,item)"
       @click="shape==='poster' || item.saved?.pinned?details(item):choose(item)">
       <span class="cover">
         <Artwork :item="item" :id="source" :poster="shape==='poster'" :wide="shape!=='poster' && !!item.feature?.backdrop"/>
+        <img v-if="clip" :src="clip" class="clip" data-testid="poster-clip" alt=""/>
         <span v-if="!item.setName && shape==='poster' && item.feature?.overview" class="poster-preview" data-testid="poster-preview">
           <span v-if="item.feature.genres.length" class="cut">{{item.feature.genres.join(' / ')}}</span>
           <span>{{item.feature.overview}}</span>
@@ -57,3 +63,8 @@ const percent=computed(()=>{
     <button v-if="!item.folder" class="tile-info" :aria-label="t('info')" @click="details(item)"><Info/></button>
   </div>
 </template>
+
+<style scoped>
+.cover .clip {position:absolute;inset:0;width:100%;height:100%;object-fit:cover;animation:show-clip .24s ease-out}
+@keyframes show-clip {from {opacity:0}}
+</style>

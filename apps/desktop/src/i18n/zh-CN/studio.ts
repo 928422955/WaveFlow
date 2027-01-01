@@ -1,0 +1,20 @@
+export default {
+  tone:"HDR 色调映射",
+  picture:"画面预设",
+  cinema:"电影",
+  natural:"原始",
+  vivid:"鲜艳",
+  custom:"自定义",
+  detect:"识别黑边",
+  noBars:"未检测到稳定黑边",
+  save:"记住本片画面",
+  series:"记住本剧画面",
+  forget:"清除本片设置",
+  forgetSeries:"清除本剧设置",
+  discover:"查找局域网设备",
+  none:"未发现媒体服务器",
+  shared:"使用 Windows 网络凭据",
+  pause:"暂停后对齐字幕",
+  saved:"已保存",
+  later:"点此使用推荐版本"
+} as const

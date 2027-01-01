@@ -69,7 +69,8 @@ internal fun videoSize(copies: List<Video>): String {
 @Composable
 internal fun SettingsScreen(
     source: MediaSource, scroll: ShelfScroll, browse: (LibraryGroup) -> Unit, connect: () -> Unit,
-    downloads: () -> Unit, storage: () -> Unit, gestures: () -> Unit, captions: () -> Unit,
+    downloads: () -> Unit, storage: () -> Unit, gestures: () -> Unit, captions: () -> Unit, audio: () -> Unit,
+    quality: () -> Unit,
 ) {
     var shelves by remember { mutableStateOf(false) }
     if (shelves) {
@@ -78,9 +79,10 @@ internal fun SettingsScreen(
     val state = rememberLazyListState()
     scroll.Track(state)
     LazyColumn(
+        modifier = Modifier.padding(bottom = WaveStyle.bottomSpace),
         state = state,
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 10.dp, bottom = WaveStyle.bottomSpace),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = scroll.inset + 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
             Column(Modifier.clip(WaveStyle.group).background(Panel)) {
@@ -93,7 +95,7 @@ internal fun SettingsScreen(
             }
         }
         item {
-            Text(stringResource(R.string.settings_library), Modifier.padding(top = 8.dp, bottom = 8.dp), Muted, fontSize = 13.sp)
+            Text(stringResource(R.string.settings_library), Modifier.padding(vertical = 6.dp), Muted, fontSize = 13.sp)
             Column(Modifier.clip(WaveStyle.group).background(Panel)) {
                 if (!source.offline) {
                     val provider = source.provider?.takeIf { source.folder != null }
@@ -113,8 +115,8 @@ internal fun SettingsScreen(
             }
         }
         item {
-            Text(stringResource(R.string.settings_playback), Modifier.padding(top = 8.dp, bottom = 8.dp), Muted, fontSize = 13.sp)
-            PlaybackSettings(gestures, captions)
+            Text(stringResource(R.string.settings_playback), Modifier.padding(vertical = 6.dp), Muted, fontSize = 13.sp)
+            PlaybackSettings(gestures, captions, audio, quality)
         }
         if (BuildConfig.BUILD_TYPE == "preview" && !source.offline) {
             item {
@@ -135,6 +137,11 @@ internal fun DownloadsScreen(
     val editable = copies.isNotEmpty() && !opening && !source.running && !source.restoring &&
         !source.removing && !source.fetchingCaptions
     var editing by remember(editable) { mutableStateOf(false) }
+    var inspecting by remember(copies, editable) { mutableStateOf(false) }
+    val checks by produceState<Map<Uri, CopyCheck>>(emptyMap(), inspecting, copies) {
+        value = emptyMap()
+        if (inspecting) { value = source.inspectCopies(copies) }
+    }
     var showQueue by rememberSaveable { mutableStateOf(source.downloads.isNotEmpty()) }
     val queue = source.downloads.isNotEmpty() && (showQueue || copies.isEmpty())
     val close = {
@@ -199,11 +206,23 @@ internal fun DownloadsScreen(
                     }
                 } else {
                     item {
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            if (source.downloads.isEmpty()) {
-                                Text(stringResource(R.string.downloaded), color = Muted, fontSize = WaveStyle.body)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(Modifier.weight(1f)) {
+                                if (source.downloads.isEmpty()) {
+                                    Text(stringResource(R.string.downloaded), color = Color.White, fontSize = WaveStyle.body)
+                                }
+                                Text(videoSize(copies), color = Muted, fontSize = WaveStyle.note)
                             }
-                            Text(videoSize(copies), color = Muted, fontSize = WaveStyle.note)
+                            val ready = checks.values.count { it.issue == null && !it.missingCaptions }
+                            val label = when {
+                                !inspecting -> stringResource(R.string.check_copies)
+                                checks.isEmpty() -> stringResource(R.string.checking_copies)
+                                else -> stringResource(R.string.inspection_summary, ready, copies.size - ready)
+                            }
+                            TextButton(enabled = editable, onClick = { inspecting = !inspecting }) {
+                                Text(label, color = if (ready < checks.size) { Orange } else { Muted }, fontSize = 12.sp)
+                            }
                         }
                     }
                     items(copies, key = { it.uri.toString() }) { video ->
@@ -217,6 +236,10 @@ internal fun DownloadsScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(video.title, color = Color.White, fontSize = WaveStyle.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 val size = if (video.bytes > 0) { videoSize(listOf(video)) } else { null }
+                                val check = checks[video.uri]
+                                if (check != null && (check.issue != null || check.missingCaptions)) {
+                                    Text(check.label(), color = Orange, fontSize = 12.sp, maxLines = 1)
+                                }
                                 val info = listOfNotNull(video.episode?.label, size)
                                 if (info.isNotEmpty()) {
                                     Text(info.joinToString(" · "), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -348,6 +371,7 @@ private fun CopyChoice(
 @Composable
 internal fun CopyCheck.label(): String = when {
     issue != null -> stringResource(issue)
+    missingCaptions -> stringResource(R.string.caption_missing_copy)
     tracks == 0 -> stringResource(R.string.no_local_tracks)
     else -> stringResource(R.string.local_tracks, tracks)
 }

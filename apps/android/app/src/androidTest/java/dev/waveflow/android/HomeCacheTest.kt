@@ -1,6 +1,8 @@
 package dev.waveflow.android
 
+import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -11,6 +13,53 @@ import uniffi.waveflow_mobile.HomeItem
 import uniffi.waveflow_mobile.LibraryEntry
 
 class HomeCacheTest {
+    /** 同剧跨季只留一个断点，已完播只接相邻集；本地缺集和其他账号不能互相补位。 */
+    @Test
+    fun watchRowsBySeries() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val library = context.applicationContext as WaveFlowApp
+        val file = File(context.cacheDir, "not-opened")
+        val series = requireNotNull(seriesGroup("one", "season:series:s1"))
+        assertEquals(series, seriesGroup("one", "season:series:s2"))
+        assertTrue(series != seriesGroup("other", "season:series:s1"))
+        val first = Video(Uri.parse("file:///first"), "First", 1, 200, 60, 0, false, file, true,
+            Episode("first-season", 1, 4, "Season", series), MovieInfo(), file, finished = true)
+        val second = first.copy(uri = Uri.parse("file:///second"), played = 0, finished = false,
+            episode = first.episode?.copy(number = 2))
+        val fourth = second.copy(uri = Uri.parse("file:///fourth"), episode = first.episode?.copy(number = 4))
+        val show = { _: String, _: String -> true }
+        val gap = watchRows(listOf(first, fourth), emptyList(), show) { null }
+        assertTrue(gap.resume.isEmpty())
+        val next = watchRows(listOf(first, second, fourth), emptyList(), show) { null }
+        assertEquals(second, (next.shows.single() as ResumeCard.Local).video)
+        assertTrue(next.resume.single().upcoming)
+        assertEquals(listOf(second), next.candidates)
+        assertTrue(next.verified(emptyMap()).resume.isEmpty())
+        assertTrue(next.verified(mapOf(second.uri to CopyCheck(R.string.copy_size_changed))).shows.isEmpty())
+        assertEquals(next, next.verified(mapOf(second.uri to CopyCheck())))
+        assertEquals(first, (next.history.single() as ResumeCard.Local).video)
+        val completed = second.copy(played = 300, finished = true)
+        assertTrue(watchRows(listOf(first, completed, fourth), emptyList(), show) { null }.shows.isEmpty())
+        val paused = first.copy(played = 100, finished = false, position = 12)
+        val later = fourth.copy(played = 400, position = 22, episode = fourth.episode?.copy(season = "second-season"))
+        val merged = watchRows(listOf(paused, later), emptyList(), show) { null }
+        assertEquals(later, (merged.resume.single() as ResumeCard.Local).video)
+        assertEquals(2, merged.history.size)
+        HomeCache(context).use { cache ->
+            val feed = ServerFeed("one", null, null, Provider.FN, SavedServers(context), library.source.posters, cache)
+            val entry = LibraryEntry("video:1", "First", false, "#01", "", "", "", emptyList(), null,
+                1, 0, true, "", "version")
+            val item = HomeItem(entry, null, "", "2026-01-01T10:00:00Z", 0, emptyList(), null, "", null)
+            val origin = HomeTitle(feed, item, series, entry.copy(key = "video:2", detail = "#02", finished = false))
+            val mixed = watchRows(listOf(paused), listOf(origin), show) { null }
+            assertEquals(paused, (mixed.shows.single() as ResumeCard.Local).video)
+            assertEquals(2, mixed.history.size)
+            val online = watchRows(emptyList(), listOf(origin), show) { null }
+            assertEquals("video:2", (online.resume.single() as ResumeCard.Remote).title.entry.key)
+            assertTrue(watchRows(emptyList(), listOf(origin), { _, _ -> false }) { null }.resume.isEmpty())
+        }
+    }
+
     /** 同名但编号不同的影片不合并，同一作品的多个来源仍可切换；续播不吞掉另一集。 */
     @Test
     fun mergeCatalog() {
@@ -22,7 +71,7 @@ class HomeCacheTest {
             val second = ServerFeed("two", null, null, Provider.JELLYFIN, accounts, app.source.posters, cache)
             val entry = LibraryEntry("video:1", "One", false, "2024", "", "", "", emptyList(), null,
                 45, 123, false, "today", null)
-            val movie = HomeItem(entry, "Movie:tmdb:1", "Library", "2024", 7, listOf("演员"), "系列", "Original")
+            val movie = HomeItem(entry, "Movie:tmdb:1", "Library", "2024", 7, listOf("演员"), "系列", "Original", null)
             val firstTitle = HomeTitle(first, movie)
             val duplicate = HomeTitle(second, movie)
             val remake = HomeTitle(second, movie.copy(entry = entry.copy(key = "video:2"), work = "Movie:tmdb:2"))
@@ -57,11 +106,12 @@ class HomeCacheTest {
         val second = UUID.randomUUID().toString()
         val entry = LibraryEntry("video:one", "One", false, "2024", "poster", "wide", "Summary",
             listOf("Drama", "History"), null, 45, 123, false, "today", null)
-        val movie = HomeItem(entry, null, "Library", "2024-01", 7, listOf("演员"), "系列", "Original")
+        val movie = HomeItem(entry, null, "Library", "2024-01", 7, listOf("演员"), "系列", "Original", null)
         val another = movie.copy(entry = entry.copy(key = "video:two", name = "Two", rating = 8.2), work = "id")
-        val rows = mapOf("Movie" to listOf(another, movie), "Resume" to listOf(movie))
+        val rows = mapOf("Movie" to listOf(another, movie), "Resume" to listOf(movie.copy(seasonKey = "season:show:s1")))
         try {
             HomeCache(context).use { cache ->
+                assertTrue(cache.writableDatabase.isWriteAheadLoggingEnabled)
                 cache.replace(first, rows)
                 assertNull(cache.read(second))
                 cache.replace(second, rows)

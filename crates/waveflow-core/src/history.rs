@@ -34,7 +34,30 @@ impl Catalog {
         if !entries.iter().any(|source| source.id == title.id) {
             return Err("missing".into());
         }
+        if !title.pinned && !remove && title.finished && title.duration <= 0.0 {
+            return Err("invalid".into());
+        }
         Self::write_title(&connection, title, remove)
+    }
+
+    pub fn mark_watched(&self, titles: Vec<SavedTitle>) -> Result<()> {
+        let mut connection = database(self.database_path())?;
+        let entries = self.entries.read().map_err(|_| "storage")?;
+        let tx = connection.transaction().map_err(|_| "storage")?;
+        for mut title in titles {
+            if title.pinned
+                || !title.finished
+                || !entries.iter().any(|source| source.id == title.id)
+            {
+                return Err("invalid".into());
+            }
+            let duration:Option<f64>=tx.query_row("SELECT json_extract(title,'$.duration') FROM shelf WHERE source=?1 AND media=?2 AND version=?3 AND pinned=0",params![title.id,title.key,title.version.as_deref().unwrap_or_default()],|row|row.get(0)).optional().map_err(|_|"storage")?;
+            if let Some(known) = duration.filter(|value| *value > 0.) {
+                title.duration = known;
+            }
+            Self::write_title(&tx, title, false)?;
+        }
+        tx.commit().map_err(|_| "storage".into())
     }
 
     /// 同一作品的所有文件在一次事务中收藏或取消；任何来源失效时整批回滚。
@@ -62,7 +85,6 @@ impl Catalog {
             || title.name.is_empty()
             || !title.duration.is_finite()
             || title.duration < 0.0
-            || (!title.pinned && !remove && title.finished && title.duration <= 0.0)
             || (!title.pinned
                 && !title.finished
                 && !remove
@@ -260,6 +282,38 @@ mod tests {
         assert_eq!(store.position("two", "video", Some("B")).unwrap(), Some(30));
         assert_eq!(open().personal_shelf().unwrap().len(), 1);
         store.save_favorites(copies, false).unwrap();
+        let mut complete = item.clone();
+        complete.finished = true;
+        complete.duration = 0.;
+        let invalid = SavedTitle {
+            id: "removed".into(),
+            ..complete.clone()
+        };
+        assert!(store.mark_watched(vec![complete.clone(), invalid]).is_err());
+        assert_eq!(store.position("two", "video", Some("B")).unwrap(), Some(30));
+        store
+            .mark_watched(vec![
+                complete.clone(),
+                SavedTitle {
+                    key: "unknown".into(),
+                    ..complete
+                },
+            ])
+            .unwrap();
+        let watched = store
+            .saved_progress("two", "video", Some("B"))
+            .unwrap()
+            .unwrap();
+        assert!(watched.finished);
+        assert_eq!(watched.duration, 100.);
+        assert_eq!(
+            store
+                .saved_progress("two", "unknown", Some("B"))
+                .unwrap()
+                .unwrap()
+                .duration,
+            0.
+        );
         store.remove("two").unwrap();
         assert_eq!(open().personal_shelf().unwrap()[0].id, "one");
         assert!(store.save_title(item, false).is_err());

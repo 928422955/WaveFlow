@@ -2,19 +2,15 @@ package dev.waveflow.android
 
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Rect
 import android.net.Uri
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.view.FrameMetrics
-import android.view.Window
+import android.view.SurfaceView
+import android.view.ViewGroup
 import androidx.activity.compose.setContent
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasAnyAncestor
@@ -30,12 +26,14 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.descendants
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
@@ -43,7 +41,6 @@ import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
-import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -266,7 +263,8 @@ class PlayerLayoutTest {
         try {
             screen.runOnUiThread {
                 host.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false) }
+                val queue = (1..46).map { number -> QueueEntry("Sample $number", number == 1, true, number) {} }
+                host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false, queue = queue) }
             }
             screen.waitUntil(12000) { player.ready && player.subtitles.size == 2 && player.duration > 0 }
             screen.runOnIdle { player.pause() }
@@ -295,10 +293,74 @@ class PlayerLayoutTest {
                 assertTrue(player.paused)
                 assertTrue(player.displaySeconds in 11..13)
             }
+            verifyDrawerExit(host)
+            verifyPlayerMenus(host)
+            screen.onNodeWithTag("player-stats").assertDoesNotExist()
             screen.onNodeWithContentDescription(host.getString(R.string.play_tools)).performClick()
+            screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
+            screen.onNodeWithText(host.getString(R.string.quality_stats)).performScrollTo().performClick()
+            val stats = screen.onNodeWithTag("player-stats")
+            screen.waitUntil(4000) { stats.isDisplayed() }
+            val expanded = stats.fetchSemanticsNode().boundsInRoot
+            stats.performClick()
+            assertTrue(stats.fetchSemanticsNode().boundsInRoot.height < expanded.height)
+            stats.performTouchInput {
+                down(center)
+                moveTo(center + Offset(82f, 60f))
+                moveTo(center + Offset(142f, 80f))
+                up()
+            }
+            assertTrue(stats.fetchSemanticsNode().boundsInRoot.left > expanded.left)
+            screen.onNodeWithContentDescription(host.getString(R.string.play_tools)).performClick()
+            screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
+            screen.onNodeWithText(host.getString(R.string.quality_stats)).performScrollTo().performClick()
+            screen.runOnUiThread { host.onBackPressedDispatcher.onBackPressed() }
+            screen.waitForIdle()
+            stats.assertDoesNotExist()
+            screen.onNodeWithContentDescription(host.getString(R.string.play_tools)).performClick()
+            val tools = screen.onNodeWithTag("playback-tools")
+            val initial = tools.fetchSemanticsNode().boundsInRoot
+            val directory = screen.onNodeWithTag("playback-directory").fetchSemanticsNode().boundsInRoot
+            assertEquals(host.window.decorView.height.toFloat(), directory.bottom, 4 * host.resources.displayMetrics.density)
+            for (page in listOf(R.string.chapter_list, R.string.media_info, R.string.play_tools, R.string.play_queue)) {
+                screen.onNodeWithTag("tools-$page").performClick()
+                screen.waitForIdle()
+                val current = tools.fetchSemanticsNode().boundsInRoot
+                assertEquals(initial.top, current.top, 1f)
+                assertEquals(initial.height, current.height, 1f)
+            }
+            screen.onNodeWithTag("tools-${R.string.chapter_list}").performClick()
             screen.onNodeWithText("Feature").assertExists()
             screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
-            screen.onNodeWithText(host.getString(R.string.sleep_timer)).assertExists()
+            val defaults = (host.application as WaveFlowApp).preferences.quality
+            screen.onNodeWithText(host.getString(R.string.quality_decoder)).performClick()
+            screen.onNodeWithTag("quality-SOFTWARE").performClick()
+            screen.waitForIdle()
+            val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
+            assertEquals("no", engine.getPropertyString("options/hwdec"))
+            assertEquals(QualityChoice.SOFTWARE, player.quality[QualityField.DECODER])
+            screen.onNodeWithText(host.getString(R.string.quality_render)).performClick()
+            screen.onNodeWithTag("quality-HIGH").performClick()
+            screen.waitForIdle()
+            assertEquals("lanczos", engine.getPropertyString("options/scale"))
+            screen.onNodeWithText(host.getString(R.string.quality_output)).performClick()
+            screen.onNodeWithTag("quality-SOFT").performClick()
+            screen.waitForIdle()
+            assertEquals("reinhard", engine.getPropertyString("options/tone-mapping"))
+            screen.runOnIdle {
+                val base = PlaybackQuality().with(QualityField.DOLBY, QualityChoice.BASE).videoFilter(7)
+                engine.setPropertyString("options/vf", base)
+                assertEquals(base, engine.getPropertyString("options/vf"))
+                engine.setPropertyString("options/vf", "")
+                assertEquals("", engine.getPropertyString("options/vf"))
+            }
+            assertEquals(defaults, (host.application as WaveFlowApp).preferences.quality)
+            assertTrue(player.paused && player.displaySeconds in 11..13)
+            screen.onNodeWithText(host.getString(R.string.quality_dolby)).performClick()
+            screen.onNodeWithTag("quality-BASE").assertExists()
+            screen.runOnUiThread { host.onBackPressedDispatcher.onBackPressed() }
+            screen.waitForIdle()
+            screen.onNodeWithText(host.getString(R.string.sleep_timer)).performScrollTo().performClick()
             screen.onNodeWithText(host.getString(R.string.timer_minutes, 15)).performClick()
             screen.onNodeWithTag("sleep-remaining").assertExists()
             val deadline = screen.runOnIdle {
@@ -326,7 +388,15 @@ class PlayerLayoutTest {
             }
             screen.waitUntil(5000) { screen.onNodeWithContentDescription(host.getString(R.string.tracks)).isDisplayed() }
             screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
+            val sheet = screen.onNodeWithTag("gesture-sheet")
+            val mainPanel = sheet.fetchSemanticsNode().boundsInRoot
+            val action = screen.onNodeWithTag("subtitle-action").fetchSemanticsNode().boundsInRoot
+            val tracks = screen.onNodeWithTag("subtitle-tracks").fetchSemanticsNode().boundsInRoot
+            val density = host.resources.displayMetrics.density
+            assertTrue("Search occupies more than one row", action.height <= 48 * density + 1)
+            assertTrue("Track area too small", tracks.height >= mainPanel.height * 0.55f)
             screen.onNodeWithText(host.getString(R.string.secondary_caption)).performClick()
+            assertEquals(mainPanel.height, sheet.fetchSemanticsNode().boundsInRoot.height, 1f)
             screen.onNodeWithText("Chinese", substring = true).performClick()
             screen.runOnIdle {
                 assertEquals(player.subtitles.single { it.name.contains("Chinese") }.id, player.secondaryId)
@@ -340,10 +410,15 @@ class PlayerLayoutTest {
                 player.toggleSubtitles()
                 assertTrue(player.secondaryId != null)
             }
-            screen.onNodeWithContentDescription(host.getString(R.string.dismiss)).performClick()
+            screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(12f, center.y)) }
+            screen.waitUntil(4000) { !sheet.isDisplayed() }
             screen.onNodeWithContentDescription(host.getString(R.string.framing)).performClick()
             screen.onNodeWithText(host.getString(R.string.smart_frame)).performClick()
             screen.waitUntil(6000) { player.zoom > 1.1f }
+            screen.waitForIdle()
+            screen.onNodeWithTag("quality-tab-FRAME").assertIsSelected()
+            screen.onNodeWithTag("quality-dismiss").performTouchInput { click(Offset(12f, 12f)) }
+            screen.waitUntil(3000) { !screen.onNodeWithTag("quality-menu").isDisplayed() }
             val surface = screen.onNodeWithContentDescription(host.getString(R.string.toggle_controls))
             val originalZoom = player.zoom
             surface.performTouchInput { doubleClick(Offset(width * 0.25f, height * 0.4f)) }
@@ -373,138 +448,6 @@ class PlayerLayoutTest {
             }
             clip.delete()
         }
-    }
-
-    /** 仅显式采样时运行，分开统计同步点击处理和整轮开合的窗口帧，不计测试框架找节点耗时。 */
-    private fun measureCaptions(activity: MainActivity) {
-        val button = screen.onNodeWithContentDescription(activity.getString(R.string.tracks))
-        val scrim = screen.onNodeWithTag("sheet-scrim")
-        val clicks = mutableListOf<Long>()
-        val frames = mutableListOf<Long>()
-        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
-            val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
-            if (duration > 0 && metrics.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
-                frames.add(duration)
-            }
-        }
-        screen.runOnIdle {
-            activity.window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
-        }
-        try {
-            repeat(12) { index ->
-                button.performSemanticsAction(SemanticsActions.OnClick) { click ->
-                    val elapsed = measureNanoTime { check(click()) }
-                    if (index >= 2) {
-                        clicks.add(elapsed)
-                    }
-                }
-                screen.waitUntil(5000) { screen.onNodeWithTag("subtitle-toggle").isDisplayed() }
-                screen.waitForIdle()
-                scrim.performSemanticsAction(SemanticsActions.OnClick)
-                screen.waitUntil(5000) { button.isDisplayed() && !scrim.isDisplayed() }
-                screen.waitForIdle()
-                if (index == 1) {
-                    screen.runOnIdle { frames.clear() }
-                }
-            }
-        } finally {
-            screen.runOnUiThread { activity.window.removeOnFrameMetricsAvailableListener(listener) }
-        }
-        val ordered = screen.runOnIdle { frames.sorted() }
-        assertTrue(ordered.isNotEmpty())
-        val report = "CC callbacks (us): ${clicks.map { it / 1000 }}; " +
-            "window frames=${ordered.size}, p50=${ordered[ordered.size / 2] / 1000}us, " +
-            "p95=${ordered[(ordered.size - 1) * 95 / 100] / 1000}us"
-        InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", report) })
-    }
-
-    /** 关闭面板期间切到末轨或首轨，再打开时当前轨道应直接可见。 */
-    private fun verifyTrackPosition(activity: MainActivity, player: LocalPlayer) {
-        val button = screen.onNodeWithContentDescription(activity.getString(R.string.tracks))
-        val scrim = screen.onNodeWithTag("sheet-scrim")
-        val selected = screen.onNode(isSelected() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
-        for (index in listOf(player.subtitles.lastIndex, 0)) {
-            screen.runOnIdle {
-                player.selectTrack(false, player.subtitles[index].id)
-                assertTrue(player.subtitles[index].selected)
-            }
-            button.performSemanticsAction(SemanticsActions.OnClick)
-            screen.waitUntil(5000) { selected.isDisplayed() }
-            scrim.performSemanticsAction(SemanticsActions.OnClick)
-            screen.waitUntil(5000) { button.isDisplayed() && !scrim.isDisplayed() }
-        }
-    }
-
-    /** 在独立的 16:9 样片上核对触控区、实际输出和原片记忆，不播放片库文件。 */
-    private fun verifyFraming(activity: MainActivity, player: LocalPlayer, direction: String) {
-        val density = activity.resources.displayMetrics.density
-        val picker = screen.onNodeWithContentDescription(activity.getString(R.string.framing))
-        val rotation = screen.onNodeWithContentDescription(direction).fetchSemanticsNode().boundsInRoot
-        val aspect = picker.fetchSemanticsNode().boundsInRoot
-        val captions = screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).fetchSemanticsNode().boundsInRoot
-        assertEquals(rotation.center.y, aspect.center.y, 1f)
-        assertEquals(captions.center.y, aspect.center.y, 1f)
-        assertTrue(captions.right <= aspect.left && aspect.right <= rotation.left)
-        assertTrue(activity.window.decorView.width - rotation.right >= 12 * density - 1)
-        for (bounds in listOf(rotation, aspect, captions)) {
-            assertTrue(bounds.width >= 48 * density - 1 && bounds.height >= 48 * density - 1)
-        }
-        val history = activity.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
-        val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
-        val position = player.seconds
-        for (choice in listOf(VideoFrame.CLASSIC, VideoFrame.CINEMA, VideoFrame.WIDE, VideoFrame.FILL, VideoFrame.SMART, VideoFrame.ORIGINAL)) {
-            picker.performTouchInput { click() }
-            screen.waitUntil(3000) { screen.onNodeWithTag("frame-picker").isDisplayed() }
-            screen.waitForIdle()
-            assertTrue(screen.onNodeWithTag("gesture-sheet").isDisplayed())
-            for (option in VideoFrame.entries) {
-                assertTrue(screen.onNodeWithTag("frame-${option.key}").isDisplayed())
-            }
-            screen.onNodeWithTag("frame-${choice.key}").performTouchInput { click() }
-            screen.waitUntil(3000) { !screen.onNodeWithTag("frame-picker").isDisplayed() }
-            val expected = choice.ratio ?: (16.0 / 9)
-            screen.waitUntil(4000) {
-                val actual = engine.getPropertyDouble("video-out-params/aspect") ?: 0.0
-                abs(actual - expected) < 0.01
-            }
-            assertEquals(if (choice == VideoFrame.FILL) { 1.0 } else { 0.0 }, engine.getPropertyDouble("panscan") ?: -1.0, 0.001)
-            assertEquals(choice.key, history.getString("framing:${player.uri}", null))
-            assertEquals(16f / 9, history.getFloat("aspect:${player.uri}", 0f), 0.01f)
-            assertTrue(player.paused && player.seconds == position)
-        }
-        screen.onNodeWithContentDescription(activity.getString(R.string.tracks)).performTouchInput { click() }
-        screen.waitUntil(4000) { screen.onNodeWithTag("subtitle-toggle").isDisplayed() }
-        assertTrue(screen.onNodeWithTag("gesture-sheet").isDisplayed())
-        screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(center.x, 12f)) }
-        screen.waitUntil(4000) { picker.isDisplayed() }
-        screen.waitForIdle()
-        screen.onNodeWithContentDescription(activity.getString(R.string.play_tools)).performTouchInput { click() }
-        screen.waitUntil(4000) { screen.onNodeWithTag("playback-directory").isDisplayed() }
-        screen.waitForIdle()
-        val bounds = screen.onNodeWithTag("gesture-sheet").fetchSemanticsNode().boundsInRoot
-        val window = activity.window.decorView
-        if (window.width > window.height) {
-            assertTrue("Panel covers video center: $bounds", bounds.left > window.width / 2f)
-            assertTrue("Panel missing safe margins: $bounds", bounds.right < window.width && bounds.bottom < window.height)
-        }
-        screen.onNodeWithText("Sample 5").assertExists()
-        screen.onNodeWithTag("tools-${R.string.play_tools}").performClick()
-        screen.waitUntil(4000) { screen.onNodeWithText(activity.getString(R.string.sleep_timer)).isDisplayed() }
-        screen.waitForIdle()
-        val timer = screen.onNodeWithTag("gesture-sheet").fetchSemanticsNode().boundsInRoot
-        for (minutes in listOf(15, 30, 45, 60)) {
-            val label = screen.onNodeWithText(activity.getString(R.string.timer_minutes, minutes))
-            val item = label.fetchSemanticsNode().boundsInRoot
-            assertTrue("Clipped timer: $item $timer", item.left >= timer.left && item.right <= timer.right &&
-                item.height >= 48 * density - 1 && item.bottom <= timer.bottom)
-        }
-        screen.onNodeWithTag("tools-${R.string.media_info}").performClick()
-        screen.waitUntil(4000) { screen.onNodeWithTag("media-section-${R.string.file_info}").isDisplayed() }
-        screen.onNodeWithText(activity.getString(R.string.resolution)).assertExists()
-        screen.waitForIdle()
-        screen.onNodeWithTag("sheet-scrim").performTouchInput { click(Offset(center.x, 12f)) }
-        screen.waitUntil(4000) { picker.isDisplayed() }
-        screen.waitForIdle()
     }
 
     /** 横竖屏均以实际触点打开倍速，检查控件位置、选中态及取消时的手势隔离。 */
@@ -543,10 +486,49 @@ class PlayerLayoutTest {
                 val rotate = screen.onNodeWithContentDescription(host.getString(direction))
                 screen.waitUntil(8000) { rotate.isDisplayed() }
                 screen.waitForIdle()
+                verifyClock(host)
                 val button = speed.fetchSemanticsNode().boundsInRoot
                 val cc = captions.fetchSemanticsNode().boundsInRoot
                 val footer = screen.onNodeWithTag("player-footer").fetchSemanticsNode().boundsInRoot
                 val original = player.speed
+                val quick = screen.onNodeWithTag("quality-button")
+                val card = screen.onNodeWithTag("quality-menu")
+                val qualityBounds = quick.fetchSemanticsNode().boundsInRoot
+                assertTrue(qualityBounds.right <= button.left && qualityBounds.width >= 48 * density - 1)
+                quick.performTouchInput { click() }
+                screen.waitForIdle()
+                val initial = card.fetchSemanticsNode().boundsInRoot
+                val window = host.window.decorView
+                assertTrue(initial.bottom < window.height && initial.top > 0f)
+                if (window.height > window.width) {
+                    val videoBottom = (window.height + window.width / player.aspect) / 2f
+                    assertTrue("Quality covers video: $initial", initial.top >= videoBottom)
+                } else {
+                    assertTrue("Quality covers center: $initial", initial.left > window.width / 2f)
+                }
+                assertTrue(!screen.onNodeWithTag("player-footer").isDisplayed() && !speed.isDisplayed())
+                screen.onNodeWithTag("player-drawer").assertDoesNotExist()
+                screen.onNodeWithTag("quality-tab-SOURCE").assertDoesNotExist()
+                screen.onNodeWithTag("quality-SMOOTH").performTouchInput { click() }
+                assertEquals(QualityChoice.SMOOTH, player.quality[QualityField.RENDER])
+                for (field in listOf(QualityField.DECODER, QualityField.DOLBY, QualityField.OUTPUT)) {
+                    screen.onNodeWithTag("quality-tab-${field.name}").performTouchInput { click() }
+                    screen.waitForIdle()
+                    assertEquals(initial, card.fetchSemanticsNode().boundsInRoot)
+                }
+                screen.onNodeWithTag("quality-tab-FRAME").performTouchInput { click() }
+                screen.waitForIdle()
+                assertEquals(initial, card.fetchSemanticsNode().boundsInRoot)
+                assertTrue(screen.onNodeWithTag("frame-fit").isDisplayed())
+                screen.onNodeWithTag("quality-tab-OUTPUT").performTouchInput { click() }
+                screen.waitForIdle()
+                assertEquals(initial, card.fetchSemanticsNode().boundsInRoot)
+                screen.onNodeWithTag("quality-SOFT").performTouchInput { click() }
+                assertEquals(QualityChoice.SOFT, player.quality[QualityField.OUTPUT])
+                screen.runOnIdle { host.onBackPressedDispatcher.onBackPressed() }
+                card.assertDoesNotExist()
+                assertTrue(!returned && player.paused && player.seconds == 8 && player.speed == original)
+                assertEquals(button, speed.fetchSemanticsNode().boundsInRoot)
                 speed.performTouchInput { click() }
                 screen.waitUntil(3000) { menu.isDisplayed() }
                 screen.waitForIdle()
@@ -588,6 +570,15 @@ class PlayerLayoutTest {
             screen.onNode(choice and hasText("1×")).performTouchInput { click() }
             menu.assertDoesNotExist()
             assertTrue(!player.paused && player.speed == 1.0)
+            screen.onNodeWithTag("quality-button").performTouchInput { click() }
+            val before = screen.runOnIdle { player.seconds }
+            screen.onNodeWithTag("quality-HIGH").performTouchInput { click() }
+            screen.waitUntil(5000) { player.seconds > before }
+            assertTrue(!player.paused && player.quality[QualityField.RENDER] == QualityChoice.HIGH)
+            screen.onNodeWithTag("quality-menu").assertExists()
+            screen.onNodeWithTag("quality-dismiss").performTouchInput { click(Offset(12f, 12f)) }
+            screen.onNodeWithTag("quality-menu").assertDoesNotExist()
+            assertTrue(!returned && !player.paused)
         } finally {
             screen.runOnUiThread {
                 player.close()
@@ -648,6 +639,7 @@ class PlayerLayoutTest {
             val portrait = activity.getString(R.string.player_portrait)
             val density = activity.resources.displayMetrics.density
             val directions = if (ratios) { listOf(landscape, portrait) } else { listOf(landscape, portrait, landscape, portrait) }
+            val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
             for (label in directions) {
                 screen.waitUntil(8_000) {
                     screen.onNodeWithContentDescription(label).isDisplayed() &&
@@ -658,6 +650,13 @@ class PlayerLayoutTest {
                 val footer = screen.onNodeWithTag("player-footer").fetchSemanticsNode().boundsInRoot
                 val transport = screen.onNodeWithTag("player-transport").fetchSemanticsNode().boundsInRoot
                 val window = activity.window.decorView
+                val surface = screen.runOnUiThread { (window as ViewGroup).descendants.filterIsInstance<SurfaceView>().single() }
+                screen.waitUntil(3_000) {
+                    val buffer = screen.runOnUiThread { Rect(surface.holder.surfaceFrame) }
+                    buffer.width() == maxOf(window.width, window.height) && buffer.height() == minOf(window.width, window.height) &&
+                        engine.getPropertyInt("osd-dimensions/w") == buffer.width() &&
+                        engine.getPropertyInt("osd-dimensions/h") == buffer.height()
+                }
                 assertEquals(window.width.toFloat(), shade.width, 1f)
                 assertEquals(window.height.toFloat(), shade.height, 1f)
                 assertEquals(shade.center.x, transport.center.x, 1f)
@@ -704,6 +703,9 @@ class PlayerLayoutTest {
             }
             screen.waitUntil(8_000) {
                 screen.onNodeWithContentDescription(landscape).isDisplayed()
+            }
+            if (args.getString("movingRotation") == "true" && !ratios) {
+                verifyMovingRotation(activity, player, engine, landscape, portrait)
             }
             screen.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
             screen.runOnIdle { assertTrue(returned) }

@@ -1,4 +1,4 @@
-import { watch } from 'vue'
+import { onBeforeUnmount, watch } from 'vue'
 import { Channel } from '@tauri-apps/api/core'
 import { playbackCommand } from '@/features/settings/model/shortcuts'
 import { Bookmark, Captions, SlidersHorizontal, ChartNoAxesColumn, ListVideo } from 'lucide-vue-next'
@@ -233,6 +233,15 @@ export function usePlaybackShortcuts(model:PlaybackState,
       case 'stop': void leave(); break
     }
   }
+
+  const listener=windowApi.listen('desktop-toggle',()=>{
+    if (!runtime.closing && ready.value && state.value && !model.changing.value) {
+      void toggle()
+    }
+  })
+  onBeforeUnmount(()=>{
+    void listener.then(dispose=>dispose()).catch(()=>{})
+  })
 
   watch([playbackId,ready,()=>!!state.value?.paused || !!state.value?.ended,activeIndex,()=>queue.value.length],([session,loaded,paused,index,count])=>{
     if (!session || !loaded) {

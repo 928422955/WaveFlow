@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -362,6 +363,10 @@ private fun EpisodeFacts(source: MediaSource, episode: EpisodeState, tracks: Boo
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         if (media.title.isNotBlank()) {
                             Text(media.title, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        }
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            MediaMarks(media)
                         }
                         val rows = if (tracks) {
                             media.trackRows()

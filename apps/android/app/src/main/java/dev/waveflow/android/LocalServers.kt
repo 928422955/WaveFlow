@@ -58,11 +58,15 @@ internal fun localAddress(host: String): Boolean {
 internal fun mediaAddress(input: String, type: Provider): HttpUrl? {
     val text = input.trim()
     val explicit = "://" in text
-    val url = (if (explicit) { text } else { "https://$text" }).toHttpUrlOrNull() ?: return null
+    val scheme = if (type == Provider.DLNA) { "http" } else { "https" }
+    val url = (if (explicit) { text } else { "$scheme://$text" }).toHttpUrlOrNull() ?: return null
     if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null || url.fragment != null ||
         '\\' in text || text.startsWith('/') || '@' in text.substringAfter("://").substringBefore('/')
     ) {
         return null
+    }
+    if (type == Provider.DLNA) {
+        return url
     }
     val local = localAddress(url.host)
     if (explicit || !local) {
@@ -272,7 +276,7 @@ private fun legacyNas(
 }
 
 /** 仅访问发现设备的公开媒体信息，不携带凭据、不跳转，不把普通文件服务器误认成影视库。 */
-private suspend fun publicMedia(app: WaveFlowApp, network: Network, address: HttpUrl): LocalServer? {
+internal suspend fun publicMedia(app: WaveFlowApp, network: Network, address: HttpUrl): LocalServer? {
     val request = Request.Builder().url(address.newBuilder().addPathSegments("System/Info/Public").build()).build()
     return try {
         WifiTransfer(app).execute(network, request) { response ->

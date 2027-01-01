@@ -48,6 +48,32 @@ class LibraryStateTest {
     @get:Rule
     val screen = createAndroidComposeRule<MainActivity>()
 
+    /** 从我的进入独立画质页面，逐项验证选择器与下次打开时的默认值。 */
+    @Test
+    fun playbackQuality() {
+        val host = screen.activity
+        val settings = (host.application as WaveFlowApp).preferences
+        val previous = settings.quality
+        try {
+            screen.onNodeWithText(host.getString(R.string.profile)).performClick()
+            screen.onNodeWithText(host.getString(R.string.playback_quality)).performScrollTo().performClick()
+            for (field in QualityField.entries) {
+                val index = field.choices.lastIndex
+                screen.onNodeWithText(host.getString(field.label)).performScrollTo().performClick()
+                screen.onNodeWithTag("preference-${field.label}-$index").performClick()
+                assertEquals(field.choices[index], PlaybackPreferences(host).quality[field])
+            }
+            screen.onNodeWithContentDescription(host.getString(R.string.back)).performClick()
+            screen.onNodeWithText(host.getString(R.string.playback_quality)).assertIsDisplayed()
+        } finally {
+            screen.runOnUiThread {
+                for (field in QualityField.entries) {
+                    settings.changeQuality(field, previous[field])
+                }
+            }
+        }
+    }
+
     /** 验证三个快捷操作独立保存，恢复默认不修改自动连播或字幕语言。 */
     @Test
     fun gestureSettings() {
@@ -80,7 +106,7 @@ class LibraryStateTest {
             assertEquals(language, settings.language)
             assertEquals(GestureOptions(10, 15, 2.0), GestureOptions(-1, 15, Double.NaN).validated())
             screen.onNodeWithContentDescription(host.getString(R.string.back)).performClick()
-            screen.onNodeWithTag("autoplay").assertIsDisplayed()
+            screen.onNodeWithTag("autoplay").performScrollTo().assertIsDisplayed()
         } finally {
             screen.runOnUiThread { settings.changeGestures(previous) }
         }

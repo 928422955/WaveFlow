@@ -6,7 +6,7 @@ import type { PlaybackCallbacks } from '../model/session'
 
 /** 同步原生画面、窗口与沉浸状态，避免尺寸变化干扰播放。 */
 export function usePlaybackWindow(model:PlaybackState,
-  callbacks:Pick<PlaybackCallbacks,'alignQuickMenu'|'action'|'toggle'>) {
+  callbacks:Pick<PlaybackCallbacks,'alignQuickMenu'|'action'|'toggle'|'constrainFrame'>) {
   const {alignQuickMenu,action,toggle}=callbacks
   const {
     runtime,t,viewport,controls,state,panel,notice,contextOpen,nearTop,full,mini,changing,toggleMini,idle,
@@ -131,6 +131,7 @@ export function usePlaybackWindow(model:PlaybackState,
     resetDiagnostics()
     alignQuickMenu()
     const rect=viewport.value.getBoundingClientRect()
+    callbacks.constrainFrame(rect)
     const scale=window.devicePixelRatio
     const px=(value:number)=>Math.round(value*scale)
     const bounds={left:px(rect.left),top:px(rect.top),width:px(rect.width),height:px(rect.height)}

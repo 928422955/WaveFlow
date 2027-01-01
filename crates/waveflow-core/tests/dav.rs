@@ -113,3 +113,43 @@ async fn scan_dav() {
     assert_eq!(catalog.search_titles("Tide Line").unwrap().len(), 2);
     service.abort();
 }
+
+#[tokio::test]
+async fn playlist_resolves_anonymously_without_forwarding_dav_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/dav/", listener.local_addr().unwrap());
+    let handler = |uri: Uri, headers: HeaderMap| async move {
+        assert!(headers.contains_key("authorization"));
+        match uri.path() {
+            "/dav/film.strm" => "\u{feff}https://media.invalid/movie.mp4\n".to_owned(),
+            "/dav/large.strm" => "x".repeat(16385),
+            "/dav/bad.strm" => "https://media.invalid/movie.mkv\nHeader: value".to_owned(),
+            _ => "file:///C:/movie.mp4".to_owned(),
+        }
+    };
+    let service = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(handler))
+            .await
+            .unwrap()
+    });
+    let source = Source {
+        id: "dav".into(),
+        kind: Kind::Dav,
+        name: "DAV".into(),
+        endpoint,
+        account: String::new(),
+        secured: false,
+    };
+    let waveflow_core::sources::Target::Network(request, ..) =
+        source.resolve("fixture", "film.strm", None).await.unwrap()
+    else {
+        panic!()
+    };
+    let request = request.build().unwrap();
+    assert_eq!(request.url().as_str(), "https://media.invalid/movie.mp4");
+    assert!(!request.headers().contains_key("authorization"));
+    for key in ["../film.strm", "bad.strm", "large.strm", "file.strm"] {
+        assert!(source.resolve("fixture", key, None).await.is_err());
+    }
+    service.abort();
+}

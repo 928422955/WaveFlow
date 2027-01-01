@@ -156,6 +156,10 @@ internal fun MediaSourceScreen(
         return
     }
     if (frame.detail && (pending != null || folder != null)) {
+        if (pending != null && pending.entry.key.startsWith("series:")) {
+            SeriesPreview(source, pending, back)
+            return
+        }
         val series = if (pending == null) {
             requireNotNull(folder)
         } else {
@@ -284,7 +288,7 @@ internal fun DownloadOptions(source: MediaSource, editions: Editions, dismiss: (
 /** 字幕选项随本次任务保存，暂停恢复不受后续选片设置影响。 */
 @Composable
 private fun StorageOptions(source: MediaSource) {
-    if (source.mediaServer) {
+    if (source.sidecarCaptions) {
         ChoiceRow(stringResource(R.string.include_captions), source.captions, true) { source.captions = !source.captions }
     }
 }
@@ -386,7 +390,7 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
     val saved = source.selectedServer
     var address by remember { mutableStateOf(saved?.address.orEmpty()) }
     var username by remember { mutableStateOf(saved?.username.orEmpty()) }
-    var keep by remember { mutableStateOf(type.mediaServer) }
+    var keep by remember { mutableStateOf(type.persistent) }
     var password by remember { mutableStateOf("") }
     var denied by remember { mutableStateOf(false) }
     var discovering by remember { mutableStateOf(false) }
@@ -476,7 +480,14 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             }
         }
         val direct = type == Provider.HTTP
-        val addressLabel = if (direct) { R.string.http_address } else { R.string.server_address }
+        val dlna = type == Provider.DLNA
+        val credentials = type.mediaServer || type == Provider.DAV
+        val single = direct || dlna
+        val addressLabel = when {
+            direct -> R.string.http_address
+            dlna -> R.string.dlna_address
+            else -> R.string.server_address
+        }
         val canConnect = !source.loading && address.isNotBlank() &&
             (!type.mediaServer || (username.isNotBlank() && password.isNotEmpty()))
         val submit = KeyboardActions(onDone = { if (canConnect) { start(false) } })
@@ -490,9 +501,17 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
             enabled = !source.loading, singleLine = true,
             shape = WaveStyle.group, colors = fieldColors,
             label = { Text(stringResource(addressLabel)) },
-            placeholder = { Text(if (type.mediaServer) { "192.168.1.20" } else { "https://nas.example.com" }) },
+            placeholder = {
+                Text(
+                    when {
+                        type.mediaServer -> "192.168.1.20"
+                        dlna -> "192.168.1.20:8200/rootDesc.xml"
+                        else -> "https://nas.example.com"
+                    },
+                )
+            },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri,
-                imeAction = if (direct) { ImeAction.Done } else { ImeAction.Next }),
+                imeAction = if (single) { ImeAction.Done } else { ImeAction.Next }),
             keyboardActions = submit,
         )
         if (url != null && "://" !in address && (localAddress(url.host) || '.' in url.host)) {
@@ -501,10 +520,10 @@ private fun SourceLogin(source: MediaSource, type: Provider) {
                 maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
             )
         }
-        if (url != null && !url.isHttps && url.host != "127.0.0.1") {
+        if (url != null && !url.isHttps && url.host != "127.0.0.1" && !dlna) {
             Text(stringResource(R.string.local_http), color = Muted, fontSize = 13.sp)
         }
-        if (!direct) {
+        if (credentials) {
             OutlinedTextField(
                 username, { username = it }, Modifier.fillMaxWidth(), enabled = !source.loading, singleLine = true,
                 label = { Text(stringResource(R.string.username)) },
@@ -558,7 +577,7 @@ internal fun SourceRow(title: String, detail: String, icon: Int, enabled: Boolea
 internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     val begin = rememberTransferAction()
-    val matches = source.matches(task)
+    val resumable = source.resumable(task)
     val idle = !source.running && !source.restoring && !source.removing
     Column(
         Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -582,7 +601,7 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
             R.string.download_paused -> R.string.download_continue
             else -> R.string.retry
         }
-        if (matches && task.error != null && (source.offline || task.error != R.string.download_paused)) {
+        if (resumable && task.error != null && (source.offline || task.error != R.string.download_paused)) {
             Text(stringResource(task.error), color = Muted, fontSize = 14.sp)
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -597,20 +616,20 @@ internal fun DownloadCard(task: Download, source: MediaSource, connect: () -> Un
                     onClick = {
                         when {
                             task.error == null -> source.pause()
-                            matches -> begin { source.retry(task) }
+                            resumable -> begin { source.retry(task) }
                             else -> connect()
                         }
                     },
                 ) {
-                    Text(stringResource(if (matches) { action } else { R.string.connect }))
+                    Text(stringResource(if (resumable) { action } else { R.string.connect }))
                 }
             }
             if (task.error != null) {
                 RoundIcon(R.drawable.ic_trash, R.string.discard, idle) { confirm = true }
             }
         }
-        if (idle && matches && task.error == R.string.download_paused) {
-            val paused = source.downloads.filter { it.error == R.string.download_paused && source.matches(it) }
+        if (idle && resumable && task.error == R.string.download_paused) {
+            val paused = source.downloads.filter { it.error == R.string.download_paused && source.resumable(it) }
             if (paused.size > 1 && paused.first().id == task.id) {
                 TextButton(onClick = { begin { source.resumeAll() } }) { Text(stringResource(R.string.resume_all)) }
             }

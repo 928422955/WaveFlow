@@ -6,6 +6,8 @@ import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -33,6 +35,12 @@ internal val LocalPosterMotion = compositionLocalOf<PosterMotion?> { null }
 internal fun Modifier.posterBounds(anchor: String? = null): Modifier {
     val motion = LocalPosterMotion.current ?: return this
     val token = anchor ?: motion.selection.origin ?: return this
+    if (anchor != null) {
+        val selected by remember(motion.selection, anchor) {
+            derivedStateOf { motion.selection.origin == anchor }
+        }
+        if (!selected) { return this }
+    }
     return with(motion.layout) {
         this@posterBounds.sharedBounds(
             rememberSharedContentState(token), motion.page,

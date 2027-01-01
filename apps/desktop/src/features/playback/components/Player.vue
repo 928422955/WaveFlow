@@ -37,7 +37,11 @@ defineExpose({attachPath:ui.attachPath,remember:ui.remember,retryPlayback,stopDe
         :full="full" :shortcuts="shortcuts" has-contents :options="contextOpen?contextOptions:undefined"
         @update:open="setContext" @toggle="toggle" @fullscreen="fullscreen" @mute="action('mute',!state?.muted)"
         @leave="leave" @panel="contextPanel" @select="selectContext">
-        <div :ref="ui.viewport" class="viewport" data-testid="surface" @pointerdown="surfaceDown" @click="surfaceClick" @wheel.prevent="wheelVolume"></div>
+        <div :ref="ui.viewport" class="viewport" data-testid="surface"
+          @pointerdown="surfaceDown($event);ui.framing.begin($event)" @pointermove="ui.framing.move"
+          @pointerup="ui.framing.finish" @pointercancel="ui.framing.finish" @lostpointercapture="ui.framing.finish"
+          @click="!ui.framing.moved() && surfaceClick($event)"
+          @wheel.prevent="$event.ctrlKey?ui.framing.wheel($event):wheelVolume($event)"></div>
       </PlayerContextMenu>
       <PlaybackLoading :pending="waitingForFrame"/>
       <PlaybackNotice :ref="ui.notice" :below-header="headerVisible" :dragging="dragging"/>

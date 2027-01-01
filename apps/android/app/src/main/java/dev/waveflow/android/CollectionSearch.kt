@@ -1,5 +1,6 @@
 package dev.waveflow.android
 
+import android.database.SQLException
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +17,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -26,7 +29,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.flowOn
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
@@ -39,7 +41,7 @@ internal fun MediaSource.libraryTitles(group: LibraryGroup): List<HomeTitle> {
     }
     val candidates = when (group) {
         LibraryGroup.STARTED -> catalog.section("Resume")
-        LibraryGroup.HISTORY -> (catalog.section("Resume") + catalog.allTitles.filter { it.entry.finished || it.entry.position > 0 })
+        LibraryGroup.HISTORY -> (catalog.section("History") + catalog.allTitles.filter { it.entry.finished || it.entry.position > 0 })
             .distinctBy { it.key }.sortedByDescending { it.entry.updated }
         else -> catalog.allTitles
     }
@@ -143,27 +145,34 @@ internal fun CollectionSearch(
         return
     }
     val remote = source.catalog.searchable
-    val words = remember(term) { term.split(Regex("""\s+""")).filter { it.isNotBlank() } }
-    val results by key(words) {
-        produceState<Triple<List<Video>, Map<Boolean, List<HomeTitle>>, List<String>>?>(null, videos, remote) {
-            if (words.isNotEmpty()) { delay(100) }
-            value = withContext(Dispatchers.Default) {
-                val local = videos.filter { video ->
-                    ensureActive()
-                    val text = video.title + " " + video.info.summary + " " + video.episode?.label.orEmpty()
-                    matchesWords(text, words)
+    val words = remember(term) { searchWords(term) }
+    val index = source.searchIndex
+    val snapshot = index.snapshot
+    var failed by remember(snapshot, words) { mutableStateOf(false) }
+    if (failed || index.failed) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            TextButton(onClick = index::retry) { Text(stringResource(R.string.retry)) }
+        }
+        return
+    }
+    if (snapshot == null || snapshot.videos !== videos || snapshot.titles !== remote) {
+        LibraryLoading()
+        return
+    }
+    val results by key(words, snapshot) {
+        produceState<Triple<List<Video>, Map<Boolean, List<HomeTitle>>, List<String>>?>(null) {
+            try {
+                val hits = if (words.isEmpty()) {
+                    SearchHits(videos, remote, emptyList())
+                } else {
+                    delay(40)
+                    index.find(videos, remote, words) ?: return@produceState
                 }
-                val people = linkedSetOf<String>()
-                val online = remote.filter { title ->
-                    ensureActive()
-                    val entry = title.entry
-                    val text = entry.name + " " + entry.detail + " " + entry.genres.joinToString(" ") + " " + title.item.library
-                    val cast = if (words.isEmpty()) { emptyList() } else { title.item.people.filter { matchesWords(it, words) } }
-                    people.addAll(cast)
-                    cast.isNotEmpty() || matchesWords(text + " " + title.item.originalTitle + " " +
-                        title.item.collection.orEmpty() + " " + title.item.people.joinToString(" "), words)
+                value = withContext(Dispatchers.Default) {
+                    Triple(hits.local, source.merged(hits.online).groupBy { it.entry.folder }, hits.people)
                 }
-                Triple(local, source.merged(online).groupBy { it.entry.folder }, people.take(12))
+            } catch (_: SQLException) {
+                failed = true
             }
         }
     }

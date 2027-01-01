@@ -88,7 +88,8 @@ class PlaybackTracksTest {
                 moveTo(Offset(width * 0.6f, row), 180)
                 moveTo(Offset(width * 0.7f, row), 70)
             }
-            screen.waitUntil(5000) {
+            val gesture = if (area === surface) { "video surface" } else { "timeline" }
+            screen.waitUntil("Seek frame missing while dragging $gesture", 5000) {
                 screen.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty()
             }
             area.performTouchInput { cancel() }

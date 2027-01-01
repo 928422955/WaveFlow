@@ -18,9 +18,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -40,6 +41,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -76,7 +78,7 @@ class SubtitleSearchTest {
         assertEquals("Sample E03", subtitleTerm("Sample · #03 · Title", null))
     }
 
-    /** 一次点击进入反馈，切语言不重查，应用失败后仍可原位重试。 */
+    /** 格式和语种可叠加、撤销，不重复请求；应用失败后仍可原位重试。 */
     @Test
     fun searchFilterRetryAndReopen() {
         val activity = screen.activity
@@ -109,13 +111,30 @@ class SubtitleSearchTest {
         screen.onNodeWithText(activity.getString(R.string.caption_search)).performClick()
         screen.onNodeWithText(activity.getString(R.string.caption_searching)).assertIsDisplayed()
         answer.complete(listOf(simple, english))
-        screen.onNodeWithText(activity.getString(R.string.caption_simple)).performClick()
+        val srt = screen.onNodeWithText("SRT")
+        val ass = screen.onNodeWithText("ASS")
+        val chinese = screen.onNodeWithText(activity.getString(R.string.caption_simple))
+        ass.performClick().assertIsSelected()
+        screen.onNodeWithText("Sample.S02E03.WEB").assertDoesNotExist()
+        screen.onNodeWithText("Sample.S02E03.BluRay").assertIsDisplayed()
+        chinese.performClick().assertIsSelected()
+        screen.onNodeWithText(activity.getString(R.string.caption_no_match)).assertIsDisplayed()
+        srt.performClick().assertIsSelected()
+        chinese.assertIsSelected()
+        screen.onNodeWithText("Sample.S02E03.WEB").assertIsDisplayed()
+        srt.performClick()
+        chinese.assertIsSelected()
+        screen.onNodeWithText(activity.getString(R.string.caption_all)).performClick().assertIsSelected()
+        screen.onNodeWithText("Sample.S02E03.BluRay").assertIsDisplayed()
+        chinese.performClick()
+        srt.performClick()
         screen.onNodeWithText("Sample.S02E03.BluRay").assertDoesNotExist()
         screen.onNodeWithText("Sample.S02E03.WEB").performClick()
         screen.onNodeWithText(activity.getString(R.string.caption_error)).assertIsDisplayed()
         screen.onNodeWithText(activity.getString(R.string.retry)).performClick()
         screen.onNodeWithText("Local track").assertIsDisplayed()
         screen.onNodeWithText(activity.getString(R.string.caption_results)).performClick()
+        srt.assertIsSelected()
         screen.onNodeWithText("Sample.S02E03.WEB").assertIsDisplayed()
         screen.onNodeWithText("Sample S02E03").performClick()
         screen.onNodeWithTag("subtitle-query").performTextReplacement("Different")
@@ -156,8 +175,11 @@ class SubtitleSearchTest {
         ready.complete(Unit)
         screen.waitUntil(3000) { !session.checking }
         assertEquals(listOf(simple, valid), session.results)
+        screen.runOnIdle { session.filterBy(null, "ass") }
+        assertEquals(listOf(valid), session.visibleResults)
         screen.runOnIdle { session.search(refresh = true) }
         screen.waitUntil(3000) { !session.checking && session.pending == null }
+        assertEquals(null, session.format)
         assertEquals(listOf(simple, valid), session.results)
     }
 
@@ -181,10 +203,11 @@ class SubtitleSearchTest {
             }
         }
         screen.onNodeWithTag("subtitle-action").performClick()
-        screen.runOnIdle { session.filterBy(english.languageLabel()); session.openPreview(english) }
+        screen.runOnIdle { session.filterBy(english.languageLabel(), "ass"); session.openPreview(english) }
         screen.waitUntil(3000) { session.preview == null }
         screen.runOnIdle {
             assertEquals(null, session.filter)
+            assertEquals(null, session.format)
             assertEquals(listOf(simple), session.results)
             session.select(simple)
         }
@@ -415,7 +438,7 @@ class SubtitleSearchTest {
             screen.waitUntil(5000) { changedPixels(hidden, videoPixels(surface)) > 60 }
             if (publicLookup) {
                 screen.onNodeWithTag("subtitle-action").performClick()
-                val use = screen.onAllNodesWithText(activity.getString(R.string.caption_use))
+                val use = screen.onAllNodesWithTag("subtitle-match")
                 screen.waitUntil(20_000) { use.fetchSemanticsNodes().isNotEmpty() }
                 use[0].performClick()
                 screen.waitUntil(20_000) {
@@ -427,6 +450,64 @@ class SubtitleSearchTest {
             }
         } finally {
             screen.runOnUiThread { player.close() }
+            app.library.captions.removeImported(uri)
+            clip.delete()
+        }
+    }
+
+    /** 在线字幕与内封字幕共存时，重开播放器后 CC 首行保留文件名、格式和选中状态。 */
+    @Test
+    fun downloadedCaptionAfterReopen() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("isolated") == "true")
+        val host = screen.activity
+        val app = host.application as WaveFlowApp
+        val clip = File.createTempFile("captions", ".mkv", app.cacheDir)
+        val uri = Uri.fromFile(clip)
+        val input = instrumentation.uiAutomation.executeShellCommand("cat /sdcard/Download/WaveFlow-Letterbox.mkv")
+        ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
+            clip.outputStream().use { output -> source.copyTo(output) }
+        }
+        val label = "简体 · Sample.S03E03.srt"
+        val data = "1\n00:00:00,000 --> 00:00:30,000\nSaved caption\n".toByteArray()
+        try {
+            repeat(2) { pass ->
+                val player = LocalPlayer(host, uri, ParcelFileDescriptor.open(clip, ParcelFileDescriptor.MODE_READ_ONLY),
+                    app.library.captions.files(uri))
+                try {
+                    screen.runOnUiThread {
+                        host.setContent { Playback(player, host.window, "Fixture", {}, null, null, {}, false) }
+                    }
+                    screen.waitUntil(12000) { player.ready }
+                    screen.runOnUiThread { player.pause() }
+                    if (pass == 0) {
+                        runBlocking { app.library.captions.install(player, data, label) }
+                    }
+                    screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
+                    screen.onNodeWithText(label).assertIsDisplayed().assertIsSelected()
+                    screen.onNodeWithText(host.getString(R.string.downloaded), substring = true).assertIsDisplayed()
+                    assertEquals(3, player.subtitles.size)
+                    assertEquals(player.onlineTrack, player.primarySubtitles.first().id)
+                    assertEquals(app.library.captions.files(uri).single(), player.activeCaption)
+                    if (pass == 1) {
+                        val id = requireNotNull(player.onlineTrack)
+                        screen.runOnUiThread {
+                            assertFalse(player.removeCaption(id + 1))
+                            assertTrue(player.removeCaption(id))
+                        }
+                        assertTrue(app.library.captions.files(uri).isEmpty())
+                        assertEquals(2, player.subtitles.size)
+                        assertTrue(player.onlineTrack == null)
+                    }
+                } finally {
+                    screen.runOnUiThread {
+                        host.setContent {}
+                        player.close()
+                    }
+                    screen.waitForIdle()
+                }
+            }
+        } finally {
             app.library.captions.removeImported(uri)
             clip.delete()
         }

@@ -78,7 +78,7 @@ export function useLibraryNavigation(workspace:DesktopWorkspace,
     }
     const existing=source.id===active.value?.id?items.value.find(entry=>entry.key===item.key):undefined
     const progress=movies.progress.value.get(fileKey(source.id,item.key))
-    detail.value={...item,feature:existing?.feature??item.feature,selectedVersion:item.saved?.version??(item.sourceId?progress?.version:undefined)}
+    detail.value={...item,feature:existing?.feature??item.feature,selectedVersion:item.selectedVersion??item.saved?.version??(item.sourceId?progress?.version:undefined)}
     detailLoading.value=false
     if (!isMediaServer(source.kind) || item.folder) {
       return
