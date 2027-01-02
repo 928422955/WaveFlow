@@ -16,6 +16,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -76,22 +77,34 @@ internal suspend fun subtitleBytes(app: WaveFlowApp, url: HttpUrl): ByteArray {
     return transfer.withDownload(transfer.downloadNetwork()) { it.readSubtitle(url) }
 }
 
-/** 仅识别替换字符覆盖字节序标记、后续仍为双字节文本的损坏副本。 */
-private suspend fun WifiSession.brokenHeader(url: HttpUrl): Boolean {
+internal fun brokenSubtitlePrefix(head: ByteArray): Boolean {
+    if (head.size < 18) { return false }
+    if (head.copyOfRange(0, 6).contentEquals("\uFFFD\uFFFD".toByteArray())) {
+        return (6..7).any { start -> (start..17 step 2).all { head[it] == 0.toByte() } }
+    }
+    val start = head.decodeToString().trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+    return start.startsWith("<!DOCTYPE html", true) || start.startsWith("<html", true) ||
+        start.startsWith("<?xml", true)
+}
+
+private val SubtitleMatch.family get() = if (format == "ssa") { "ass" } else { format }
+
+private suspend fun WifiSession.brokenHeader(url: HttpUrl): Boolean? {
     val request = Request.Builder().url(url).header("Range", "bytes=0-17")
         .header("Accept-Encoding", "identity").build()
     return read(request) { response ->
-        if (response.code != 200 && response.code != 206) { return@read false }
-        val source = response.body?.source() ?: return@read false
-        if (!source.request(18)) { return@read false }
-        val head = source.readByteArray(18)
-        if (!head.copyOfRange(0, 6).contentEquals("\uFFFD\uFFFD".toByteArray())) { return@read false }
-        (6..7).any { start -> (start..17 step 2).all { head[it] == 0.toByte() } }
+        if (response.code != 200 && response.code != 206) { return@read null }
+        val source = response.body?.source() ?: return@read null
+        if (!source.request(18)) { return@read null }
+        brokenSubtitlePrefix(source.readByteArray(18))
     }
 }
 
 /** 每个连接顺序读取少量文件头；切网、超时或服务异常只保留未确认项。 */
-internal suspend fun brokenSubtitles(app: WaveFlowApp, rows: List<SubtitleMatch>): Set<HttpUrl> = withContext(Dispatchers.IO) {
+internal suspend fun brokenSubtitles(
+    app: WaveFlowApp, rows: List<SubtitleMatch>, firstAvailable: (suspend (SubtitleMatch) -> Unit)? = null,
+): Set<HttpUrl> = withContext(Dispatchers.IO) {
+    val delivered = AtomicBoolean(false)
     val transfer = WifiTransfer(app)
     val broken = ConcurrentHashMap.newKeySet<HttpUrl>()
     val workers = minOf(3, rows.size)
@@ -101,8 +114,13 @@ internal suspend fun brokenSubtitles(app: WaveFlowApp, rows: List<SubtitleMatch>
                 try {
                     transfer.withDownload(transfer.downloadNetwork()) { client ->
                         for (index in worker until rows.size step workers) {
-                            val url = rows[index].url
-                            if (client.brokenHeader(url)) { broken.add(url) }
+                            val candidate = rows[index]
+                            val damaged = client.brokenHeader(candidate.url)
+                            if (damaged == true) {
+                                broken.add(candidate.url)
+                            } else if (damaged == false && firstAvailable != null && delivered.compareAndSet(false, true)) {
+                                firstAvailable(candidate)
+                            }
                         }
                     }
                 } catch (_: IOException) {
@@ -307,7 +325,7 @@ internal class SubtitleSession(
     private val scope: CoroutineScope,
     private val lookup: suspend (String) -> List<SubtitleMatch>,
     private val fetchSample: suspend (SubtitleMatch) -> ByteArray,
-    private val inspect: (suspend (List<SubtitleMatch>) -> Set<HttpUrl>)? = null,
+    private val inspect: (suspend (List<SubtitleMatch>, suspend (SubtitleMatch) -> Unit) -> Set<HttpUrl>)? = null,
     private val onInvalid: () -> Unit = {},
     private val apply: suspend SubtitleSession.(SubtitleMatch) -> Unit,
 ) {
@@ -377,7 +395,7 @@ internal class SubtitleSession(
         results.orEmpty().mapNotNull { it.languageLabel() }.distinct().takeIf { it.size > 1 }.orEmpty()
     }
     val formats by derivedStateOf {
-        val available = results.orEmpty().map { it.format }.toSet()
+        val available = results.orEmpty().map { it.family }.toSet()
         if (available.size > 1) { listOf("srt", "ass").filter { it in available } } else { emptyList() }
     }
     val visibleResults by derivedStateOf {
@@ -385,7 +403,7 @@ internal class SubtitleSession(
         if (filter == null && format == null) {
             rows
         } else {
-            rows.filter { (format == null || it.format == format) && (filter == null || it.languageLabel() == filter) }
+            rows.filter { (format == null || it.family == format) && (filter == null || it.languageLabel() == filter) }
         }
     }
     var scroll by mutableStateOf(LazyListState())
@@ -454,16 +472,24 @@ internal class SubtitleSession(
         editing = false
     }
 
-    /** 时长缺失只影响检查顺序，不作为删除依据；先显示其余结果，预检不阻塞选轨。 */
+    private var ranked = emptyList<SubtitleMatch>()
+
     private fun inspectWaiting() {
         val check = inspect ?: return
         if (waiting.isEmpty() || inspection?.isActive == true) { return }
         val batch = waiting
         inspection = scope.launch {
-            val broken = check(batch)
+            val broken = check(batch) { candidate ->
+                withContext(Dispatchers.Main.immediate) {
+                    if (results.isNullOrEmpty() && candidate.url !in rejected) {
+                        results = listOf(candidate)
+                        waiting = waiting - candidate
+                    }
+                }
+            }
             ensureActive()
             rejected.addAll(broken)
-            results = results.orEmpty() + batch.filterNot { it.url in rejected }
+            results = ranked.filterNot { it.url in rejected }
             waiting = emptyList()
         }
     }
@@ -486,6 +512,7 @@ internal class SubtitleSession(
         inspection = null
         waiting = emptyList()
         val term = query.trim()
+        ranked = emptyList()
         sample = null
         results = null
         filter = null
@@ -494,10 +521,12 @@ internal class SubtitleSession(
         run(null) {
             val matches = lookup(term).filterNot { it.url in rejected }
             ensureActive()
+            ranked = matches
             waiting = if (inspect == null) {
                 emptyList()
             } else {
-                matches.filter { it.seconds == 0 }.sortedBy { it.format !in setOf("ass", "ssa") }.take(24)
+                matches.filter { it.seconds == 0 || it.family == "ass" }
+                    .sortedBy { it.seconds != 0 }.take(24)
             }
             results = matches - waiting.toSet()
             inspectWaiting()
@@ -601,7 +630,7 @@ internal fun rememberSubtitleSession(player: LocalPlayer, title: String, episode
                 rankedSubtitles(searchSubtitles(app, term), term, duration, locale, app.preferences.language, player.seriesCaption,
                     player.origin?.version?.title ?: title)
             }
-        }, inspect = { brokenSubtitles(app, it) }, onInvalid = {
+        }, inspect = { rows, first -> brokenSubtitles(app, rows, first) }, onInvalid = {
             Toast.makeText(app, R.string.caption_invalid, Toast.LENGTH_SHORT).show()
         }, fetchSample = { match ->
             withContext(Dispatchers.IO) {

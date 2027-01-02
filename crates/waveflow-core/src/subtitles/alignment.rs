@@ -7,6 +7,24 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod drift_tests;
+
+#[derive(Debug, PartialEq)]
+pub enum Advice {
+    Fixed(f64),
+    Drift { first: f64, last: f64 },
+}
+
+impl Advice {
+    fn fixed(self) -> Option<f64> {
+        match self {
+            Self::Fixed(value) => Some(value),
+            Self::Drift { .. } => None,
+        }
+    }
+}
+
 const TICKS: usize = 25;
 const MARGIN: usize = 8;
 const LIMIT: usize = MARGIN * TICKS;
@@ -115,11 +133,11 @@ fn peak(lines: &[&Cue], from: usize, seconds: usize, samples: &[i16]) -> Option<
     Some(index as i32 - LIMIT as i32)
 }
 
-fn estimate(
+fn analyze(
     cues: &[Cue],
     duration: f64,
     mut read: impl FnMut(usize, usize) -> Option<Vec<i16>>,
-) -> Option<f64> {
+) -> Option<Advice> {
     if !(135.0..=86400.).contains(&duration) || cues.len() < 3 * MIN_CUES {
         return None;
     }
@@ -149,14 +167,66 @@ fn estimate(
         windows.push((from, lines));
     }
     let mut peaks = [0; 3];
-    for (offset, (from, lines)) in peaks.iter_mut().zip(windows) {
-        *offset = peak(&lines, from, seconds, &read(from, seconds)?)?;
+    for (offset, (from, lines)) in peaks.iter_mut().zip(&windows) {
+        *offset = peak(lines, *from, seconds, &read(*from, seconds)?)?;
     }
-    peaks.sort();
-    if peaks[2] - peaks[0] > 5 {
+    let mut ranked = peaks;
+    ranked.sort();
+    let fixed = ranked[1] as f64 / TICKS as f64;
+    if ranked[2] - ranked[0] <= 5 {
+        return Some(Advice::Fixed(fixed));
+    }
+    if peaks[0].abs_diff(peaks[2]) < 15 || seconds < 60 {
         return None;
     }
-    Some(peaks[1] as f64 / TICKS as f64)
+    let center = |index: usize| windows[index].0 as f64 + seconds as f64 / 2.;
+    let slope = f64::from(peaks[2] - peaks[0]) / TICKS as f64 / (center(2) - center(0));
+    let predict = |time: f64| f64::from(peaks[0]) / TICKS as f64 + (time - center(0)) * slope;
+    if slope.abs() > 0.006 || (predict(center(1)) - f64::from(peaks[1]) / TICKS as f64).abs() > 0.12
+    {
+        return None;
+    }
+    let mut linear_error = 0.;
+    let mut fixed_error = 0.;
+    for (index, pair) in windows.windows(2).enumerate() {
+        let start = pair[0].0 + seconds;
+        let gap = pair[1].0 - start;
+        let length = gap.min(60);
+        if length < 48 {
+            return None;
+        }
+        let boundary = third * (index + 1);
+        let from = (boundary - length / 2).clamp(start, pair[1].0 - length);
+        let lines = cues
+            .iter()
+            .filter(|cue| {
+                cue.start >= (from + MARGIN) as f64
+                    && cue.end <= (from + length - MARGIN) as f64
+                    && (0.25..=8.).contains(&(cue.end - cue.start))
+            })
+            .collect::<Vec<_>>();
+        if lines.len() < MIN_CUES {
+            return None;
+        }
+        let actual = f64::from(peak(&lines, from, length, &read(from, length)?)?) / TICKS as f64;
+        let residual = (predict(from as f64 + length as f64 / 2.) - actual).abs();
+        if residual > 0.12 {
+            return None;
+        }
+        linear_error += residual;
+        fixed_error += (actual - fixed).abs();
+    }
+    if fixed_error - linear_error < 0.2
+        || linear_error * 2. > fixed_error
+        || predict(0.).abs() > MARGIN as f64
+        || predict(duration).abs() > MARGIN as f64
+    {
+        return None;
+    }
+    Some(Advice::Drift {
+        first: predict(0.),
+        last: predict(duration),
+    })
 }
 
 pub fn available() -> bool {
@@ -170,11 +240,21 @@ pub fn suggest_network(
     duration: f64,
     active: impl Fn() -> bool,
 ) -> Option<f64> {
+    analyze_network(media, stream, cues, duration, active).and_then(Advice::fixed)
+}
+
+pub fn analyze_network(
+    media: &Sample,
+    stream: u32,
+    cues: &[Cue],
+    duration: f64,
+    active: impl Fn() -> bool,
+) -> Option<Advice> {
     let binary = decoder()?;
     let start = std::time::Instant::now();
     let running = || start.elapsed().as_secs() < 20 && active();
     let guard = media.start()?;
-    estimate(cues, duration, |from, seconds| {
+    analyze(cues, duration, |from, seconds| {
         if !running() {
             return None;
         }
@@ -197,13 +277,23 @@ pub fn suggest(
     duration: f64,
     active: impl Fn() -> bool,
 ) -> Option<f64> {
+    analyze_file(media, stream, cues, duration, active).and_then(Advice::fixed)
+}
+
+pub fn analyze_file(
+    media: &Path,
+    stream: u32,
+    cues: &[Cue],
+    duration: f64,
+    active: impl Fn() -> bool,
+) -> Option<Advice> {
     if !local(media) {
         return None;
     }
     let binary = decoder()?;
     let start = std::time::Instant::now();
     let running = || start.elapsed().as_secs() < 20 && active();
-    estimate(cues, duration, |from, seconds| {
+    analyze(cues, duration, |from, seconds| {
         if !running() {
             return None;
         }

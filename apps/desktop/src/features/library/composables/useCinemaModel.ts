@@ -4,7 +4,9 @@ import { Clapperboard, Heart, Layers, ListVideo, MonitorPlay, TvMinimalPlay } fr
 import { useFilmography } from './useFilmography'
 import { genreRepresentatives, isSeries } from '../model/collections'
 import { useLibraryShelves } from './useLibraryShelves'
+import { seasonEntry } from '../model/seasonFolders'
 import { remoteWins } from '@/shared/media/progress'
+import { hideSpoilers, episodeMask } from '@/shared/media/spoilers'
 import type { Card, Credit } from '@/shared/media/domain'
 import { relatedFilms } from '../model/discovery'
 import { fileKey, isSeparated } from '../model/movieGroups'
@@ -102,13 +104,16 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
     }
     return {recent,favorites,finished}
   })
-  const season=computed(()=>props.trail.at(-1)?.key.startsWith('season:')?props.trail.at(-1):undefined)
+  const season=computed(()=>seasonEntry(props.trail))
   const showKey=computed(()=>props.trail.at(-2)?.key??'')
   const seasonNumber=computed(()=>Number(season.value?.detail.replace(/^#/,'')) || props.items[0]?.feature?.seasonNumber || 0)
-  const unread=computed(()=>new Set(season.value?props.updates.pending(props.source.id,showKey.value,seasonNumber.value):[]))
+  const unread=computed(()=>new Set(season.value && !season.value.matchedSeason?props.updates.pending(props.source.id,showKey.value,seasonNumber.value):[]))
 
   /** 下拉列表保留原始季名，只给有新增集的季加提示。 */
   function seasonLabel(item:Item) {
+    if (item.matchedSeason) {
+      return seasonName(item)
+    }
     const count=props.updates.pending(props.source.id,showKey.value,Number(item.detail.replace(/^#/,''))).length
     return count && item.key!==season.value?.key?seasonName(item)+' · '+t('newEpisodes',{count},count):seasonName(item)
   }
@@ -162,7 +167,7 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
     if (!episode.value || !season.value) {
       return ''
     }
-    return [seasonName(season.value),episode.value.detail,episode.value.name].filter(Boolean).join(' · ')
+    return mask.value?.name??[seasonName(season.value),episode.value.detail,episode.value.name].filter(Boolean).join(' · ')
   })
   const overflow=ref<Record<string,{prev:boolean,next:boolean}>>({})
 
@@ -173,15 +178,30 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
   const scenic=computed(()=>hero.value && (hero.value.feature?.backdrop || artChoice(selectionSource.value,hero.value,true)?.missing===false))
   const cover=computed(()=>hero.value && (hero.value.feature?.cover || artChoice(selectionSource.value,hero.value,false)?.missing===false))
   const current=computed(()=>props.selection??episode.value??hero.value)
+  const revealed=ref(false)
+  const masked=computed(()=>current.value && maskFor(current.value))
+  const mask=computed(()=>revealed.value?undefined:masked.value)
+  watch([selectionSource,()=>current.value?.key,()=>props.selection?.key,()=>!!masked.value,()=>props.playing],()=>{
+    revealed.value=false
+  },{flush:'sync'})
+
+  function maskFor(item:Card) {
+    if (!hideSpoilers.value) {
+      return
+    }
+    const inSeason=season.value && !item.saved && !item.sourceId
+    return episodeMask(item,cardRecord(item),inSeason?{parent:props.trail.at(-2),season:seasonNumber.value}:undefined)
+  }
   const position=computed(()=>props.selection?resumePosition.value:current.value && !cardRecord(current.value)?.finished?progress(current.value):0)
   const duration=computed(()=>props.selection?detailProgress.value?.duration:current.value && progressByKey.value.get(current.value.key)?.duration)
   const episodeSource=computed(()=>season.value && !props.selection && !props.playing && !props.search &&
     isMediaServer(props.source.kind) && !props.unavailable.has(props.source.id)?props.source.id:'')
   const showData=useEpisodeDetails(episodeSource,computed(()=>showKey.value.startsWith('series:')?showKey.value:''),80)
-  const episodeData=useEpisodeDetails(episodeSource,computed(()=>episode.value?.key??''),320)
-  const summary=computed(()=>episodeData.value?.[0].overview || current.value?.feature?.overview || showData.value?.[0].overview || hero.value?.feature?.overview)
+  const episodeData=useEpisodeDetails(episodeSource,computed(()=>mask.value?'':episode.value?.key??''),320)
+  const summary=computed(()=>mask.value?'':episodeData.value?.[0].overview || current.value?.feature?.overview || showData.value?.[0].overview || hero.value?.feature?.overview)
   const minutes=computed(()=>episodeData.value?.[0].minutes??current.value?.feature?.minutes??hero.value?.feature?.minutes)
-  const metadata=computed(()=>[episodeData.value?.[0],current.value?.feature,showData.value?.[0],hero.value?.feature])
+  const metadata=computed(()=>mask.value?(props.selection?[]:[showData.value?.[0],hero.value?.feature]):
+    [episodeData.value?.[0],current.value?.feature,showData.value?.[0],hero.value?.feature])
   const genresLabel=computed(()=>metadata.value.find(entry=>entry?.genres.length)?.genres.join(' / '))
   const studios=computed(()=>metadata.value.find(entry=>entry?.studios?.length)?.studios??[])
   const countries=computed(()=>metadata.value.find(entry=>entry?.countries?.length)?.countries?.join(' / '))
@@ -201,6 +221,9 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
   })
   const directors=computed(()=>credits.value.filter(person=>person.director))
   const mediaVersion=computed(()=>{
+    if (mask.value) {
+      return
+    }
     const versions=props.selection?.versions??episodeData.value?.[1]
     const preferred=props.selection?.selectedVersion??(episode.value && progressByKey.value.get(episode.value.key)?.version)
     return versions?.find(entry=>entry.id===preferred)??versions?.find(entry=>entry.active)??versions?.[0]
@@ -227,7 +250,7 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
     },
     resetLimit:()=>{delete limits.value.related}
   })
-  const recommendations=computed(()=>props.selection && !season.value && (catalog.value || expanded.value.startsWith('unified'))
+  const recommendations=computed(()=>props.selection && !mask.value && !season.value && (catalog.value || expanded.value.startsWith('unified'))
     ?relatedFilms(props.selection,props.items,props.source.id,props.works):[])
   const related=computed(()=>filmography.value?.items??recommendations.value)
   const relatedHeading=computed(()=>filmography.value?t('personFilms',{name:filmography.value.person.name}):t('relatedFilms'))
@@ -289,6 +312,11 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
 
   /** 本地季号随界面语言实时翻译，服务端季名称保留原文。 */
   function seasonName(item:Item) {
+    if (item.matchedSeason) {
+      const label=t('seasonNumber',{number:item.matchedSeason})
+      const edition=item.name.replace(/^(?:第\s*\d+\s*季|(?:season|s)\s*\d+)\s*[-·]?\s*/i,'').trim()
+      return edition?label+' · '+edition:label
+    }
     if (isSpecialSeason(item)) {
       return t('specials')
     }
@@ -310,7 +338,7 @@ export function useCinemaModel(props:CinemaProps,emit:EmitFn<CinemaEvents>) {
     props,emit,t,scroll,lastFocus,expanded,unifiedHome,sourceNames,selectionSource,libraryName,work,
     copyIndex,copyOptions,sourceId,workFor,selectCopy,focusKey,displayedSummary,limits,progressByKey,season,
     showKey,seasonNumber,unread,seasonLabel,newEpisode,show,showIndex,showOptions,specialMismatch,switchShow,
-    missingEpisodes,episodeKey,episode,episodeLabel,overflow,library,hero,scenic,cover,current,position,
+    missingEpisodes,episodeKey,episode,episodeLabel,overflow,library,hero,scenic,cover,current,position,mask,maskFor,revealed,
     duration,summary,minutes,genresLabel,studios,countries,ratingLabel,premiered,credits,directors,
     mediaVersion,editionFacts,score,shortcuts,genres,relatedRow,filmography,isFeatured,featurePerson,related,
     relatedHeading,shelves,posterFacts,cardRecord,progress,isPinned,pin,verb

@@ -25,6 +25,10 @@ export function isSeries(item:Item) {
   return item.key.startsWith('series:') || item.key.startsWith('["show"')
 }
 
+function isMediaTitle(item:Item) {
+  return !item.folder || isSeries(item) || item.key.startsWith('["movie"')
+}
+
 /** 输入已经按标题自然排序；同年、同分沿用标题顺序，不改变来源缓存。 */
 export function sortTitles(items:Item[],mode:SortMode) {
   switch (mode) {
@@ -41,6 +45,9 @@ export function sortTitles(items:Item[],mode:SortMode) {
 export function genreRepresentatives(items:Item[]) {
   const covers=new Map<string,Item>()
   for (const item of items) {
+    if (!isMediaTitle(item)) {
+      continue
+    }
     for (const name of item.feature?.genres??[]) {
       if (!name.trim()) {
         continue
@@ -56,17 +63,21 @@ export function genreRepresentatives(items:Item[]) {
 /** 只筛选片库里的电影和剧，不以已看完某集推断全剧完播。 */
 export function collection(items:Item[],section:string,finished?:ReadonlySet<string>) {
   switch (section) {
+    case 'folders':
+      return items.filter(item=>item.folder && item.key.startsWith('folder:'))
+    case 'catalog':
+      return items.filter(isMediaTitle)
     case 'movies':
       return items.filter(item=>!item.folder)
     case 'shows':
       return items.filter(isSeries)
     case 'unwatched':
-      return items.filter(item=>!finished?.has(item.key))
+      return items.filter(item=>isMediaTitle(item) && !finished?.has(item.key))
     case 'topRated':
       return sortTitles(items.filter(item=>!item.folder && (item.feature?.rating??0)>0),'rating')
     default:
       if (section.startsWith('genre:')) {
-        return items.filter(item=>item.feature?.genres.includes(section.slice(6)))
+        return items.filter(item=>isMediaTitle(item) && item.feature?.genres.includes(section.slice(6)))
       }
       return items
   }

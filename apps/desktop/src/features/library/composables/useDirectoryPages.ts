@@ -75,12 +75,12 @@ export function usePagedShelves(rows:()=>Shelf[],items:()=>Item[],finished:Ref<S
     onCleanup(()=>{valid=false})
     const slots=result.map((row,index)=>{
       const section=row.label
-      if (!['movies','videos','shows','collections','unwatched','topRated','catalog','filmSets'].includes(section) &&
+      if (!['movies','videos','shows','collections','folders','unwatched','topRated','catalog','filmSets'].includes(section) &&
           !section.startsWith('genre:')) {
         return row
       }
       const exclude=section==='unwatched'?[...finished.value]:undefined
-      const window=directorySlice(entries,{section:section==='catalog'?undefined:section,exclude})
+      const window=directorySlice(entries,{section,exclude})
       if (Array.isArray(window)) {
         return {...row,entries:window}
       }

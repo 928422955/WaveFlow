@@ -15,6 +15,7 @@ export interface Credit {
   tag:string|null
 }
 export interface Item {
+  matchedSeason?:number
   artKey?:string
   parts?:number
   name:string
@@ -215,6 +216,7 @@ export interface Selection {
   id:string|null
   key:string
   name:string
+  movieYear?:string
   autoplayBlocked?:boolean
   episode?:number
   season?:string

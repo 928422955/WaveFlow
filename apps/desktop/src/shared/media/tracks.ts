@@ -206,7 +206,7 @@ export function followingAudio(tracks:Track[],stored:string|null) {
 }
 
 /** 兼容媒体文件常用的两位、三位语言码和标题，未知语种保持原片选择。 */
-function matchesLanguage(track:SourceSubtitle,language:string) {
+export function matchesLanguage(track:SourceSubtitle,language:string) {
   const code=track.lang.toLowerCase().split(/[-_]/)[0]
   switch(language) {
     case 'zh':

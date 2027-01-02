@@ -60,6 +60,10 @@ internal fun contentRect(width: Int, height: Int, aspect: Float): Rect {
 
 /** 只接受明亮主体两侧连续、对称的黑边，不把全黑转场或单侧阴影当裁切依据。 */
 internal fun borderZoom(pixels: IntArray, width: Int, height: Int, aspect: Float, screen: Float): Float? {
+    if (width <= 0 || height <= 0 || width.toLong() * height != pixels.size.toLong() ||
+        !aspect.isFinite() || !screen.isFinite() || aspect <= 0f || screen <= 0f) {
+        return null
+    }
     val horizontal = screen > aspect
     val depth = if (horizontal) { height } else { width }
     val across = if (horizontal) { width } else { height }
@@ -256,12 +260,25 @@ private fun VideoOutput(
         }
         player.scale(1f)
         var previous = 0f
-        repeat(5) {
-            delay(480)
-            val pixels = sample(surface, picture) ?: return@repeat
-            val factor = withContext(Dispatchers.Default) {
-                borderZoom(pixels, 128, 80, aspect, size.width.toFloat() / size.height)
-            } ?: return@repeat
+        repeat(10) { attempt ->
+            delay(if (attempt < 5) { 480L } else { 1800L })
+            if (player.closing || player.failed || player.completed || !player.smartFrame) {
+                return@LaunchedEffect
+            }
+            if (player.redrawingSurface || player.buffering || (attempt >= 5 && player.paused)) {
+                previous = 0f
+                return@repeat
+            }
+            val pixels = sample(surface, picture)
+            val factor = if (pixels != null) {
+                withContext(Dispatchers.Default) {
+                    borderZoom(pixels, 128, 80, aspect, size.width.toFloat() / size.height)
+                }
+            } else { null }
+            if (factor == null) {
+                previous = 0f
+                return@repeat
+            }
             if (abs(factor - previous) < 0.03f) {
                 player.scale(min(previous, factor))
                 return@LaunchedEffect

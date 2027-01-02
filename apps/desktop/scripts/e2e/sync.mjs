@@ -1,6 +1,5 @@
 import { assert, spawn, execFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync, rm, once, createSocket, basename, dirname, resolve, fileURLToPath, sleep, createServer, serveBuild, chromium, startMediaServer, bufferBenchmark, makeBenchmarkFilm, playbackPerformance, localFirst, largeHome, coldHome, subtitleServer, verifyFiltering, recordLibrarySample, root, fixture, testRoot, sandbox, exe, webPort, webOrigin, checks, errors, chosenPicture, app, browser, page, vite, mediaServer, launchCopy, subtitleFixture, subtitleMock, stage, until, syncWarnings, expectSilentSync, freePort, startRenderer, launch, restartLibrary, by, expectNotice, settings, closeSettings, verifyPanelScroll, assertSingleHighlight, requestSourceRemoval, assertTransportLayout, dropEvent, captureWindow, verifyComposite, preview, snapshot, signal, verify, add, playbackResources, verifyPlaybackResources, benchmarkSwitch, setStage, setMediaServer, setSubtitleFixture } from './runtime.mjs'
-
-
+import { watchTimeline } from './timeline.mjs'
 
 /** 外端改变进度后，不先打开播放器，分别核对首页、季目录、统一首页和实际起播位置。 */
 export async function syncLibraryProgress() {
@@ -17,12 +16,23 @@ export async function syncLibraryProgress() {
       await invoke('save_title',{remove:false,title:{...title,id:source.id,version:'stream-A',duration:30,pinned:false}})
     }
   })
+  const masked=process.env.WAVEFLOW_HIDE_SPOILERS==='1'
+  server.episodeArt=true
+  if (masked) {
+    await page.evaluate(()=>{
+      localStorage.setItem('hideSpoilers','on')
+      localStorage.setItem('poster.network','on')
+    })
+  }
   await page.reload()
   const film=by('continue').filter({hasText:'潮线'})
-  const episode=by('continue').filter({hasText:'Alpha'})
+  const episode=by('continue').filter({hasText:masked?'S01E02':'Alpha'})
   await film.waitFor()
   assert.match(await film.innerText(),/00:21/)
   assert.match(await episode.innerText(),/00:24/)
+  if (masked) {
+    assert.doesNotMatch(await episode.evaluate(element=>element.outerHTML),/Alpha/)
+  }
   const date=seconds=>new Date(Date.now()+seconds*1000).toISOString()
   const progress=(position,seconds)=>({MediaSourceId:'stream-A',Played:false,PlaybackPositionTicks:position*10000000,LastPlayedDate:date(seconds)})
   const entry={Id:'ep2',Name:'Alpha',Type:'Episode',SeriesName:'Show',SeriesId:'show',SeasonId:'season1',ParentIndexNumber:1,IndexNumber:2,RunTimeTicks:300000000}
@@ -37,6 +47,8 @@ export async function syncLibraryProgress() {
   assert.equal(server.reports.length,0)
   checks.push(stage)
   setStage('shelf-focus-backwards')
+  const cards=await page.evaluateHandle(()=>Array.from(document.querySelectorAll('[data-card]')).filter(card=>card.getBoundingClientRect().width>0))
+  server.cardReads=[]
   const directories=server.directoryRequests
   server.remote=110000000
   server.remoteDate=date(9)
@@ -44,18 +56,80 @@ export async function syncLibraryProgress() {
   shelf.items=[{...entry,Id:'ep3',Name:'Horizon',SeasonId:'season2',ParentIndexNumber:2,IndexNumber:1,UserData:progress(7,10)}]
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
   await until(async()=> (await film.innerText()).includes('00:19'),4500)
-  await by('continue').filter({hasText:'Horizon'}).waitFor()
+  await by('continue').filter({hasText:masked?'S02E01':'Horizon'}).waitFor()
+  const reuse=await cards.evaluate(async nodes=>{
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    return {visible:nodes.length,remounted:nodes.filter(node=>!node.isConnected).length}
+  })
+  await cards.dispose()
+  checks.push({masked,reuse,reads:server.cardReads.slice()})
+  assert(reuse.visible>=2)
+  assert.equal(reuse.remounted,0)
+  assert.deepEqual(server.cardReads.filter(path=>!path.includes('/ep3/')),[])
   assert.equal(server.directoryRequests,directories)
   assert.equal(await by('continue').count(),3)
   assert.equal(server.reports.length,0)
   checks.push(stage)
   setStage('shelf-season-navigation')
+  if (masked) {
+    setStage('spoiler-detail')
+    await episode.locator('..').locator('.tile-info').click()
+    await by('reveal-episode').waitFor()
+    assert.doesNotMatch(await page.locator('.topbar strong').innerText(),/Alpha/)
+    assert.doesNotMatch(await by('movie-detail').innerText(),/Alpha/)
+    await by('nav-back').click()
+    await episode.waitFor()
+    checks.push(stage)
+    setStage('spoiler-search-queue')
+    await by('folder').click()
+    await by('season').click()
+    await by('season-season:show:season1').click()
+    await by('reveal-episode').waitFor()
+    await page.keyboard.press('Control+k')
+    await by('find-term').fill('Alpha')
+    await by('find-hit').first().waitFor()
+    assert.doesNotMatch(await by('find-hit').first().evaluate(element=>element.outerHTML),/Alpha/)
+    await page.keyboard.press('Escape')
+    await by('video').first().click()
+    await until(async()=> (await snapshot()).loaded)
+    await by('contents').click()
+    await by('queue-entry').first().waitFor()
+    assert.doesNotMatch((await by('queue-entry').allTextContents()).join(''),/Alpha|Zulu/)
+    assert.doesNotMatch(await page.locator('.player header strong').innerText(),/Alpha|Zulu/)
+    await by('back').click()
+    await by('season').waitFor()
+    checks.push(stage)
+    await settings('playback')
+    await by('hide-spoilers').uncheck()
+    await closeSettings()
+    await by('video').filter({hasText:'Alpha'}).waitFor()
+    return
+  }
   await by('folder').click()
   await by('season').waitFor()
   assert.equal(await by('season').getAttribute('data-value'),'season:show:season2')
   assert.match(await by('video').filter({hasText:'Horizon'}).innerText(),/00:23/)
+  setStage('episode-spoilers')
+  await settings('playback')
+  await by('hide-spoilers').check()
+  await closeSettings()
+  await by('reveal-episode').waitFor()
+  assert.doesNotMatch(await by('feature').innerText(),/Horizon/)
+  assert.doesNotMatch(await by('video').first().evaluate(element=>element.outerHTML),/Horizon/)
+  await by('reveal-episode').click()
+  assert.match(await by('episode-title').innerText(),/Horizon/)
   await by('season').click()
   await by('season-season:show:season1').click()
+  await by('reveal-episode').waitFor()
+  assert.doesNotMatch(await by('feature').innerText(),/Alpha|Zulu|Story/)
+  assert.doesNotMatch((await by('video').allTextContents()).join(''),/Alpha|Zulu/)
+  assert.equal(server.cardReads.some(path=>/\/ep[12]\//.test(path)),false)
+  await settings('playback')
+  await by('hide-spoilers').uncheck()
+  await closeSettings()
+  await until(()=>server.cardReads.some(path=>path.includes('/ep2/Images/')))
+  checks.push(stage)
+  setStage('shelf-season-navigation')
   assert.match(await by('video').filter({hasText:'Alpha'}).innerText(),/00:17/)
   setStage('shelf-unseen-episode')
   shelf.unsupported=true
@@ -220,6 +294,29 @@ export async function replayConflict() {
   assert.equal(syncWarnings('RemoteChanged'),warnings+1)
   assert((await local()).position>=13)
   checks.push(stage)
+  setStage('removed-version-preserves-progress')
+  const original=await local()
+  server.removedVersion='stream-A'
+  update(15,50000)
+  await by('refresh-view').click()
+  await film.waitFor()
+  const reportsBefore=server.reports.length
+  const opened=mediaServer.played.length
+  await film.click()
+  await by('play-alternative').waitFor()
+  assert.equal(mediaServer.played.length,opened)
+  assert.equal(server.reports.length,reportsBefore)
+  await by('play-alternative').click()
+  const replacement=await until(async()=>{
+    const state=await snapshot()
+    return state.loaded && !state.paused && state.position>0.3 && state
+  })
+  assert(replacement.position<5)
+  assert.equal(mediaServer.played.at(-1),'stream-B')
+  await by('back').click()
+  await by('folder').waitFor()
+  assert.equal((await local()).position,original.position)
+  checks.push(stage)
 }
 
 
@@ -309,6 +406,7 @@ export async function reopenNetworkStream() {
       await by('quick-play').click()
     }
     await until(async()=> (await snapshot()).position>1)
+    const verifyTimeline=mode==='restore'?await watchTimeline('reopen-clock'):undefined
     fixture.delayPlayback=true
     if (mode==='renew') {
       setStage('renew-choose-audio')
@@ -334,6 +432,7 @@ export async function reopenNetworkStream() {
     }
     setStage(cancel?'cancel-reopen-wait':'restore-reopen-wait')
     await until(()=>fixture.releasePlayback,20000)
+    const heldPosition=Number(await by('seek').inputValue())
     assert(!fixture.reports.some(event=>event.PositionTicks>=290000000))
     if (mode==='seek') {
       setStage('reconnect-seek')
@@ -492,6 +591,12 @@ export async function reopenNetworkStream() {
         continue
       }
       await until(()=>fixture.reports.slice(before).some(event=>event.path==='/Sessions/Playing'))
+      if (verifyTimeline) {
+        await verifyTimeline()
+        assert(recovered.position>=heldPosition-0.15)
+        const start=fixture.reports.slice(before).find(event=>event.path==='/Sessions/Playing')
+        assert(start.PositionTicks/1e7>=heldPosition-0.15)
+      }
       if (mode==='seek') {
         const start=fixture.reports.slice(before).find(event=>event.path==='/Sessions/Playing')
         assert(start.PositionTicks>=149000000 && start.PositionTicks<175000000)

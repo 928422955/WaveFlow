@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Serial,
     [ValidateRange(2,120)][int]$Seconds = 15,
-    [ValidateSet('dev.waveflow.android.preview','dev.waveflow.android.debug','dev.waveflow.android')]
+    [ValidateSet('dev.waveflow.android.benchmark','dev.waveflow.android.preview','dev.waveflow.android.debug','dev.waveflow.android')]
     [string]$Package = 'dev.waveflow.android.preview'
 )
 $ErrorActionPreference = 'Stop'

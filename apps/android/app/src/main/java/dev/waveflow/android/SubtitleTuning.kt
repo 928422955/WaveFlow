@@ -116,14 +116,18 @@ internal fun SubtitleTuning(player: LocalPlayer, back: () -> Unit, secondary: Bo
         if (!bitmap) {
             SheetDivider(inset = true)
         }
-        if (!bitmap && player.activeCaption != null) {
-            TextButton(
-                onClick = align,
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.height(44.dp).background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(8.dp)),
-                contentPadding = PaddingValues(horizontal = 14.dp),
-            ) {
-                Text(stringResource(R.string.alignment), color = Color.White, fontSize = 13.sp)
+        val caption = player.activeCaption
+        if (!bitmap && caption != null) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = align,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(44.dp).background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(8.dp)),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                ) {
+                    Text(stringResource(R.string.alignment), color = Color.White, fontSize = 13.sp)
+                }
+                CaptionExportButton(caption, selected?.name.orEmpty())
             }
         }
         val offset = player.subtitleOffset

@@ -2,6 +2,7 @@ import { onBeforeUnmount, onMounted, watch, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { isMediaServer, requestGate, type Card, type Details, type Item, type SavedTitle, type Selection, type Source } from '@/shared/media/domain'
 import { progressBatch, rememberProgress, remoteWins } from '@/shared/media/progress'
+import { detailVersion } from '../model/versionChoice'
 
 interface ProgressContext {
   active:Ref<Source|undefined>
@@ -35,6 +36,8 @@ export function useLibrarySync(context:ProgressContext) {
   /** 离开详情只取消本页的补查，不能打断选集和字幕的独立请求。 */
   function cancelDetail() {
     if (pendingDetail) {
+      detailGate()
+      detailLoading.value=false
       void invoke('cancel_detail',{request:pendingDetail}).catch(()=>{})
       pendingDetail=undefined
     }
@@ -87,9 +90,9 @@ export function useLibrarySync(context:ProgressContext) {
   }
 
   /** 只更新正在查看的原片，不打断播放或改动手选版本。 */
-  function refreshDetail() {
+  function refreshDetail(manual=false) {
     const item=detail.value
-    if (!item || playing.value || detailLoading.value || document.hidden || document.querySelector('dialog[open]')) {
+    if (!item || playing.value || (!manual && pendingDetail) || document.hidden || document.querySelector('dialog[open]')) {
       return
     }
     const source=sources.value.find(entry=>entry.id===(item.sourceId??item.saved?.id??active.value?.id))
@@ -100,6 +103,7 @@ export function useLibrarySync(context:ProgressContext) {
 
   /** 同一详情只接受最后一次请求；从其他设备返回时保留本机更晚的观看记录。 */
   async function loadDetail(source:Source,item:Card,background:boolean) {
+    cancelDetail()
     const revision=context.revision()
     const latest=detailGate()
     const request=crypto.randomUUID()
@@ -120,9 +124,8 @@ export function useLibrarySync(context:ProgressContext) {
         const entry={key:item.key,name:item.name,folder:false,detail:item.detail,feature}
         accountProgress.set(source.id,rememberProgress(accountProgress.get(source.id)??[],[entry]))
       }
-      const preferred=current.selectedVersion??recent??local?.version
       current.versions=versions
-      current.selectedVersion=versions.find(entry=>entry.id===preferred)?.id??versions[0]?.id
+      current.selectedVersion=detailVersion(versions,current.selectedVersion,recent??local?.version)
       current.feature={...feature,overview:feature.overview||prior?.overview||'',
         filmSet:feature.filmSet??prior?.filmSet,movieIds:feature.movieIds??prior?.movieIds,
         genres:feature.genres.length?feature.genres:prior?.genres??[],

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { shallowRef } from 'vue'
+import { computed, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { SavedTitle, SearchHit, Source } from '@/shared/media/domain'
 import { favoriteFor, fileKey, groupMovies, movieProgress, recommendCopy } from '../model/movieGroups'
@@ -7,6 +7,35 @@ import * as movieGroups from '../model/movieGroups'
 import { displayShelf, libraryGroups, moviePosters, useMovieLibrary } from '../composables/useMovieLibrary'
 
 vi.mock('@tauri-apps/api/core',()=>({invoke:vi.fn()}))
+
+it('未拆分过作品时跳过逐部标识匹配，首次拆分与还原仍即时生效',()=>{
+  const first=movie('first',null,42)
+  const second=movie('second',null,42)
+  let visits=0
+  const work={
+    copies:[first,second],pinned:false,recommended:first,
+    get identities() {
+      visits++
+      return ['tmdb:42','imdb:tt1234567']
+    }
+  }
+  vi.stubGlobal('localStorage',{setItem:vi.fn(),removeItem:vi.fn()})
+  try {
+    const posters=computed(()=>moviePosters([work],''))
+    expect(posters.value).toHaveLength(1)
+    expect(visits).toBe(0)
+    movieGroups.separateMovie(work,true)
+    expect(posters.value.map(item=>item.sourceId)).toEqual(['first','second'])
+    movieGroups.separateMovie(work,false)
+    expect(posters.value).toHaveLength(1)
+    visits=0
+    expect(moviePosters([work],'')).toHaveLength(1)
+    expect(visits).toBe(0)
+  } finally {
+    movieGroups.separateMovie(work,false)
+    vi.unstubAllGlobals()
+  }
+})
 
 it('跨源复用条目不丢目录和文件归属，错误引用不得拼接成其他影片',()=>{
   const first=movie('a',null,42)

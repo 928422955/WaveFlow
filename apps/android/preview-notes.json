@@ -1,23 +1,17 @@
 {
   "zh": [
-    "资料库新增 DLNA，支持按演员、拼音、首字母和年份搜索。",
-    "继续观看优先显示未看完的分集，切集时沿用音轨、字幕、倍速和画幅偏好。",
-    "播放中可切换画质、版本和解码方式，调整 HDR、杜比视界和声音。",
-    "新增章节查找、定时暂停和本季片头片尾标记。",
-    "字幕搜索可按语言与 SRT、ASS 格式组合筛选，支持导入和删除本机外挂字幕。"
+    "可在字幕调整中将当前外挂字幕保存到手机的 Download/WaveFlow 目录。",
+    "在线字幕搜索会过滤损坏或没有有效对白的文件，网络中断后可以重试。",
+    "优化电影和剧集详情页的加载与滚动。"
   ],
   "zh-Hant": [
-    "媒體庫新增 DLNA，支援依演員、拼音、首字母和年份搜尋。",
-    "繼續觀看優先顯示未看完的集數，換集時沿用音軌、字幕、倍速和畫幅偏好。",
-    "播放時可切換畫質、版本和解碼方式，調整 HDR、杜比視界和聲音。",
-    "新增章節搜尋、定時暫停和當季片頭片尾標記。",
-    "字幕搜尋可依語言與 SRT、ASS 格式組合篩選，支援匯入和刪除本機外掛字幕。"
+    "可在字幕調整中將目前的外掛字幕儲存到手機的 Download/WaveFlow 目錄。",
+    "線上字幕搜尋會過濾損壞或沒有有效對白的檔案，網路中斷後可以重試。",
+    "改善電影和影集詳細資料頁的載入與捲動。"
   ],
   "en": [
-    "Add DLNA servers and search by cast, pinyin, initials or year.",
-    "Resume unfinished episodes and keep audio, subtitle, speed and aspect ratio preferences across episodes.",
-    "Switch quality, editions and decoders, or adjust HDR, Dolby Vision and audio during playback.",
-    "Find chapters, set a sleep timer and mark intros and credits for a season.",
-    "Filter subtitles by language and SRT or ASS format. Import or remove local subtitle files."
+    "Save the current external subtitle file to Download/WaveFlow from the subtitle settings.",
+    "Subtitle search filters out damaged files and empty dialogue. You can retry after a network error.",
+    "Improved loading and scrolling on movie and series detail pages."
   ]
 }

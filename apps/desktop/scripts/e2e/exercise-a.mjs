@@ -2,6 +2,7 @@ import { assert, spawn, execFileSync, copyFileSync, linkSync, mkdirSync, mkdtemp
 import { localStreamLink, settingsPlayback, longPlayback } from './playback.mjs'
 import { bitmapPlayback, dualSubtitles } from './subtitles.mjs'
 import { syncLibraryProgress, replayConflict, longShelfProgress, reopenNetworkStream } from './sync.mjs'
+import { seasonFolders } from './season-folders.mjs'
 import { longQueue, timeBookmarks, centeredLoading, playbackTools } from './queue.mjs'
 import { mergedMovies, discovery } from './movies.mjs'
 import { specialEditions, automaticLibrary, automaticSeasonRetry, seasonCheck, prefetchRecovery, benchmarkNext } from './library-auto.mjs'
@@ -10,9 +11,19 @@ import { verifyInstance } from './desktop-instance.mjs'
 import { verifyAlignment } from './alignment.mjs'
 import { cinemaTools } from './cinema-tools.mjs'
 import { posterStream } from './poster-stream.mjs'
+import { reviewLayout } from './review-layout.mjs'
+import { detailFocus } from './detail-focus.mjs'
 
 export async function runPhaseA() {
   await verify('launch',launch)
+  if (process.env.WAVEFLOW_DETAIL_FOCUS==='1') {
+    await verify('detail-focus',detailFocus)
+    return true
+  }
+  if (process.env.WAVEFLOW_REVIEW_LAYOUT) {
+    await verify('review-layout',reviewLayout)
+    return true
+  }
   if (process.env.WAVEFLOW_POSTER_STREAM) {
     await verify('poster-stream',posterStream)
     return true
@@ -101,6 +112,10 @@ export async function runPhaseA() {
     await verify('auto-batch',automaticSeasonRetry)
     return true
   }
+  if (process.env.WAVEFLOW_SEASON_FOLDERS==='1') {
+    await verify('season-folders',seasonFolders)
+    return true
+  }
   if (process.env.WAVEFLOW_SEASON_CHECK==='1') {
     await verify('season-check',seasonCheck)
     return true
@@ -187,6 +202,19 @@ export async function runPhaseA() {
       await verifyPanelScroll(by('picture-panel'),'.panel-scroll')
       await page.keyboard.press('Escape')
       await by('picture-colors').waitFor()
+      const popup=by('picture-panel')
+      const width=await popup.evaluate(element=>element.offsetWidth)
+      for (const [trigger,control] of [['live-picture','live-sharpen'],['picture-output','hdr'],['frame-options','frame-zoom']]) {
+        await by(trigger).click()
+        await by(control).waitFor()
+        await verifyPanelScroll(popup,'.panel-scroll')
+        assert.equal(await popup.evaluate(element=>element.offsetWidth),width)
+        assert.equal(await popup.locator('.panel-head').count(),1)
+        assert.equal(await by('picture-actions').count(),1)
+        await page.keyboard.press('Escape')
+        await by(trigger).waitFor()
+        assert(await by(trigger).evaluate(button=>button===document.activeElement))
+      }
       await by('tracks').click()
       await by('sub-style').click()
       await by('style-back').waitFor()

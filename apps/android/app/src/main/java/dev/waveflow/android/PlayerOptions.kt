@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.IOException
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import uniffi.waveflow_mobile.Original
@@ -544,11 +546,20 @@ private fun StreamQualityChoices(
         }
     }
     val current = player.streamQuality
-    val suggestion = remember(player, profiles, player.speed, player.activeDecoder) {
-        val sample = player.stats()
-        val throughput = player.input?.throughput(SystemClock.elapsedRealtime())
-        suggestedStream(profiles.orEmpty(), throughput, player.speed, player.activeDecoder,
-            sample?.stalls ?: 0, sample?.decoderDrops ?: 0)
+    val suggestion by produceState<StreamQuality?>(null, player, profiles, current, player.speed, player.activeDecoder) {
+        value = null
+        if (profiles == null || profiles.size < 2) {
+            return@produceState
+        }
+        var previous: PlayerSample? = null
+        while (true) {
+            val sample = player.stats() ?: break
+            val throughput = player.input?.throughput(SystemClock.elapsedRealtime())
+            value = suggestedStream(profiles, throughput, player.speed, player.activeDecoder,
+                sample.stalls, sample.decoderDrops, outputBehind = sample.outputBehind(previous))
+            previous = sample
+            delay(1500)
+        }
     }
     ChoiceLine(stringResource(R.string.quality_source_original), current == null,
         current != null && pending == null, "quality-stream-original",

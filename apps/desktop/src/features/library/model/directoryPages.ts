@@ -105,14 +105,15 @@ export function directoryWindow(items:Item[]) {
   return windows.get(items)
 }
 
-/** 查询分类或同一分类的下一页，未观看没有排除项时直接复用首批。 */
 export function directorySlice(items:Item[],filter:Filter={},offset=0) {
   const page=windows.get(items)
   if (!page) {
     return items
   }
   const query={...page.query,...filter}
-  if (query.section==='unwatched' && !query.exclude?.length) {
+  if ((query.section==='unwatched' || query.section==='catalog') && !query.exclude?.length &&
+      !page.offset && !page.query.section && !page.query.term && (!page.query.sort || page.query.sort==='title') &&
+      items.some(item=>!item.folder) && items.every(item=>!item.folder || item.key.startsWith('series:'))) {
     delete query.section
   }
   return page.read(query,offset)

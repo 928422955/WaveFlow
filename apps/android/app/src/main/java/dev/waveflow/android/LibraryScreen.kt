@@ -4,10 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterExitState
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -326,7 +322,7 @@ internal fun LibraryScreen(
                 transitionSpec = {
                     when {
                         targetState.browser?.pending?.entry?.folder == false && selection.origin != null ->
-                            fadeIn(tween(165)).togetherWith(ExitTransition.KeepUntilTransitionsFinished)
+                            fadeIn(tween(165)).togetherWith(fadeOut(tween(150)))
                         targetState.detail ->
                             (fadeIn(tween(165)) + scaleIn(tween(235), initialScale = 0.965f))
                                 .togetherWith(fadeOut(tween(150)))
@@ -492,17 +488,9 @@ internal fun LibraryScreen(
         }
         AnimatedVisibility(
             visibleState = seriesVisibility,
-            enter = EnterTransition.None,
-            exit = ExitTransition.None,
+            enter = fadeIn(tween(155)) + slideInHorizontally(tween(235)) { it / 12 },
+            exit = fadeOut(tween(145)) + slideOutHorizontally(tween(180)) { it / 12 },
         ) {
-            val slide = transition.animateFloat(
-                transitionSpec = { tween(if (targetState == EnterExitState.Visible) { 235 } else { 180 }) },
-                label = "series-offset",
-            ) { state -> if (state == EnterExitState.Visible) { 0f } else { 1f / 12 } }
-            val fade = transition.animateFloat(
-                transitionSpec = { tween(if (targetState == EnterExitState.Visible) { 155 } else { 145 }) },
-                label = "series-fade",
-            ) { state -> if (state == EnterExitState.Visible) { 1f } else { 0f } }
             var last by remember { mutableStateOf(series) }
             val preview = remember { series?.takeIf { it.pending != null } }
             val frame = if (!seriesVisibility.currentState && preview != null) {
@@ -512,8 +500,7 @@ internal fun LibraryScreen(
             }
             SideEffect { last = frame }
             Box(Modifier.fillMaxSize().graphicsLayer {
-                translationX = size.width * (slide.value + backProgress * 0.16f)
-                alpha = fade.value
+                translationX = size.width * backProgress * 0.16f
                 scaleX = 1f - backProgress * 0.08f
                 scaleY = scaleX
             }.pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent() } } }) {

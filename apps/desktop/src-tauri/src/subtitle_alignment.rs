@@ -1,6 +1,17 @@
 use crate::{Desktop, Manager, Ordering, PathBuf, Result, State, transcript};
 use waveflow_core::{is_local_disk_path, relay::Sample, subtitles::alignment};
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Suggestion {
+    Fixed(f64),
+    Drift {
+        first: f64,
+        last: f64,
+        duration: f64,
+    },
+}
+
 #[derive(PartialEq)]
 enum Media {
     File(PathBuf),
@@ -70,7 +81,7 @@ pub(crate) async fn subtitle_alignment(
     generation: u64,
     track: i32,
     language: String,
-) -> Result<Option<f64>> {
+) -> Result<Option<Suggestion>> {
     let _job = state.alignment.try_lock().map_err(|_| "cancelled")?;
     let input = context(&state, generation, track).ok_or("cancelled")?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -79,10 +90,10 @@ pub(crate) async fn subtitle_alignment(
         let current = || state.generation.load(Ordering::SeqCst) == generation;
         let offset = match &input.video {
             Media::File(path) => {
-                alignment::suggest(path, input.stream, &cues, input.duration, current)
+                alignment::analyze_file(path, input.stream, &cues, input.duration, current)
             }
             Media::Stream(sample, position) => {
-                alignment::suggest_network(sample, input.stream, &cues, input.duration, || {
+                alignment::analyze_network(sample, input.stream, &cues, input.duration, || {
                     current()
                         && state.session.lock().ok().is_some_and(|session| {
                             session
@@ -101,7 +112,21 @@ pub(crate) async fn subtitle_alignment(
         if context(&state, generation, track).as_ref() != Some(&input) {
             return Err("cancelled".into());
         }
-        Ok(offset.map(|value| ((value + input.audio_delay) * 10.).round() / 10.))
+        Ok(offset.and_then(|advice| match advice {
+            alignment::Advice::Fixed(value) => Some(Suggestion::Fixed(
+                ((value + input.audio_delay) * 10.).round() / 10.,
+            )),
+            alignment::Advice::Drift { first, last } => {
+                let first = first + input.audio_delay;
+                let last = last + input.audio_delay;
+                ((first - input.sub_delay).abs() <= 60. && (last - input.sub_delay).abs() <= 60.)
+                    .then_some(Suggestion::Drift {
+                        first,
+                        last,
+                        duration: input.duration,
+                    })
+            }
+        }))
     })
     .await
     .map_err(|_| "storage")?

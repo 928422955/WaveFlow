@@ -93,9 +93,10 @@ internal fun searchReadings(text: String): String {
 /** 对已命中的影片提取符合全部关键词的演员，不再逐片计算拼音。 */
 internal fun matchesWords(text: String, words: List<String>): Boolean {
     val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
+    val readings by lazy(LazyThreadSafetyMode.NONE) { searchReadings(normalized) }
     return words.all { word ->
         normalized.contains(word, ignoreCase = true) ||
-            (word.all { it.isLetterOrDigit() && it.code <= 127 } && searchReadings(normalized).contains(word, ignoreCase = true))
+            (word.all { it.isLetterOrDigit() && it.code <= 127 } && readings.contains(word, ignoreCase = true))
     }
 }
 

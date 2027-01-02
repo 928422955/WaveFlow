@@ -16,6 +16,15 @@ function candidate(id,name,duration=0) {
 /** 第一轮同名一好一坏；后续分别覆盖正文损坏、可重试传输和取消在途检查。 */
 function matches(term) {
   switch (term) {
+    case 'Avengers Doomsday': return [candidate(17,'The.Avengers.2012.1080p.chs.srt',8147637)]
+    case 'Avengers Doomsday 2026': return [
+      {...candidate(18,'Avengers.Doomsday.2026.1080p.CAM.x264-DKS.zh-CN.ass',8139000),languages:['简体','英语']}
+    ]
+    case '复仇者联盟5': return [
+      {...candidate(15,'[zmk.pw]复仇者联盟5. Avengers Doomsday.ASS',30000),ext:'ASS',languages:['Chinese','English']},
+      {...candidate(16,'[zmk.pw]复仇者联盟5. Avengers Doomsday.English.ass',30000),languages:['English']},
+      candidate(19,'复仇者联盟5：毁灭之日.精校注释.ass',8967000)
+    ]
     case 'Header': return [candidate(1,'Header.chs.ass'),candidate(2,'Header.chs.ass')]
     case 'Body': return [candidate(3,'Body.chs.ass',30000),candidate(4,'Body.chs.ass',30000)]
     case 'Invalid': return [candidate(5,'Invalid.chs.ass',30000),candidate(6,'English.eng.ass',30000)]
@@ -34,10 +43,12 @@ export async function subtitleServer() {
   const headers=[]
   const downloads=[]
   const cancelled=[]
+  const queries=[]
   let release
   const server=createServer((request,response)=>{
     const target=new URL(request.url,'http://127.0.0.1')
     if (target.pathname==='/search') {
+      queries.push(target.searchParams.get('name'))
       response.end(JSON.stringify({code:0,data:matches(target.searchParams.get('name'))}))
       return
     }
@@ -72,7 +83,7 @@ export async function subtitleServer() {
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   return {port:server.address().port,headers,downloads,cancelled,
-    ready:()=>!!release,release:()=>release(),close:()=>{server.close();server.closeAllConnections()}}
+    queries,ready:()=>!!release,release:()=>release(),close:()=>{server.close();server.closeAllConnections()}}
 }
 
 /** 在离屏播放器核对加载态、取消、原轨保护和真实副本缓存，禁止靠截图推断。 */
@@ -89,6 +100,13 @@ export async function verifyFiltering({by,page,until,snapshot,server,checks}) {
 
   await by('tracks').click()
   await by('find-subs').click()
+  await rows.first().waitFor()
+  assert.equal(await by('subtitle-query').inputValue(),'Avengers Doomsday 2026')
+  assert.match(await rows.first().getAttribute('title'),/Doomsday\.2026/)
+  await search('Avengers Doomsday')
+  await idle()
+  assert.match(await rows.first().getAttribute('title'),/Avengers\.2012/)
+  checks.push('subtitle-year-and-manual-query')
   await search('Immediate')
   await until(()=>server.headers.includes(10))
   assert.equal(await panel.getAttribute('aria-busy'),'true')
@@ -133,6 +151,33 @@ export async function verifyFiltering({by,page,until,snapshot,server,checks}) {
   assert.deepEqual(server.downloads,[2])
   assert.deepEqual(await tracks(),before)
   checks.push('subtitle-language-format')
+  await search('复仇者联盟5')
+  await idle()
+  assert.equal(await rows.count(),1)
+  assert.equal(await rows.first().getAttribute('title'),'[zmk.pw]复仇者联盟5. Avengers Doomsday.ASS')
+  assert.match(await rows.first().innerText(),/字幕库/)
+  assert.equal(await rows.first().getAttribute('data-languages'),'zh zh-Hant en')
+  checks.push('subtitle-bilingual-ass')
+  const reads=server.queries.length
+  await by('sub-language').click()
+  await by('sub-language-bilingual').click()
+  assert.equal(await rows.count(),1)
+  assert.match(await rows.first().getAttribute('title'),/Doomsday.ASS/)
+  await by('sub-language').click()
+  await by('sub-language-untagged').click()
+  assert.equal(await rows.count(),1)
+  assert.match(await rows.first().getAttribute('title'),/精校注释/)
+  await by('sub-format').click()
+  await by('sub-format-srt').click()
+  await by('no-format').waitFor()
+  await by('sub-format').click()
+  await by('sub-format-all').click()
+  await by('sub-language').click()
+  await by('sub-language-zh').click()
+  assert.equal(await rows.count(),1)
+  assert.equal(server.queries.length,reads)
+  assert.deepEqual(server.downloads,[2])
+  checks.push('subtitle-bilingual-untagged')
   await search('Many')
   await idle()
   assert.equal(server.headers.filter(id=>id>=20).length,24)

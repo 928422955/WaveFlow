@@ -9,13 +9,13 @@ import type { PlaybackCallbacks } from '../model/session'
 
 /** 处理当前播放器快捷键与系统媒体键，文本输入保留原生行为。 */
 export function usePlaybackShortcuts(model:PlaybackState,
-  callbacks:Pick<PlaybackCallbacks,'showPanel'|'closeContents'|'jumpChapter'|'wake'|'action'|'jumpLine'|'toggleSubtitles'|'adjustDelay'|'markLoop'|'retryPlayback'|'showColors'|'toggle'|'skipTime'|'switchMini'|'leave'|'step'|'fullscreen'>) {
+  callbacks:Pick<PlaybackCallbacks,'showPanel'|'closeContents'|'jumpChapter'|'wake'|'action'|'jumpLine'|'toggleSubtitles'|'adjustDelay'|'markLoop'|'retryPlayback'|'showPicturePage'|'toggle'|'skipTime'|'switchMini'|'leave'|'step'|'fullscreen'|'seek'>) {
   const {showPanel,closeContents,jumpChapter,wake,action,jumpLine,toggleSubtitles,adjustDelay,markLoop,
-    retryPlayback,showColors,toggle,skipTime,switchMini,leave,step,fullscreen}=callbacks
+    retryPlayback,showPicturePage,toggle,skipTime,switchMini,leave,step,fullscreen}=callbacks
   const {
     runtime,emit,t,state,failure,panel,speedButton,pictureButton,shortcuts,notice,queue,activeIndex,hasQueue,
     queueSearch,focusQueue,online,playbackId,systemMedia,needsLogin,menuOpen,contextOpen,styling,dialogue,
-    onlinePanel,editingDefaults,editingColors,title,mini,resumeAt,recoveryTimeline,currentPosition,bookmarked,
+    onlinePanel,editingDefaults,picturePage,title,mini,resumeAt,recoveryTimeline,currentPosition,bookmarked,
     bookmarkFailed,updateBookmark,activeChapter,ready,abortDrag,isDragging,immersive,selectedSub,changeSpeed,
     detailed,resetDiagnostics,windowApi,secondsLeft,cancelNext,canBookmark
   }=model
@@ -62,8 +62,8 @@ export function usePlaybackShortcuts(model:PlaybackState,
         closeContents()
         return
       }
-      if (panel.value==='picture' && editingColors.value) {
-        void showColors(false)
+      if (panel.value==='picture' && picturePage.value) {
+        void showPicturePage()
         return
       }
       if (panel.value==='speed' || panel.value==='picture') {
@@ -121,6 +121,13 @@ export function usePlaybackShortcuts(model:PlaybackState,
     }
     const tag=(event.target as HTMLElement)?.tagName
     const shortcutTarget=tag==='BUTTON' && event.code!=='Space'?'BODY':tag
+    const origin=model.seekClock.value.origin
+    if (origin!==undefined && !failure.value && !recoveryTimeline.value && event.ctrlKey && event.code==='KeyZ' &&
+      allowsShortcut(shortcutTarget,event.altKey || event.metaKey || event.shiftKey)) {
+      event.preventDefault()
+      await callbacks.seek(origin)
+      return
+    }
     if (recoveryTimeline.value && allowsShortcut(shortcutTarget,false) && !event.ctrlKey && !event.altKey && !event.metaKey &&
         (event.code==='Space' || event.code==='ArrowLeft' || event.code==='ArrowRight')) {
       event.preventDefault()

@@ -105,7 +105,10 @@ export async function runPhaseC() {
     return true
   }
   if (subtitleMock) {
-    await add('local','Fixtures',fixture)
+    const directory=resolve(sandbox,'subtitle-movie')
+    mkdirSync(directory)
+    copyFileSync(fixture+'WaveFlow 01.mkv',resolve(directory,'Avengers.Doomsday.2026.2160p.WEB-DL.H265.mkv'))
+    await add('local','Fixtures',directory)
     await by('video').first().click()
     await until(async()=> (await snapshot()).position>0.2)
     await by('toggle').click()

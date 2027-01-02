@@ -171,6 +171,7 @@ export async function runPhaseD() {
         return Math.abs(output.aspect-ratio)<0.005 && output.panscan===pan
       },3000)
     }
+    await by('picture-output').click()
     await by('hdr').click()
     await by('hdr-sdr').click()
     await until(async()=> (await signal()).targetTrc==='srgb')
@@ -246,6 +247,7 @@ export async function runPhaseD() {
     await by('picture').click()
     await by('frame-options').click()
     await by('frame-zoom').press('ArrowRight')
+    await by('picture-back').click()
     await page.keyboard.press('Escape')
     await by('fullscreen').click()
     await until(async()=>await by('player').getAttribute('data-fullscreen')==='true')
@@ -260,6 +262,7 @@ export async function runPhaseD() {
     await by('frame-options').click()
     assert.equal(await by('frame-zoom').inputValue(),'105')
     await by('frame-reset').click()
+    await by('picture-back').click()
     await page.keyboard.press('Escape')
   })
   await verify('chapter-navigation',async()=>{

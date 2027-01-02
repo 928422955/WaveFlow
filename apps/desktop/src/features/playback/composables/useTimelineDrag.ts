@@ -10,7 +10,7 @@ interface DragContext {
   currentPosition:Ref<number>
   current:()=>number|undefined
   pause:(paused:boolean)=>Promise<void>
-  seek:(target:number)=>Promise<void>
+  seek:(target:number,origin?:number)=>Promise<void>
 }
 
 /** 拖动预览只更新本地时钟，等待暂停确认后定位；跨会话和重复松手都不恢复旧状态。 */
@@ -55,6 +55,7 @@ export function useTimelineDrag(context:DragContext) {
     }
     const revision=context.current()
     const target=scrubbing.value
+    const origin=dragStart.value
     const restore=resumeDrag
     const pause=dragPause
     pointer=undefined
@@ -68,7 +69,7 @@ export function useTimelineDrag(context:DragContext) {
       return
     }
     if (event && target!==undefined) {
-      await seek(target)
+      await seek(target,origin)
     }
     if (restore && revision===context.current() && pause===dragPause) {
       resumeDrag=false

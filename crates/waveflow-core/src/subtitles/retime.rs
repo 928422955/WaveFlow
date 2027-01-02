@@ -1,15 +1,15 @@
 use super::{MAX_BYTES, Result, cue_time, transcript::read_text};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{io::Write, path::Path};
 use tempfile::NamedTempFile;
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Anchor {
     start: f64,
     offset: f64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Shift {
     first: Anchor,
     second: Option<Anchor>,

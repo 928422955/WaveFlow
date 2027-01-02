@@ -1,6 +1,16 @@
 use crate::*;
 
 #[tauri::command]
+pub(crate) async fn inspect_season_folder(
+    state: State<'_, Desktop>,
+    id: String,
+    key: String,
+) -> Result<Vec<Item>> {
+    let (source, secret) = state.catalog.get(&id)?;
+    source.inspect_season_folder(&secret, &key).await
+}
+
+#[tauri::command]
 pub(crate) async fn library_picks(
     state: State<'_, Desktop>,
     filter: serde_json::Value,

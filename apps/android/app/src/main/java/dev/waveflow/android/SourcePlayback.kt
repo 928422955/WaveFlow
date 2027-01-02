@@ -59,7 +59,10 @@ internal class SourcePlayback(
     }
 
     /** 补齐剧集详情的请求不阻塞选集和播放。 */
-    suspend fun seriesDetails(show: LibraryEntry): SeriesDetails? = session?.seriesDetails(show.key)
+    suspend fun seriesDetails(show: LibraryEntry): SeriesDetails? {
+        val connection = session ?: return null
+        return withContext(Dispatchers.IO) { connection.seriesDetails(show.key) }
+    }
 
     /** 按需读取当前分集的真实原片参数。 */
     suspend fun episodeMedia(entry: LibraryEntry): List<EpisodeMedia> = session?.episodeMedia(entry.key).orEmpty()

@@ -215,6 +215,14 @@ pub(crate) async fn play(
             (path, None, Vec::new(), Vec::new(), pending)
         }
         Target::Network(request, sidecars, versions) => {
+            if key.starts_with("video:")
+                && let Some(requested) = &version
+                && !versions
+                    .iter()
+                    .any(|entry| entry.active && &entry.id == requested)
+            {
+                return Err("versionUnavailable".into());
+            }
             if let Some(stream) = &transcode {
                 (stream.address.clone(), None, sidecars, versions, Vec::new())
             } else {
@@ -320,7 +328,6 @@ pub(crate) async fn prepare_quality(
     quality: Quality,
     stereo: bool,
     sdr: bool,
-    automatic: Option<bool>,
 ) -> Result<()> {
     let (source, secret, key, version) = quality_context(&state, generation)?;
     if source.kind != Kind::Fn {
@@ -340,9 +347,6 @@ pub(crate) async fn prepare_quality(
     let (current, seconds, output) = {
         let mut session = state.session.lock().map_err(|_| "storage")?;
         if generation != state.generation.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        if automatic == Some(true) && !session.timelines_recoverable() {
             return Err("cancelled".into());
         }
         let player = session.player.as_mut().ok_or("playback")?;

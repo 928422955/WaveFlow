@@ -138,6 +138,9 @@ pub(crate) async fn control(
             .as_mut()
             .ok_or("playback")?
             .control(Control::Seek(position))?;
+        session
+            .network_clock
+            .command(network_clock::Change::Seek(position), Instant::now());
         return Ok(None);
     }
     let mut session = state.session.lock().map_err(|_| "storage")?;
@@ -162,7 +165,11 @@ pub(crate) async fn control(
     if matches!(action, Control::SecondarySubtitle(_)) {
         session.subtitle_choice.cancel_pending();
     }
+    let change = network_clock::Change::from_control(&action);
     session.control_track(action)?;
+    if let Some(change) = change {
+        session.network_clock.command(change, Instant::now());
+    }
     Ok(None)
 }
 
@@ -403,6 +410,12 @@ fn collect_snapshot(
     if session.relay.as_ref().is_some_and(Relay::stale_opening) {
         status.stale_opening = true;
         return Ok(status);
+    }
+    if let Some(target) = session.network_clock.observe(&mut status, Instant::now())
+        && let Some(player) = session.player.as_mut()
+        && player.control(Control::Seek(target)).is_err()
+    {
+        status.failed = true;
     }
     if let Some(signal) = status.signal.as_mut() {
         signal.transcoding = session.transcode.is_some();

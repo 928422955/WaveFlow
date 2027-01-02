@@ -143,10 +143,10 @@ internal class DownloadQueue(
     suspend fun freeSpace(): Long = withContext(Dispatchers.IO) { downloader.available() }
 
     /** 只检查当前页面需要的副本，包含首页紧邻集；页面关闭时终止余下的检查。 */
-    suspend fun inspectCopies(copies: List<Video>): Map<Uri, CopyCheck> = withContext(Dispatchers.IO) {
+    suspend fun inspectCopies(copies: List<Video>, verifyCaptions: Boolean): Map<Uri, CopyCheck> = withContext(Dispatchers.IO) {
         copies.associate { video ->
             ensureActive()
-            video.uri to library.inspect(video)
+            video.uri to library.inspect(video, verifyCaptions)
         }
     }
 
@@ -499,21 +499,21 @@ internal class DownloadQueue(
                     if (downloads.any { it.id == current.id && it.error == null }) {
                         val paused = withContext(Dispatchers.IO) { downloader.paused(current) }
                         val auto = current.autoResume && !pauseRequested
-                        update(paused.copy(autoResume = auto))
                         if (!auto) {
                             downloader.arm(current.id, false)
                         }
+                        update(paused.copy(autoResume = auto))
                     }
                     val auto = current.autoResume && !pauseRequested
                     val queued = downloads.filter { it.error == R.string.queued }
                     if (queued.isNotEmpty()) {
                         val stopped = queued.associate { it.id to it.copy(error = R.string.download_paused, autoResume = auto) }
-                        downloads = downloads.map { task -> stopped[task.id] ?: task }
                         if (!auto) {
                             for (id in stopped.keys) {
                                 downloader.arm(id, false)
                             }
                         }
+                        downloads = downloads.map { task -> stopped[task.id] ?: task }
                     }
                     if (ownsConnection) {
                         connection.close()

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { restoredEpisodes, selectionFor, subtitleFormat } from '@/shared/media/domain'
-import { autoSubtitleCandidate, aggregateSubtitles, searchLanguage, serverLanguage, subtitleDisplay, subtitleGroup, subtitleIdentity, subtitleLanguages, subtitleProfile, subtitleTerm } from '../model/subtitleSearch'
+import { autoSubtitleCandidate, aggregateSubtitles, matchesSubtitleLanguage, searchLanguage, serverLanguage, subtitleDisplay, subtitleGroup, subtitleIdentity, subtitleLanguages, subtitleProfile, subtitleTerm, xunleiQuery } from '../model/subtitleSearch'
 
 it('筛选优先认实际轨道格式，文件名只认最后一个扩展名',()=>{
   expect(subtitleFormat('电影.srt.AsS ')).toBe('ass')
@@ -45,6 +45,37 @@ it('同集同语种优先匹配发行介质和发布组，缺少标记不判错�
 })
 
 describe('subtitle language and provider scope',()=>{
+  it('中英双语只接受中、英同时命中，未标注不误算为中文',()=>{
+    const groups=[['zh','en'],['zh-Hant','en'],['zh','zh-Hant'],['en'],[],['ja','en']]
+    expect(groups.filter(codes=>matchesSubtitleLanguage(codes,'bilingual'))).toEqual(groups.slice(0,2))
+    expect(groups.filter(codes=>matchesSubtitleLanguage(codes,'untagged'))).toEqual([[]])
+    expect(groups.filter(codes=>matchesSubtitleLanguage(codes,'zh'))).toEqual([groups[0],groups[2]])
+    expect(groups.every(codes=>matchesSubtitleLanguage(codes,'all'))).toBe(true)
+    expect(serverLanguage('bilingual')).toBeUndefined()
+    expect(serverLanguage('untagged')).toBeUndefined()
+  })
+  it('迅雷的电影查询保留年份，不向外传路径、压制参数或重复年份',()=>{
+    const film={id:null,key:'file',name:'C:\\private\\Avengers.Doomsday.2026.2160p.WEB-DL.H265.mkv'}
+    expect(xunleiQuery(film)).toBe('Avengers Doomsday 2026')
+    expect(subtitleIdentity(film).query).toBe('Avengers Doomsday')
+    expect(xunleiQuery({...film,name:'1917.2019.1080p.mkv'})).toBe('1917 2019')
+    expect(xunleiQuery({...film,name:'Blade.Runner.2049.2017.2160p.mkv'})).toBe('Blade Runner 2049 2017')
+    expect(xunleiQuery({...film,name:'Movie (2026).mkv'})).toBe('Movie (2026)')
+    expect(xunleiQuery({...film,name:'C:\\Movies.2026\\Film.1080p.mkv'})).toBe('Film')
+    expect(xunleiQuery({...film,name:'Show.S01E10.2026.1080p.mkv'})).toBe('Show')
+    const movie=selectionFor({key:'video:movie',name:'Avengers Doomsday',folder:false,detail:'2026'},'library',[])
+    expect(xunleiQuery(movie)).toBe('Avengers Doomsday 2026')
+  })
+  it('迅雷的英文语种名可用于中英双语筛选，简繁明确时不混用',()=>{
+    const sample={name:'[zmk.pw]复仇者联盟5. Avengers Doomsday.ASS',release:'',provider:'xunlei' as const}
+    const hits=['Chinese&English','Chinese (Simplified)&English','Traditional Chinese&English','English']
+      .map((language,id)=>({...sample,language,id}))
+    const entries=aggregateSubtitles(hits)
+    expect(entries.filter(entry=>entry.codes.includes('zh')).map(entry=>entry.id)).toEqual([0,1])
+    expect(entries.filter(entry=>entry.codes.includes('zh-Hant')).map(entry=>entry.id)).toEqual([0,2])
+    expect(entries.every(entry=>entry.codes.includes('en'))).toBe(true)
+    expect(subtitleLanguages('eng','Chinese Zodiac.ass')).toEqual(['en'])
+  })
   it('电影查询剥离发行标签，保留片名数字，并排除明确不同年份的翻拍版',()=>{
     const item={id:null,key:'file',name:'C:\\private\\Harbour.2024.1080p.WEB-DL.H264-NTb.mkv'}
     expect(subtitleIdentity(item).query).toBe('Harbour')

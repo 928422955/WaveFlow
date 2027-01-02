@@ -12,7 +12,7 @@ import { usePlaybackQueue } from './usePlaybackQueue'
 import { usePlaybackSnapshot } from './usePlaybackSnapshot'
 import { usePlaybackPreferences } from './usePlaybackPreferences'
 import { usePlaybackDiagnostics } from './usePlaybackDiagnostics'
-import { QualityMonitor, resolutionLabel, type QualityStatus, type Quality } from '../model/autoQuality'
+import { resolutionLabel, type QualityStatus, type Quality } from '../model/quality'
 import { readShortcuts } from '@/features/settings/model/shortcuts'
 import type PlaybackNotice from '../components/PlaybackNotice.vue'
 import type { Version } from '@/shared/media/domain'
@@ -21,7 +21,7 @@ import { subtitleProfile } from '@/features/subtitles/model/subtitleSearch'
 import type OnlineSubtitles from '@/features/subtitles/components/OnlineSubtitles.vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { audioProfile, trackTitle, bitmapFormat, subtitleRows, followingEpisode, playbackKey, requestGate, type CachedSubtitle, type SourceSubtitle } from '@/shared/media/domain'
-import type { Panel, PlaybackCarry, PlaybackProps, PlaybackEmit, PlaybackCallbacks } from '../model/session'
+import type { Panel, PicturePage, PlaybackCarry, PlaybackProps, PlaybackEmit, PlaybackCallbacks } from '../model/session'
 
 /** 为单个播放页创建响应式状态和非响应式会话计数器，不在跨页仓库保存播放时钟。 */
 export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
@@ -35,9 +35,6 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     dismissOnly:false,
     reportSeek:false,
     outputChoice:0,
-    qualityMonitor:new QualityMonitor(),
-    nextQualitySample:0,
-    switching:undefined as PlaybackCarry|undefined,
     recovery:new StreamRecovery(),
     recoveryVersion:undefined as string|undefined,
     generation:0,
@@ -119,9 +116,7 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const syncAnchor=ref<{start:number;offset:number}>()
   const onlinePanel=ref<InstanceType<typeof OnlineSubtitles>>()
   const editingDefaults=ref(false)
-  const editingColors=ref(false)
-  const colorButton=ref<HTMLButtonElement>()
-  const colorBack=ref<HTMLButtonElement>()
+  const picturePage=ref<PicturePage>()
   const loopStart=ref<number>()
   const loopEnd=ref<number>()
   const saveIntroButton=ref<HTMLButtonElement>()
@@ -129,6 +124,10 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const capturing=ref(false)
   const captureNotice=ref('')
   const title=computed(()=>{
+    const name=queueModel.displayName(props.item)
+    if (name!==props.item.name) {
+      return name
+    }
     const parts=props.item.name.split(' · ')
     if (!props.item.episode || parts.length<3) {
       return props.item.name
@@ -159,17 +158,22 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   const presetOptions=computed(()=>textPresets.map(value=>({value,label:t(value==='custom'?'eq_custom':'subPresets.'+value)})))
   const subtitleItem=computed(()=>{
     const queued=queue.value[activeIndex.value]
-    return {...props.item,seriesName:queued?.seriesName||props.item.seriesName,seasonNumber:queued?.seasonNumber??props.item.seasonNumber}
+    const same=queued?.id===props.item.id && queued?.key===props.item.key?queued:undefined
+    return {...props.item,seriesName:same?.seriesName||props.item.seriesName,seasonNumber:same?.seasonNumber??props.item.seasonNumber,
+      season:same?.season??props.item.season,episode:same?.episode??props.item.episode,
+      autoplayBlocked:props.item.autoplayBlocked || same?.autoplayBlocked}
   })
   const nextEpisode=computed(()=>followingEpisode(queue.value,activeIndex.value))
   const seekClock=ref(new SeekClock())
   const recoveryTimeline=ref<RecoveryTimeline>()
   const playbackPaused=computed(()=>recoveryTimeline.value?.paused??state.value?.paused)
   const showPlay=computed(()=>playbackPaused.value || !recoveryTimeline.value && state.value?.ended)
-  const timelineDuration=computed(()=>recoveryTimeline.value?.duration??state.value?.duration??0)
+  const switching=shallowRef<PlaybackCarry & {duration:number}>()
+  const timelineDuration=computed(()=>recoveryTimeline.value?.duration??switching.value?.duration??state.value?.duration??0)
   const canSeek=computed(()=>!!recoveryTimeline.value || ready.value && !!state.value?.loaded)
-  const currentPosition=computed(()=>scrubbing.value??recoveryTimeline.value?.position??seekClock.value.target??(resumeAt.value||state.value?.position||0))
-  const {times:bookmarks,present:bookmarked,full:bookmarksFull,failed:bookmarkFailed,update:updateBookmark}=
+  const currentPosition=computed(()=>scrubbing.value??recoveryTimeline.value?.position??seekClock.value.target??
+    switching.value?.position??(resumeAt.value||state.value?.position||0))
+  const {times:bookmarks,names:bookmarkNames,rename:renameBookmark,present:bookmarked,full:bookmarksFull,failed:bookmarkFailed,update:updateBookmark}=
     useBookmarks(computed(()=>progressKey('bookmarks')),timelineDuration,currentPosition,localStorage)
   const activeChapter=computed(()=>{
     const next=chapters.value.findIndex(chapter=>chapter.time>currentPosition.value+0.05)
@@ -181,7 +185,7 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
   })
   const ready=ref(false)
   const {hovering,dragStart,hoverTime,beginDrag,endDrag,abortDrag,resetDrag,isDragging}=useTimelineDrag({
-    state,ready,canSeek,scrubbing,timelineDuration,currentPosition,seek,
+    state,ready,canSeek,scrubbing,timelineDuration,currentPosition,seek:(target,from)=>seek(target,undefined,'timeline',from),
     current:()=>runtime.closing || failure.value?undefined:runtime.generation,pause:paused=>action('pause',paused)
   })
   const canHide=computed(()=>{
@@ -264,7 +268,6 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
       }
     }
   })
-  const automaticQuality=ref(false)
   const renditions=ref<Quality[]>([])
   const rendition=ref<Quality>()
   const qualityStatus=ref<QualityStatus>('idle')
@@ -307,18 +310,18 @@ export function usePlaybackState(props:PlaybackProps,emit:PlaybackEmit,
     activeIndex,hasQueue,queueFilter,queueSearch,focusQueue,revealCurrent,contentsButton,online,mountedSubs,
     externalSubs,matchGate,subtitleEntries,serverSubs,checkingSource,applying,sourceError,playbackId,
     systemMedia,syncEnabled,needsLogin,syncBlocked,menuOpen,contextOpen,nearTop,tab,styling,dialogue,
-    syncAnchor,onlinePanel,editingDefaults,editingColors,colorButton,colorBack,loopStart,loopEnd,
+    syncAnchor,onlinePanel,editingDefaults,picturePage,loopStart,loopEnd,
     saveIntroButton,looping,capturing,captureNotice,title,versions,version,mediaFps,subtitleVersion,full,mini,
     changing,toggleMini,detached,miniLabel,idle,resumeAt,scrubbing,scale,subPosition,subPreset,presetOptions,
-    subtitleItem,nextEpisode,seekClock,recoveryTimeline,playbackPaused,showPlay,timelineDuration,canSeek,
-    currentPosition,bookmarks,bookmarked,bookmarksFull,bookmarkFailed,updateBookmark,activeChapter,ready,
+    subtitleItem,nextEpisode,seekClock,recoveryTimeline,switching,playbackPaused,showPlay,timelineDuration,canSeek,
+    currentPosition,bookmarks,bookmarkNames,renameBookmark,bookmarked,bookmarksFull,bookmarkFailed,updateBookmark,activeChapter,ready,
     hovering,hoverTime,beginDrag,endDrag,abortDrag,resetDrag,isDragging,canHide,immersive,headerVisible,
     timeline,audio,subtitles,primarySubtitle,selectedSub,bitmapSub,displayedSub,selectedAudio,device,outputs,
     deviceOptions,secondaryOptions,secondaryValue,currentAudioProfile,editScope,scopeOptions,preferenceRows,
     configure,resetScope,changeSpeed,speeds,profileKey,preferredAudio,preferredSub,hasFileAudio,
     preferredSpeed,aspect,aspectOptions,sdr,sdrTransfer,adjustments,colors,stereo,channels,nightMode,soundProfile,outputMode,modeOptions,
     soundOptions,hdrOptions,transferOptions,channelOptions,adjustmentFailed,detailed,diagnosticsDue,
-    resetDiagnostics,diagnosticRows,contextOptions,automaticQuality,renditions,rendition,qualityStatus,
+    resetDiagnostics,diagnosticRows,contextOptions,renditions,rendition,qualityStatus,
     qualityFailure,resolution,windowApi,autoplay,sleepMode,sleepOptions,secondsLeft,countdownMs,setSleep,
     advance,toggleAutoplay,cancelNext,resetAdvance,allowNext,canBookmark,waitingForFrame,progressKey,
     trackLabel,processing

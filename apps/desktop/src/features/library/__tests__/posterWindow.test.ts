@@ -1,5 +1,15 @@
 import { expect, it } from 'vitest'
-import { posterTrack, posterWindow } from '../model/posterWindow'
+import { posterDestination, posterTrack, posterWindow } from '../model/posterWindow'
+
+it('海报键盘翻页按当前可见列数，首尾按完整目录而非已挂载节点',()=>{
+  expect(posterDestination('End',0,100000,6)).toBe(99999)
+  expect(posterDestination('PageUp',99999,100000,6)).toBe(99993)
+  expect(posterDestination('PageDown',126,100000,7)).toBe(133)
+  expect(posterDestination('PageDown',998,1000,7)).toBe(999)
+  expect(posterDestination('Home',133,100000,7)).toBe(0)
+  expect(posterDestination('PageUp',1,100000,7)).toBe(0)
+  expect(posterDestination('Enter',1,100000,7)).toBeUndefined()
+})
 
 it('万张横排保留完整逻辑位置，但浏览器一次最多铺开 128 个卡位',()=>{
   const first=posterTrack(10000,{start:0,end:24},0)

@@ -1,4 +1,9 @@
 export default {
+  output:'HDR 與色調映射',
+  hold:'按住比較',
+  unavailableVersion:'先前的版本已無法使用',
+  playVersion:'播放「{title}」',
+  recommend:{tracks:'音軌和字幕符合偏好',audio:'音軌符合偏好',subtitles:'字幕符合偏好',screen:'適合目前螢幕'},
   network:"懸停預覽網路影片（每次最多 12 MiB）",
   conflict:"Windows 已用其他帳戶連接此伺服器。請先中斷原連線。",
   compare:"比較版本",

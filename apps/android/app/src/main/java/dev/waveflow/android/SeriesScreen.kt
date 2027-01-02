@@ -148,12 +148,10 @@ internal fun SeriesScreen(
         }
     }
     val episodes = prepared.orEmpty()
-    var stage by remember(listState) { mutableIntStateOf(0) }
-    LaunchedEffect(listState, pending == null, prepared != null) {
-        if (pending == null && prepared != null && stage == 0) {
-            for (step in 1..5) {
-                withFrameNanos { stage = step }
-            }
+    val railReady by produceState(false, listState, pending == null, prepared != null) {
+        if (pending == null && prepared != null && !value) {
+            withFrameNanos { }
+            withFrameNanos { value = true }
         }
     }
     val details by produceState<SeriesDetails?>(null, show?.key, source.provider, pending == null) {
@@ -267,7 +265,7 @@ internal fun SeriesScreen(
                 }
                 return@LazyColumn
             }
-            if (stage < 1 || prepared == null) {
+            if (prepared == null) {
                 return@LazyColumn
             }
             if (watching != null) {
@@ -290,9 +288,6 @@ internal fun SeriesScreen(
                     }
                 }
             }
-            if (stage < 2) {
-                return@LazyColumn
-            }
             if (overview.isNotBlank()) {
                 item("overview") {
                     Column(Modifier.padding(horizontal = 20.dp).animateContentSize().clickable { expanded = !expanded }) {
@@ -308,9 +303,6 @@ internal fun SeriesScreen(
                         }
                     }
                 }
-            }
-            if (stage < 3) {
-                return@LazyColumn
             }
             item("season") {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 12.dp),
@@ -348,7 +340,7 @@ internal fun SeriesScreen(
                     }
                 }
             }
-            if (stage < 4) {
+            if (!railReady) {
                 return@LazyColumn
             }
             if (watching != null) {
@@ -379,9 +371,6 @@ internal fun SeriesScreen(
                         }
                     }
                 }
-            }
-            if (stage < 5) {
-                return@LazyColumn
             }
             val people = details?.people.orEmpty()
             if (people.isNotEmpty()) {

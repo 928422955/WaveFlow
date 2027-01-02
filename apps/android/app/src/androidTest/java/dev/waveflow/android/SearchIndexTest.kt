@@ -89,6 +89,8 @@ class SearchIndexTest {
             }
             SearchIndex(file.path).use { index ->
                 val partial = index.sync("a", rows.take(1), complete = false)
+                assertTrue(index.sync("a", emptyList(), complete = false).isEmpty())
+                assertEquals(first.keys.first { first[it] == 0 }, partial.keys.single())
                 assertEquals(0, index.hits(listOf("暗黑")).count { it in partial })
                 assertEquals(2, index.hits(listOf("暗黑")).size)
                 assertEquals(first.mapValues { 1 - it.value }, index.sync("a", rows.reversed()))
@@ -98,6 +100,11 @@ class SearchIndexTest {
                 index.remove("b")
                 assertTrue(index.hits(listOf("暗黑")).isEmpty())
                 assertEquals(1, index.hits(listOf("新标题")).size)
+                index.sync("a", listOf(SearchDocument("same", "新标题", listOf("吴京"))))
+                assertEquals(1, index.hits(listOf("wj")).size)
+                index.sync("a", listOf(SearchDocument("same", "新标题", listOf("刘德华"))))
+                assertTrue(index.hits(listOf("wj")).isEmpty())
+                assertEquals(1, index.hits(listOf("ldh")).size)
             }
         } finally {
             file.delete()
@@ -127,6 +134,12 @@ class SearchIndexTest {
                     assertEquals(remote, all.online)
                     assertEquals(listOf("吴京"), search.find(local, remote, listOf("wj"))?.people)
                     assertEquals(listOf(remote.last()), search.find(local, remote, listOf("Dark"))?.online)
+                    search.prepare(local, remote, setOf("guest"))
+                    assertEquals(listOf(remote.last()), search.find(local, remote, listOf("暗黑"))?.online)
+                    val resumed = listOf(local.single().copy(position = 12))
+                    search.prepare(resumed, remote)
+                    assertEquals(12, search.find(resumed, remote, listOf("暗黑"))?.local?.single()?.position)
+                    assertEquals(remote, search.find(resumed, remote, listOf("暗黑"))?.online)
                     search.prepare(local, emptyList())
                     assertNull(search.find(local, remote, listOf("暗黑")))
                     val offline = requireNotNull(search.find(local, emptyList(), listOf("暗黑")))
@@ -156,6 +169,10 @@ class SearchIndexTest {
             SearchIndex(file.path).use { index ->
                 val build = measureNanoTime { index.sync("bench", documents) }
                 val reuse = measureNanoTime { index.sync("bench", documents) }
+                val shelf = documents.take(20)
+                val partial = measureNanoTime {
+                    assertEquals(20, index.sync("bench", shelf, complete = false).size)
+                }
                 val indexed = mutableListOf<Long>()
                 val scan = mutableListOf<Long>()
                 repeat(25) {
@@ -167,7 +184,7 @@ class SearchIndexTest {
                 indexed.sort()
                 scan.sort()
                 instrumentation.sendStatus(2, Bundle().apply {
-                    putString("searchMetrics", "rows=10000 hits=10 buildMs=${build / 1000000} reuseMs=${reuse / 1000000} " +
+                    putString("searchMetrics", "rows=10000 hits=10 shelf20us=${partial / 1000} buildMs=${build / 1000000} reuseMs=${reuse / 1000000} " +
                         "ftsP50us=${indexed[12] / 1000} ftsP95us=${indexed[23] / 1000} scanP50us=${scan[12] / 1000} bytes=${file.length()}")
                 })
             }

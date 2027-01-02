@@ -4,8 +4,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, ChevronRight, Search, X } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
+import { episodeMask, hideSpoilers } from '@/shared/media/spoilers'
 import { clock, requestGate, type SavedTitle, type SearchHit, type Source } from '@/shared/media/domain'
-import { groupMovies, isSeparated, separateMovie, type MovieGroup } from '../model/movieGroups'
+import { fileKey, groupMovies, isSeparated, movieProgress, separateMovie, type MovieGroup } from '../model/movieGroups'
 
 const props=defineProps<{sources:Source[],saved:SavedTitle[]}>()
 const emit=defineEmits<{pick:[hit:SearchHit,version?:string]}>()
@@ -20,6 +21,7 @@ const query=computed({
 })
 const results=ref<SearchHit[]>([])
 const groups=computed(()=>groupMovies(results.value))
+const progress=computed(()=>movieProgress(props.saved))
 const expanded=shallowRef<MovieGroup>()
 let parentIndex=0
 let parentScroll=0
@@ -49,7 +51,9 @@ const rows=computed(()=>{
       const details=[label,hit.item.detail,saved?clock(saved.position):''].filter(Boolean).join(' · ')
       const filename=hit.item.key.split(/[\\/]/).at(-1)
       const title=expanded.value && !/^(video|dlna):/.test(hit.item.key)?filename:hit.item.name
-      return {hit,group,bundled,split,details,title,version:saved?.version}
+      const mask=hideSpoilers.value?episodeMask(hit.item,progress.value.get(fileKey(hit.id,hit.item.key)),
+        {series:hit.series??undefined}):undefined
+      return {hit,group,bundled,split,details,title:mask?.name??title,art:mask?.art??hit.item,version:saved?.version}
     })
   })
 })
@@ -190,9 +194,9 @@ onBeforeUnmount(clear)
       <button v-else-if="current?.split" data-testid="merge-film" @click="separate(current.group,false)">{{t('mergeFilm')}}</button>
     </div>
     <div id="find-hits" ref="list" role="listbox" :aria-label="t(expanded?'chooseCopy':'findAll')">
-      <button v-for="({hit,bundled,title,details},index) in rows" :id="'hit-'+index" :key="JSON.stringify([hit.id,hit.item.key])" data-testid="find-hit"
+      <button v-for="({hit,bundled,title,details,art},index) in rows" :id="'hit-'+index" :key="JSON.stringify([hit.id,hit.item.key])" data-testid="find-hit"
         role="option" :aria-selected="selected===index" @pointermove="selected=index" @click="choose(index)">
-        <span class="cover"><Artwork :id="hit.id" :item="hit.item" wide/></span>
+        <span class="cover"><Artwork :key="art.key" :id="hit.id" :item="art" wide/></span>
         <span class="cut spacer">{{title}}<small>{{details}}</small></span>
         <ChevronRight v-if="bundled"/>
       </button>

@@ -51,8 +51,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -71,12 +72,19 @@ private suspend fun readFrames(
     try {
         val reader = MediaMetadataRetriever()
         try {
-            snapshotFlow { controls.preview }.filterNotNull().collectLatest { second ->
-                frames.get(second)?.let {
-                    display(it)
-                    return@collectLatest
+            snapshotFlow { controls.preview }.filterNotNull().conflate().collect { requested ->
+                frames.get(requested)?.let {
+                    if (controls.preview == requested) {
+                        display(it)
+                    }
+                    return@collect
                 }
                 delay(if (source == null) { 55L } else { 160L })
+                val second = controls.preview ?: return@collect
+                frames.get(second)?.let {
+                    display(it)
+                    return@collect
+                }
                 if (descriptor == null) {
                     descriptor = if (source == null) {
                         resolver.openFileDescriptor(player.uri, "r")
@@ -94,11 +102,12 @@ private suspend fun readFrames(
                 currentCoroutineContext().ensureActive()
                 val frame = reader.getScaledFrameAtTime(
                     second * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 384, 216,
-                ) ?: return@collectLatest
+                ) ?: return@collect
                 currentCoroutineContext().ensureActive()
                 val bitmap = frame.asImageBitmap()
                 frames.put(second, bitmap)
-                if (controls.preview == second) {
+                val target = controls.preview
+                if (target != null && abs(target - second) <= 2) {
                     display(bitmap)
                 }
             }
@@ -124,23 +133,34 @@ internal fun SeekPreview(player: LocalPlayer, controls: PlayerControls, modifier
     val readerLock = remember(player) { Mutex() }
     val frames = remember(player) { LruCache<Int, ImageBitmap>(6) }
     val active = controls.scrubbing
-    AnimatedVisibility(
-        visible = active, modifier = modifier,
-        enter = fadeIn(tween(100)) + scaleIn(tween(120), initialScale = 0.92f),
-        exit = fadeOut(tween(90)),
-    ) {
-        var frame by remember(player) { mutableStateOf<ImageBitmap?>(null) }
+    var frame by remember(player) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(player, active) {
         if (active) {
-            LaunchedEffect(player) {
-                frame = controls.preview?.let(frames::get)
-                delay(if (player.online) { 190L } else { 40L })
+            frame = controls.preview?.let(frames::get)
+        }
+    }
+    LaunchedEffect(player, player.online && active) {
+        if (player.online && !active) {
+            return@LaunchedEffect
+        }
+        do {
+            snapshotFlow { controls.scrubbing }.first { it }
+            delay(if (player.online) { 190L } else { 40L })
+            if (controls.scrubbing) {
                 withContext(Dispatchers.IO) {
                     readerLock.withLock {
                         readFrames(app.contentResolver, player, app, controls, frames) { frame = it }
                     }
                 }
+                snapshotFlow { controls.scrubbing }.first { !it }
             }
-        }
+        } while (!player.online)
+    }
+    AnimatedVisibility(
+        visible = active, modifier = modifier,
+        enter = fadeIn(tween(100)) + scaleIn(tween(120), initialScale = 0.92f),
+        exit = fadeOut(tween(90)),
+    ) {
         val shape = RoundedCornerShape(18.dp)
         Column(
             Modifier.widthIn(max = 240.dp).width(IntrinsicSize.Max).widthIn(min = 182.dp)

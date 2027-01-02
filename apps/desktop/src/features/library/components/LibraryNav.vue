@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ListMusic } from 'lucide-vue-next'
+import { FolderOpen, ListMusic } from 'lucide-vue-next'
 import { useLists } from '../stores/listStore'
 import { Bookmark, ChevronDown, CirclePlay, EyeOff, Film, History, Layers, MonitorPlay, PanelLeftClose, PanelLeftOpen, Play, Search, Server, Star, Tv, Video } from 'lucide-vue-next'
 
-defineProps<{section:string,search:string,catalog:boolean,busy:boolean,empty?:boolean,multiple:boolean}>()
+const props=defineProps<{section:string,search:string,catalog:boolean,busy:boolean,empty?:boolean,multiple:boolean,folders?:boolean}>()
 const emit=defineEmits<{open:[label:string],filter:[term:string],find:[]}>()
 const {t}=useI18n()
 const lists=useLists()
@@ -22,16 +22,17 @@ onBeforeUnmount(()=>narrow.removeEventListener('change',adaptSidebar))
 const summary=[
   {key:'movies',icon:Film},{key:'shows',icon:Tv},{key:'favorites',icon:Bookmark}
 ]
-const groups=[
+const groups=computed(()=>[
   {key:'home',icon:Play,entries:[
     {key:'unwatched',icon:EyeOff},{key:'topRated',icon:Star},
     {key:'continueWatching',icon:History},{key:'genres',icon:Layers}
   ]},
   {key:'catalog',icon:Server,entries:[
     {key:'movies',icon:Film},{key:'shows',icon:Tv},
-    {key:'favorites',icon:Bookmark},{key:'recentlyFinished',icon:CirclePlay}
+    {key:'favorites',icon:Bookmark},{key:'recentlyFinished',icon:CirclePlay},
+    ...props.folders?[{key:'folders',icon:FolderOpen}]:[]
   ]}
-]
+])
 const files=[
   {key:'home',icon:Video},{key:'continueWatching',icon:MonitorPlay},
   {key:'favorites',icon:Bookmark},{key:'recentlyFinished',icon:History}

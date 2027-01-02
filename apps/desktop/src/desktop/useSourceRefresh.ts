@@ -72,7 +72,7 @@ export function useSourceRefresh(workspace:DesktopWorkspace,actions:Pick<ReturnT
   /** 关闭菜单后刷新当前视图，不把智能片库的虚拟分组传给远端。 */
   function refreshSource(source:Source) {
     void syncProgress(true)
-    refreshDetail()
+    refreshDetail(true)
     if (unified.value) {
       failure.value=''
       invalidateMovies()

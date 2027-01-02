@@ -174,7 +174,7 @@ impl Source {
 
     /// 非首屏请求不推送中间结果，目录交给调用方一次性发布。
     pub(super) async fn media_items(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
-        self.collect_media(secret, key, None).await
+        self.collect_media(secret, key, None, false).await
     }
 
     /// 首次打开文件夹时回传已校验的首批，完整目录仍须所有分页成功。
@@ -188,8 +188,16 @@ impl Source {
         if !self.kind.is_media_server() || !key.starts_with("folder:") {
             return Err("invalid".into());
         }
-        self.collect_media(secret, key, Some(Box::new(preview)))
+        self.collect_media(secret, key, Some(Box::new(preview)), false)
             .await
+    }
+
+    #[cfg(feature = "desktop")]
+    pub async fn inspect_season_folder(&self, secret: &str, key: &str) -> Result<Vec<Item>> {
+        if !self.kind.is_media_server() || !key.starts_with("folder:") {
+            return Err("invalid".into());
+        }
+        self.collect_media(secret, key, None, true).await
     }
 
     /// 服务器拒绝大页时从相同偏移恢复小页，季和人物查询保持原策略。
@@ -198,6 +206,7 @@ impl Source {
         secret: &str,
         key: &str,
         mut preview: Option<Box<dyn FnOnce(&[Item]) + Send + '_>>,
+        single_page: bool,
     ) -> Result<Vec<Item>> {
         let user = &self.account;
         let parts: Vec<_> = key.split(':').collect();
@@ -270,6 +279,14 @@ impl Source {
                 continue;
             }
             let list = body["Items"].as_array().ok_or("protocol")?;
+            if single_page
+                && (list.len() > 200
+                    || body["TotalRecordCount"]
+                        .as_u64()
+                        .is_some_and(|total| total != list.len() as u64))
+            {
+                return Ok(Vec::new());
+            }
             #[cfg(feature = "desktop")]
             metadata.finish(&mut items).await?;
             if parts[0] == "folder"

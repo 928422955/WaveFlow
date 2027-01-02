@@ -145,21 +145,26 @@ class SubtitleSearchTest {
         assertEquals(listOf(simple, simple), choices)
     }
 
-    /** 先显示已知时长结果，预检只按内容地址剔除坏副本，保留零时长的同名项。 */
     @Test
     fun inspectMissingDuration() {
         val damaged = english.copy(seconds = 0)
-        val valid = damaged.copy(url = "https://example.invalid/3".toHttpUrl())
+        val valid = english.copy(url = "https://example.invalid/3".toHttpUrl())
         val ready = CompletableDeferred<Unit>()
+        val remaining = CompletableDeferred<Unit>()
+        var assOnly = false
         lateinit var session: SubtitleSession
         screen.runOnUiThread {
             screen.activity.setContent {
                 val scope = rememberCoroutineScope()
                 session = remember {
-                    SubtitleSession("Sample", scope, lookup = { listOf(damaged, valid, simple) },
-                        fetchSample = { error("Unexpected download") }, inspect = { batch ->
+                    SubtitleSession("Sample", scope, lookup = {
+                        if (assOnly) { listOf(valid) } else { listOf(damaged, valid, simple) }
+                    },
+                        fetchSample = { error("Unexpected download") }, inspect = { batch, first ->
                             assertTrue(simple !in batch)
-                            ready.await()
+                            assertTrue(valid in batch && valid.seconds > 0)
+                            first(valid)
+                            if (assOnly) { remaining.await() } else { ready.await() }
                             setOf(damaged.url)
                         }, apply = {})
                 }
@@ -174,13 +179,22 @@ class SubtitleSearchTest {
         }
         ready.complete(Unit)
         screen.waitUntil(3000) { !session.checking }
-        assertEquals(listOf(simple, valid), session.results)
+        assertEquals(listOf(valid, simple), session.results)
         screen.runOnIdle { session.filterBy(null, "ass") }
         assertEquals(listOf(valid), session.visibleResults)
         screen.runOnIdle { session.search(refresh = true) }
         screen.waitUntil(3000) { !session.checking && session.pending == null }
         assertEquals(null, session.format)
-        assertEquals(listOf(simple, valid), session.results)
+        assertEquals(listOf(valid, simple), session.results)
+        screen.runOnIdle {
+            assOnly = true
+            session.search(refresh = true)
+        }
+        try {
+            screen.waitUntil(3000) { session.results == listOf(valid) }
+        } finally {
+            remaining.complete(Unit)
+        }
     }
 
     /** 预览与应用都剔除无效正文；清理失效的语言筛选，网络错误仍允许重试。 */
@@ -482,6 +496,9 @@ class SubtitleSearchTest {
                     screen.runOnUiThread { player.pause() }
                     if (pass == 0) {
                         runBlocking { app.library.captions.install(player, data, label) }
+                        screen.runOnUiThread { player.adjustSubtitles(offset = 7) }
+                    } else {
+                        assertEquals(7, player.subtitleOffset)
                     }
                     screen.onNodeWithContentDescription(host.getString(R.string.tracks)).performClick()
                     screen.onNodeWithText(label).assertIsDisplayed().assertIsSelected()

@@ -45,6 +45,16 @@ export async function cinemaTools(){
   await by('picture').click()
   await by('picture-preset').click()
   await by('picture-preset-cinema').click()
+  const layout=await by('picture-panel').evaluate(panel=>{
+    const list=panel.querySelector('.panel-scroll')
+    const actions=panel.querySelector('[data-testid=picture-actions]')
+    return {
+      fits:list.scrollHeight<=list.clientHeight+1,
+      separate:actions && actions.getBoundingClientRect().top>=list.getBoundingClientRect().bottom,
+      nested:!!panel.querySelector('input[type=range],[data-testid=hdr]')
+    }
+  })
+  assert.deepEqual(layout,{fits:true,separate:true,nested:false})
   setStage('detect-bars')
   await until(async()=>await by('picture-preset').getAttribute('data-value')==='cinema')
   await by('compare-picture').focus()
@@ -58,6 +68,7 @@ export async function cinemaTools(){
   await until(async()=>Number(await by('cropY').inputValue())>=8)
   await by('picture-save').click()
   setStage('restore-bars')
+  await by('picture-back').click()
   await page.keyboard.press('Escape')
   await by('back').click()
   await by('player').waitFor({state:'detached'})
@@ -66,6 +77,7 @@ export async function cinemaTools(){
   await by('picture').click()
   await by('frame-options').click()
   await until(async()=>Number(await by('cropY').inputValue())>=8)
+  await by('picture-back').click()
   assert.equal(await by('picture-preset').getAttribute('data-value'),'cinema')
   await page.keyboard.press('Escape')
   await by('back').click()

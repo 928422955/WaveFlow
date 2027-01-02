@@ -2,6 +2,7 @@ package dev.waveflow.android
 
 import android.database.SQLException
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -22,6 +23,14 @@ internal class SearchSnapshot(val videos: List<Video>, val titles: List<HomeTitl
 
 private val Video.searchText get() = "$title ${info.summary} ${episode?.label.orEmpty()}"
 
+private fun List<Video>.sameDocuments(other: List<Video>?): Boolean =
+    other != null && size == other.size && indices.all { index ->
+        val current = this[index]
+        val previous = other[index]
+        current === previous || (current.uri == previous.uri && current.title == previous.title &&
+            current.info.summary == previous.info.summary && current.episode?.label == previous.episode?.label)
+    }
+
 /** 只有当前片库快照中的行号可以映射到界面，旧账号和断网时的服务器索引均不可见。 */
 internal class LibrarySearch(path: String) : Closeable {
     private val saved = SearchIndex(path)
@@ -32,7 +41,8 @@ internal class LibrarySearch(path: String) : Closeable {
     private var temporaryRanks = emptyMap<Long, Int>()
     private var localSnapshot: List<Video>? = null
     private var onlineSnapshot: List<HomeTitle>? = null
-    private var revision by mutableStateOf(0)
+    private var excluded = emptySet<String>()
+    private var revision by mutableIntStateOf(0)
     var snapshot by mutableStateOf<SearchSnapshot?>(null)
         private set
     var failed by mutableStateOf(false)
@@ -76,11 +86,13 @@ internal class LibrarySearch(path: String) : Closeable {
     internal suspend fun prepare(videos: List<Video>, titles: List<HomeTitle>, expired: Set<String> = emptySet()) = withContext(Dispatchers.IO) {
         lock.withLock {
             if (localSnapshot !== videos) {
-                localSnapshot = null
-                localRanks = saved.sync("device", videos.map { SearchDocument(it.uri.toString(), it.searchText) })
+                if (!videos.sameDocuments(localSnapshot)) {
+                    localSnapshot = null
+                    localRanks = saved.sync("device", videos.map { SearchDocument(it.uri.toString(), it.searchText) })
+                }
                 localSnapshot = videos
             }
-            if (onlineSnapshot === titles) { return@withLock }
+            if (onlineSnapshot === titles && excluded == expired) { return@withLock }
             onlineSnapshot = null
             val persisted = HashMap<Long, Int>()
             val transient = HashMap<Long, Int>()
@@ -106,6 +118,7 @@ internal class LibrarySearch(path: String) : Closeable {
             }
             savedRanks = persisted
             temporaryRanks = transient
+            excluded = expired.toSet()
             onlineSnapshot = titles
         }
     }

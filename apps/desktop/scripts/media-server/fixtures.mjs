@@ -62,8 +62,8 @@ export function serveVideo(request, response, file=movie, throttle=false, interr
     })
   }
   response.once('close',()=>stream.destroy())
-  if (typeof throttle==='number') {
-    let burst=process.env.WAVEFLOW_ADAPTIVE==='1'?4*1024*1024:0
+  if (typeof throttle==='number' || typeof throttle==='function') {
+    let burst=typeof throttle==='function'?4*1024*1024:0
     const limited=new Transform({
       /** 逐块延迟输出，模拟播放器持续占用受限链路。 */
       transform(chunk,encoding,done) {
@@ -72,7 +72,12 @@ export function serveVideo(request, response, file=movie, throttle=false, interr
           done(null,chunk)
           return
         }
-        setTimeout(()=>done(null,chunk),throttle)
+        const delay=typeof throttle==='function'?throttle():throttle
+        if (!delay) {
+          done(null,chunk)
+          return
+        }
+        setTimeout(()=>done(null,chunk),delay)
       }
     })
     response.once('close',()=>limited.destroy())

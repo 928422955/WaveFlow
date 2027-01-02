@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clock } from '@/shared/media/domain'
 import { previewSecond, usePreview } from '../composables/usePreview'
@@ -7,7 +7,8 @@ import PlaybackMarkers from './PlaybackMarkers.vue'
 import type { Chapter } from '../model/segments'
 import type { PlaybackTimelineView } from '../composables/usePlaybackSnapshot'
 
-const props=defineProps<{timeline:PlaybackTimelineView;mini:boolean;canSeek:boolean;chapters:Chapter[];bookmarks:number[]}>()
+const props=defineProps<{timeline:PlaybackTimelineView;mini:boolean;canSeek:boolean;chapters:Chapter[];bookmarks:number[];names:Map<number,string>}>()
+const width=ref(0)
 const emit=defineEmits<{
   begin:[event:PointerEvent]
   end:[event:PointerEvent]
@@ -26,6 +27,22 @@ const previewTime=computed(()=>{
   return scrubbing??(hovering===undefined?undefined:hovering*duration)
 })
 const previewTarget=computed(()=>props.mini || props.timeline.recovering?undefined:previewSecond(previewTime.value,props.timeline.duration))
+const marker=computed(()=>{
+  const hover=props.timeline.hovering
+  if (hover===undefined || props.timeline.scrubbing!==undefined || !width.value || !props.timeline.duration) {
+    return
+  }
+  let nearest:number|undefined
+  let distance=8
+  for (const time of props.bookmarks) {
+    const pixels=Math.abs(7+hover*(width.value-14)-time/props.timeline.duration*width.value)
+    if (pixels<distance) {
+      nearest=time
+      distance=pixels
+    }
+  }
+  return nearest
+})
 const {frame:previewFrame,pending:previewPending}=usePreview(computed(()=>props.timeline.session),previewTarget)
 const previewDelta=computed(()=>{
   const {dragStart,scrubbing}=props.timeline
@@ -48,7 +65,7 @@ const previewChapter=computed(()=>{
 <template>
   <div class="row timeline">
     <time v-if="mini">{{clock(timeline.position)}}</time>
-    <div class="seek-track">
+    <div class="seek-track" @pointerenter="width=($event.currentTarget as HTMLElement).clientWidth">
       <PlaybackMarkers :chapters="chapters" :duration="timeline.duration" :bookmarks="bookmarks"/>
       <span v-if="timeline.dragStart!==undefined" class="drag-origin" :style="{left:100*timeline.dragStart/(timeline.duration||1)+'%'}"></span>
       <output v-if="previewTime!==undefined" :style="{'--position':100*previewTime/(timeline.duration||1)+'%'}">
@@ -56,8 +73,9 @@ const previewChapter=computed(()=>{
           <img v-if="previewFrame" data-testid="preview-frame" :src="previewFrame" alt=""/>
         </span>
         <span class="preview-caption">
-          <span v-if="previewChapter" class="cut">{{previewChapter}}</span>
-          <strong>{{clock(previewTime)}}</strong>
+          <span v-if="marker!==undefined && names.has(marker)" class="cut" data-testid="preview-bookmark">{{names.get(marker)}}</span>
+          <span v-else-if="previewChapter" class="cut">{{previewChapter}}</span>
+          <strong>{{clock(marker??previewTime)}}</strong>
           <span v-if="previewDelta" class="delta" data-testid="drag-delta">{{previewDelta}}</span>
         </span>
       </output>

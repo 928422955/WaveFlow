@@ -61,12 +61,10 @@ internal fun MovieScreen(
     back: () -> Unit, downloads: () -> Unit, queued: () -> Unit, dismissNotice: () -> Unit,
     play: (Video, Boolean) -> Unit, stream: (OnlineMovie, Boolean) -> Unit, entered: Boolean,
 ) {
-    val section by produceState(0, entered, entry.key, editions != null) {
+    val extrasReady by produceState(false, entered, entry.key, editions != null) {
         if (entered && editions != null) {
             withFrameNanos { }
-            for (next in 1..3) {
-                withFrameNanos { value = next }
-            }
+            withFrameNanos { value = true }
         }
     }
     val watch = if (entered) { rememberTransferAction(playing = true) } else { null }
@@ -93,8 +91,8 @@ internal fun MovieScreen(
     )
     val image = heroImage(source, entry, pending, holdPreview = !entered)
     val tone = artworkTone(image.takeIf { entered })
-    val related by produceState(emptyList<HomeTitle>(), section >= 2, editions?.video?.key, source.canRecommend, source.catalog.searchable) {
-        if (section >= 2 && editions != null && source.canRecommend) {
+    val related by produceState(emptyList<HomeTitle>(), extrasReady, editions?.video?.key, source.canRecommend, source.catalog.searchable) {
+        if (extrasReady && editions != null && source.canRecommend) {
             value = source.recommendations(entry)
         }
     }
@@ -154,7 +152,7 @@ internal fun MovieScreen(
             }
         },
     ) {
-        if (section < 1) {
+        if (!extrasReady) {
             return@MoviePage
         }
         val alternatives = remember(entry, pending, source.catalog.allTitles, source.artworkOwner) {
@@ -174,9 +172,6 @@ internal fun MovieScreen(
         if (details != null && details.people.isNotEmpty()) {
             TitlePeople(source, details.people)
         }
-        if (section < 2) {
-            return@MoviePage
-        }
         val fields = remember(media) {
             media?.let { it.fileAndVideoRows() + it.trackRows() }.orEmpty()
         }
@@ -189,7 +184,7 @@ internal fun MovieScreen(
             null
         }
         MovieFacts(size, fields, checkSize = querySize, checking = source.loading)
-        if (section >= 3 && related.isNotEmpty()) {
+        if (related.isNotEmpty()) {
             Text(stringResource(R.string.related), Modifier.padding(start = 20.dp, top = 24.dp, bottom = 12.dp),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

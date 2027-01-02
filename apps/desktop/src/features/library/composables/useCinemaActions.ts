@@ -1,4 +1,5 @@
 import { isSeries } from '../model/collections'
+import { offerCopies } from '../model/versionChoice'
 import type { Card } from '@/shared/media/domain'
 import { type Item } from '@/shared/media/domain'
 import type { CinemaModel } from './useCinemaModel'
@@ -38,6 +39,11 @@ export function useCinemaActions(model:CinemaModel) {
       if (hit) {
         emit('show',hit)
       }
+      return
+    }
+    const source=item.saved?.id??item.sourceId
+    if (source && props.unavailable.has(source) && offerCopies(source,workFor(item)?.copies,props.unavailable)) {
+      details(item)
       return
     }
     if (item.sourceId) {

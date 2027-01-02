@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { shallowRef } from 'vue'
 import { checkpoint, selectionFor, type SavedTitle, type SearchHit } from '@/shared/media/domain'
 
 export interface MovieGroup {
@@ -93,7 +93,7 @@ function groupPreference(id:string) {
   return 'separateMovie:'+id
 }
 
-const separated=ref<Set<string>>()
+const separated=shallowRef<Set<string>>()
 
 /** 首次归组只读取一次持久化偏好，避免大库每张海报都同步访问存储。 */
 function separatedKeys() {
@@ -103,21 +103,27 @@ function separatedKeys() {
 
 /** 首页与全库搜索共享同一拆分状态，单文件无需访问偏好存储。 */
 export function isSeparated(group:MovieGroup) {
-  return group.copies.length>1 && group.identities.some(id=>separatedKeys().has(groupPreference(id)))
+  if (group.copies.length<2) {
+    return false
+  }
+  const keys=separatedKeys()
+  return keys.size>0 && group.identities.some(id=>keys.has(groupPreference(id)))
 }
 
 /** 拆分只改变海报展示，不改变收藏范围和文件断点。 */
 export function separateMovie(group:MovieGroup,split:boolean) {
+  const next=new Set(separatedKeys())
   for (const id of group.identities) {
     const key=groupPreference(id)
     if (split) {
       localStorage.setItem(key,'1')
-      separatedKeys().add(key)
+      next.add(key)
     } else {
       localStorage.removeItem(key)
-      separatedKeys().delete(key)
+      next.delete(key)
     }
   }
+  separated.value=next
 }
 
 /** 索引键仅在展示层使用，播放和图片请求始终使用原始来源与文件键。 */

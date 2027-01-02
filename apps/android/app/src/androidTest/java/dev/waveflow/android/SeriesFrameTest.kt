@@ -3,8 +3,9 @@ package dev.waveflow.android
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
+import android.os.Trace
 import android.view.FrameMetrics
 import android.view.ViewGroup
 import android.view.Window
@@ -17,6 +18,7 @@ import androidx.core.view.descendants
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
@@ -65,6 +67,31 @@ class SeriesFrameTest {
         measureEntrance("Movie")
     }
 
+    @Test
+    fun isolatedDetailFrames() {
+        val section = InstrumentationRegistry.getArguments().getString("detailFixture")
+        assumeTrue(section == "Movie" || section == "Series")
+        check(instrumentation.targetContext.packageName == "dev.waveflow.android.benchmark")
+        val app = instrumentation.targetContext.applicationContext as WaveFlowApp
+        val source = app.source
+        awaitReady { app.foreground && !source.restoring && !source.listingServers }
+        check(source.servers.isEmpty() && source.catalog.feeds.isEmpty() && !source.running)
+        MockWebServer().use { server ->
+            startDetailFixture(server, app)
+            try {
+                instrumentation.runOnMainSync {
+                    source.choose(Provider.EMBY)
+                    source.connect("http://127.0.0.1:${server.port}", "fixture", "fixture")
+                }
+                awaitReady { source.folder != null && !source.loading }
+                instrumentation.runOnMainSync { source.refreshHome() }
+                measureEntrance(requireNotNull(section))
+            } finally {
+                instrumentation.runOnMainSync { source.disconnect() }
+            }
+        }
+    }
+
     /** 同一窗口在真实刷新节奏下反复打开同一张海报，分开记录慢帧和最慢帧的阶段耗时。 */
     private fun measureEntrance(section: String) {
         val movie = section == "Movie"
@@ -87,9 +114,11 @@ class SeriesFrameTest {
         val listener = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
             val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
             val vsync = metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP)
-            if (vsync != lastVsync && duration > 0 && metrics.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
+            val elapsed = vsync - started
+            if (elapsed in 0L..950_000_000L && vsync != lastVsync && duration > 0 &&
+                metrics.getMetric(FrameMetrics.FIRST_DRAW_FRAME) == 0L) {
                 lastVsync = vsync
-                offsets.add((vsync - started) / 1_000_000)
+                offsets.add(elapsed / 1_000_000)
                 frames.add(duration)
                 lost += dropped
                 deadlines.add(if (Build.VERSION.SDK_INT >= 31) { metrics.getMetric(FrameMetrics.DEADLINE) } else { -1L })
@@ -106,29 +135,40 @@ class SeriesFrameTest {
         }
         repeat(3) { round ->
             SystemClock.sleep(850)
-            instrumentation.runOnMainSync {
-                val card = host.nodes().first { node ->
-                    node.config.getOrNull(SemanticsActions.OnClick) != null &&
-                        (!movie || node.config.getOrNull(SemanticsProperties.TestTag) != "home-feature") &&
-                        node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == title.entry.name } == true
-                }
-                started = System.nanoTime()
-                offsets.clear()
-                deadlines.clear()
-                lost = 0
-                frames.clear()
-                costs.clear()
-                host.window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
-                check(card.config[SemanticsActions.OnClick].action?.invoke() == true)
-            }
+            val worker = HandlerThread("DetailFrames")
+            worker.start()
             try {
-                SystemClock.sleep(950)
-                awaitReady {
-                    val opened = if (movie) { source.editions?.video?.key == title.entry.key } else { source.folder?.show?.key == title.entry.key }
-                    opened && !source.loading
+                instrumentation.runOnMainSync {
+                    val card = host.nodes().first { node ->
+                        node.config.getOrNull(SemanticsActions.OnClick) != null &&
+                            (!movie || node.config.getOrNull(SemanticsProperties.TestTag) != "home-feature") &&
+                            node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == title.entry.name } == true
+                    }
+                    Trace.beginAsyncSection("WaveFlow.$section", round)
+                    started = System.nanoTime()
+                    offsets.clear()
+                    deadlines.clear()
+                    lost = 0
+                    frames.clear()
+                    costs.clear()
+                    host.window.addOnFrameMetricsAvailableListener(listener, Handler(worker.looper))
+                    check(card.config[SemanticsActions.OnClick].action?.invoke() == true)
                 }
+                SystemClock.sleep(950)
             } finally {
-                instrumentation.runOnMainSync { host.window.removeOnFrameMetricsAvailableListener(listener) }
+                try {
+                    instrumentation.runOnMainSync {
+                        host.window.removeOnFrameMetricsAvailableListener(listener)
+                        Trace.endAsyncSection("WaveFlow.$section", round)
+                    }
+                } finally {
+                    worker.quitSafely()
+                    worker.join()
+                }
+            }
+            awaitReady {
+                val opened = if (movie) { source.editions?.video?.key == title.entry.key } else { source.folder?.show?.key == title.entry.key }
+                opened && !source.loading
             }
             val ordered = frames.sorted()
             check(ordered.isNotEmpty())
@@ -141,6 +181,7 @@ class SeriesFrameTest {
                 "delay/animation/layout/draw/sync/command=${costs[frames.indexOf(ordered.last())]}ms " +
                 "first300ms=${entrance.size} slowAt=${offsets.filterIndexed { index, _ -> frames[index] > 32_000_000 }}ms\n"
             instrumentation.sendStatus(0, Bundle().apply { putString("stream", report) })
+            check(lost == 0 && (Build.VERSION.SDK_INT < 31 || measured.isNotEmpty())) { "Incomplete frame sample" }
             instrumentation.runOnMainSync { host.onBackPressedDispatcher.onBackPressed() }
         }
     }

@@ -1,5 +1,6 @@
 import { assert, spawn, execFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync, rm, once, createSocket, basename, dirname, resolve, fileURLToPath, sleep, createServer, serveBuild, chromium, startMediaServer, bufferBenchmark, makeBenchmarkFilm, playbackPerformance, localFirst, largeHome, coldHome, subtitleServer, verifyFiltering, recordLibrarySample, root, fixture, testRoot, sandbox, exe, webPort, webOrigin, checks, errors, chosenPicture, app, browser, page, vite, mediaServer, launchCopy, subtitleFixture, subtitleMock, stage, until, syncWarnings, expectSilentSync, freePort, startRenderer, launch, restartLibrary, by, expectNotice, settings, closeSettings, verifyPanelScroll, assertSingleHighlight, requestSourceRemoval, assertTransportLayout, dropEvent, captureWindow, verifyComposite, preview, snapshot, signal, verify, add, playbackResources, verifyPlaybackResources, benchmarkSwitch, setStage, setMediaServer, setSubtitleFixture } from './runtime.mjs'
 import { benchShelfRefresh } from './library.mjs'
+import { stressPosterRail } from './poster-rebase.mjs'
 
 
 
@@ -120,6 +121,11 @@ export async function measureLibrary(count,extra) {
   const requests=mediaServer.fixture.directoryRequests
   const rail=page.locator('[data-rail=unwatched]')
   const shortcuts=page.locator('[data-rail=shortcuts]')
+  if (process.env.WAVEFLOW_POSTER_REBASE) {
+    await stressPosterRail(rail)
+    assert.equal(mediaServer.fixture.directoryRequests,requests)
+    return
+  }
   setStage('poster-density')
   const first=rail.locator('.tile').first()
   const initialWidth=await first.evaluate(element=>element.clientWidth)

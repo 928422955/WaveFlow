@@ -3,6 +3,34 @@ import { expect, it, vi } from 'vitest'
 import { playbackKey } from '@/shared/media/domain'
 import { bookmarkTimes, useBookmarks } from '../composables/useBookmarks'
 
+it('旧数组改名后保留时间、名称、版本与写入失败前的状态',()=>{
+  const data=new Map([['film','[11,0,9]']])
+  const key=ref('film')
+  const storage={
+    getItem:(id:string)=>data.get(id)??null,
+    setItem:vi.fn((id:string,value:string)=>data.set(id,value)),
+    removeItem:(id:string)=>data.delete(id)
+  }
+  const model=useBookmarks(key,ref(100),ref(19),storage)
+  expect(data.get('film')).toBe('[11,0,9]')
+  model.rename(0,'  开场  ')
+  model.rename(9,'🙂'.repeat(70))
+  model.update()
+  key.value='another'
+  expect(model.names.value.size).toBe(0)
+  key.value='film'
+  expect(model.times.value).toEqual([0,9,11,19])
+  expect(model.names.value.get(0)).toBe('开场')
+  expect(model.names.value.get(9)).toBe('🙂'.repeat(40))
+  storage.setItem.mockImplementationOnce(()=>{throw new Error('quota')})
+  expect(model.rename(0,'重命名')).toBe(false)
+  expect(model.names.value.get(0)).toBe('开场')
+  model.rename(0,' ')
+  model.update(9)
+  expect(model.names.value.size).toBe(0)
+  expect(data.get('film')).toBe('[0,11,19]')
+})
+
 it('忽略破损数据、非整秒、越界值，排序去重并限制总量',()=>{
   for (const raw of [null,'{','{}','true','[]',' '.repeat(4097)]) {
     expect(bookmarkTimes(raw,100)).toEqual([])

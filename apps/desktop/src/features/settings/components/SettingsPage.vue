@@ -12,6 +12,7 @@ import ShaderSettings from './ShaderSettings.vue'
 import DesktopSettings from './DesktopSettings.vue'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import { byteSize } from '@/shared/media/playbackStats'
+import { hideSpoilers } from '@/shared/media/spoilers'
 import { audioRoute, channelChoices, modeChoices, outputKey } from '@/shared/media/audioRoute'
 import { searchLanguage } from '@/features/subtitles/model/subtitleSearch'
 import { commands, defaults, readShortcuts, type Command } from '../model/shortcuts'
@@ -69,7 +70,7 @@ const sub=setting('preferredSub','')
 const speed=setting('speed','1')
 const bufferMib=setting('bufferMib','0')
 const bufferOptions=computed(()=>[
-  {value:'0',label:t('autoQuality')},{value:'1',label:t('smoothBuffer')},
+  {value:'0',label:t('autoBuffer')},{value:'1',label:t('smoothBuffer')},
   ...networkBuffers.map(size=>({value:String(size),label:size+' MiB'}))
 ])
 const backStep=setting('backStep','10')
@@ -108,6 +109,7 @@ const dimDisplays=toggleSetting('dimDisplays')
 const playback=reactive([
   {id:'autoplay',label:'autoplay',hint:'settings.autoHintPlay',enabled:toggleSetting('autoplay',true)},
   {id:'preload-opening',label:'preloadOpening',hint:'preloadNotice',enabled:toggleSetting('preloadOpening')},
+  {id:'hide-spoilers',label:'hideSpoilers',enabled:hideSpoilers},
   {id:'auto-intro',label:'autoIntro',enabled:toggleSetting('autoIntro')},
   {id:'local-openings',label:'localOpenings',hint:'localOpeningsHelp',enabled:toggleSetting('localOpenings')},
   {id:'community-markers',label:'communityMarkers',hint:'communityNotice',enabled:toggleSetting('introdb')}
@@ -238,7 +240,7 @@ onMounted(async()=>{
           <slot v-else-if="section==='sources'" name="sources"/>
           <template v-else-if="section==='playback'">
             <template v-for="(option,index) in playback" :key="option.id">
-              <small v-if="index===0 || index===2">{{t(index===0?'settings.continuous':'settings.skip')}}</small>
+              <small v-if="index===0 || option.id==='auto-intro'">{{t(index===0?'settings.continuous':'settings.skip')}}</small>
               <label class="pref auth-choice">
                 <span>{{t(option.label)}}<small v-if="option.hint">{{t(option.hint)}}</small></span>
                 <input v-model="option.enabled" type="checkbox" role="switch" :data-testid="option.id"/>

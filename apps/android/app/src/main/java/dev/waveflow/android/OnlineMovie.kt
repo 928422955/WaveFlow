@@ -59,6 +59,8 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     private var remainingBudget = 6L * 1024 * 1024
     private var total: Long? = null
     private var tag: String? = null
+    private var prefix: ByteArray? = null
+    private var prefixSize = 0
     private var cursor = 0L
     private var limit = 0L
     private val stopped = CountDownLatch(1)
@@ -210,7 +212,7 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
         if (response == null || position != cursor || cursor >= limit) {
             load(position)
         }
-        val stream = response?.body?.byteStream() ?: throw IOException()
+        val stream = response?.body?.source() ?: throw IOException()
         val count = stream.read(data, offset, minOf(size.toLong(), limit - cursor).toInt())
         if (count <= 0) {
             throw IOException()
@@ -241,6 +243,13 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
     }
 
     fun relayRead(offset: Long, size: Int, data: ByteArray, current: () -> Boolean): Int {
+        val cached = prefix
+        if (cached != null && offset >= 0L && offset < prefixSize && !interrupted && current() && stopped.count > 0L) {
+            val first = offset.toInt()
+            val length = minOf(size, prefixSize - first)
+            cached.copyInto(data, 0, first, first + length)
+            return length
+        }
         currentRead = current
         try {
             return onRead(offset, size, data)
@@ -273,6 +282,12 @@ internal class OnlineFile(private val movie: OnlineMovie, private val session: W
                 cursor += count
                 copied += count
                 if (original != null && (copied >= 32 * 1024 || cursor == limit)) { break }
+            }
+            if (original != null && offset == prefixSize.toLong() && offset < STREAM_PROBE_BYTES) {
+                val cached = prefix ?: ByteArray(STREAM_PROBE_BYTES.toInt()).also { prefix = it }
+                val length = minOf(copied, cached.size - prefixSize)
+                data.copyInto(cached, prefixSize, 0, length)
+                prefixSize += length
             }
             bytesRead += copied
             if (!preview) {

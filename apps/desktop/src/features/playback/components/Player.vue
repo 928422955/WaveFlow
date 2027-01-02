@@ -44,13 +44,15 @@ defineExpose({attachPath:ui.attachPath,remember:ui.remember,retryPlayback,stopDe
           @wheel.prevent="$event.ctrlKey?ui.framing.wheel($event):wheelVolume($event)"></div>
       </PlayerContextMenu>
       <PlaybackLoading :pending="waitingForFrame"/>
-      <PlaybackNotice :ref="ui.notice" :below-header="headerVisible" :dragging="dragging"/>
+      <PlaybackNotice :ref="ui.notice" :below-header="headerVisible" :dragging="dragging"
+        :origin="failure || !ready?undefined:seekClock.origin" @undo="seek($event)"/>
       <Transition name="controls">
         <PlaybackIssue v-if="failure" :failure="failure" :mini="mini" :needs-login="needsLogin"
+          :alternatives="ui.versions.value" @select="ui.start($event)"
           @renew="emit('renew')" @retry="retryPlayback" @leave="leave"/>
       </Transition>
       <Transition name="controls">
-        <UpNext v-if="secondsLeft && nextEpisode" :title="nextEpisode.name" :seconds-left="secondsLeft"
+        <UpNext v-if="secondsLeft && nextEpisode" :title="ui.displayName(nextEpisode)" :seconds-left="secondsLeft"
           :countdown-ms="countdownMs" @play="step(1)" @cancel="cancelNext"/>
       </Transition>
       <Transition name="controls">

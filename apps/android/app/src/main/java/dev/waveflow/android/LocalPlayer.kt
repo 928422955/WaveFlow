@@ -122,6 +122,7 @@ internal class LocalPlayer(
     private var openedAt = 0L
     private var firstFrameMs: Long? = null
     private var seekStartedAt = 0L
+    private var seekRate = 0.0
     var seekMs: Long? = null
         private set
     var automaticRetryUsed = false
@@ -292,6 +293,9 @@ internal class LocalPlayer(
             firstFrameMs = firstFrameMs,
             stalls = stalls,
             rebufferMs = totalRebufferMs(),
+            syncMs = if (paused || buffering || pendingSeek != null || audioDelay != 0) { null } else {
+                engine.getPropertyDouble("avsync")?.takeIf { it.isFinite() }?.let { (it * 1000).toInt() }
+            },
         )
     }
 
@@ -308,8 +312,11 @@ internal class LocalPlayer(
         } else {
             input.onGetSize()
         }
+        val liveRate = if (loaded && !transcoding && !paused && !buffering) {
+            engine.getPropertyDouble("video-bitrate")
+        } else { null }
         val next = pressure.budget(now, bytes, duration, speed, policy.lowRam, policy.memoryLimit(), stall,
-            if (transcoding) { null } else { input.throughput(now) })
+            if (transcoding) { null } else { input.throughput(now) }, liveRate)
         if (next == budget) {
             return
         }
@@ -370,22 +377,6 @@ internal class LocalPlayer(
         }
     }
 
-    /** 优先使用服务端标记，否则读取封装内章节；限制异常文件的轨道查询开销。 */
-    private fun readChapters(): List<PlaybackChapter> {
-        val remote = origin?.version?.chapters ?: history.chapters(uri.toString())
-        if (chapterSkips(remote, duration.takeIf { it > 0 } ?: Int.MAX_VALUE).isNotEmpty()) {
-            return remote
-        }
-        val count = (engine.getPropertyInt("chapter-list/count") ?: 0).coerceIn(0, 128)
-        return (0 until count).mapNotNull { index ->
-            val time = engine.getPropertyDouble("chapter-list/$index/time") ?: return@mapNotNull null
-            if (!time.isFinite()) {
-                return@mapNotNull null
-            }
-            PlaybackChapter(time.toInt(), engine.getPropertyString("chapter-list/$index/title").orEmpty())
-        }.ifEmpty { remote }
-    }
-
     /** 跳转完成后再读实际解码位置；暂停时没有定时轮询，也要同步新断点。 */
     override fun event(eventId: Int) {
         if (eventId != MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED &&
@@ -420,7 +411,8 @@ internal class LocalPlayer(
                     main.postDelayed(seekTimeout, 2500)
                 }
                 tracks.load()
-                chapterSource = readChapters()
+                val markers = origin?.version?.chapters ?: history.chapters(uri.toString())
+                chapterSource = engine.readChapters(markers, duration)
                 output.refreshOutputStatus()
                 return@post
             }
@@ -587,7 +579,10 @@ internal class LocalPlayer(
             return false
         }
         val actual = engine.getPropertyInt("time-pos") ?: return false
-        if (actual < 0 || abs(actual - target) > 1 || (interrupted && actual <= target)) {
+        val elapsed = (SystemClock.elapsedRealtime() - seekStartedAt).coerceIn(0L, 2500L)
+        val advance = (elapsed * seekRate / 1000.0).toInt()
+        if (actual < 0 || actual < target - 1 || actual - target > advance + 1 || (interrupted && actual <= target) ||
+            (online && unconfirmedEnd(actual, seconds, duration, interrupted, playing = false))) {
             return false
         }
         main.removeCallbacks(seekTimeout)
@@ -611,9 +606,7 @@ internal class LocalPlayer(
 
     /** 仅明确回到片头并收到零秒确认时清除断点，普通播放每五秒保存。 */
     private fun acceptPosition(position: Int) {
-        if (position < 0 || (online && interrupted && duration > 0 && position >= duration - 1) ||
-            (online && ready && pendingSeek == null && duration > 0 &&
-                position >= duration - 1 && position - seconds > 5)) {
+        if (position < 0 || (online && unconfirmedEnd(position, seconds, duration, interrupted, ready && pendingSeek == null))) {
             return
         }
         val rewound = pendingSeek == 0 && position == 0
@@ -714,6 +707,7 @@ internal class LocalPlayer(
             seekTarget = target.coerceIn(0, duration)
             pendingSeek = seekTarget
             seekStartedAt = SystemClock.elapsedRealtime()
+            seekRate = if (online || paused) { 0.0 } else { speed }
             seekMs = null
             confirmed = false
             engine.command(arrayOf("seek", seekTarget.toString(), "absolute+exact"))
@@ -724,6 +718,10 @@ internal class LocalPlayer(
     /** 硬解冲刷后长期不出帧时，当前影片只回退一次软解，不把未确认的跳转目标写进历史。 */
     private fun recoverSeek() {
         if (closed || !loaded || confirmed) {
+            return
+        }
+        if (!online && confirmPendingPosition()) {
+            deferredRelease?.run()
             return
         }
         if (online || output.softwareOnly || engine.getPropertyBoolean("seeking") != true || engine.getPropertyString("hwdec-current") == "no") {
@@ -748,14 +746,13 @@ internal class LocalPlayer(
         }
     }
 
-    /** 本地跳转后立即返回，先停钟再等定位完成；网络断流不能把目标当作已播进度。 */
     fun release(detached: () -> Unit) {
         if (closing) {
             return
         }
         closing = true
         if (!online && pendingSeek != null && !paused) {
-            pause()
+            engine.setPropertyBoolean("mute", true)
         }
         if (pendingSeek != null && !confirmPendingPosition()) {
             val finish = Runnable {

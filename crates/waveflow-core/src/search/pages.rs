@@ -177,9 +177,13 @@ impl Catalog {
             "shows" => filter.push_str(" AND o.media LIKE 'series:%'"),
             "collections" => filter.push_str(" AND o.media NOT LIKE 'video:%'"),
             "topRated" => filter.push_str(" AND o.media LIKE 'video:%' AND o.rating>0"),
-            "unwatched" if !query.exclude.is_empty() => {
-                filter.push_str(" AND o.media NOT IN (SELECT value FROM json_each(?))");
-                values.push(serde_json::to_string(&query.exclude).map_err(|_| "invalid")?);
+            "folders" => filter.push_str(" AND o.media LIKE 'folder:%'"),
+            "catalog" | "unwatched" => {
+                filter.push_str(" AND (o.media LIKE 'video:%' OR o.media LIKE 'series:%')");
+                if query.section == "unwatched" && !query.exclude.is_empty() {
+                    filter.push_str(" AND o.media NOT IN (SELECT value FROM json_each(?))");
+                    values.push(serde_json::to_string(&query.exclude).map_err(|_| "invalid")?);
+                }
             }
             section
                 if section.starts_with("genre:")
@@ -191,11 +195,13 @@ impl Catalog {
                 match section {
                     "genres"=>{
                         join=" JOIN discovered f ON f.source=o.source AND f.parent=o.parent AND f.media=o.media JOIN json_each(f.item,'$.feature.genres') g";
+                        filter.push_str(" AND (o.media LIKE 'video:%' OR o.media LIKE 'series:%')");
                         filter.push_str(" AND trim(g.value)<>''");
                     }
                     "filmSets"=>filter.push_str(" AND o.media LIKE 'video:%' AND trim(json_extract(f.item,'$.feature.filmSet'))<>''"),
                     _=>{
                         if section.starts_with("genre:") {
+                            filter.push_str(" AND (o.media LIKE 'video:%' OR o.media LIKE 'series:%')");
                             filter.push_str(" AND EXISTS (SELECT 1 FROM json_each(f.item,'$.feature.genres') WHERE value=?)");
                         } else {
                             filter.push_str(" AND trim(json_extract(f.item,'$.feature.filmSet'))=?");
@@ -251,12 +257,19 @@ impl Catalog {
             )
         };
         if let Some(key) = &query.anchor {
-            let sql = if filter == "o.source=?1 AND o.parent=?2" && order == "o.ordinal" {
-                format!("SELECT o.ordinal {base} AND o.media=?")
-            } else {
-                format!("WITH ordered AS (SELECT o.media,row_number() OVER (ORDER BY {ordering})-1 AS position
-                    FROM ({window}) w JOIN directory_order o ON o.source=?1 AND o.parent=?2 AND o.ordinal=w.ordinal)
-                    SELECT position FROM ordered WHERE media=?")
+            let sql = match grouped {
+                None if filter == "o.source=?1 AND o.parent=?2" && order == "o.ordinal" => {
+                    format!("SELECT o.ordinal {base} AND o.media=?")
+                }
+                None => format!(
+                    "WITH ordered AS (SELECT o.media,row_number() OVER (ORDER BY {order})-1 AS position {base})
+                     SELECT position FROM ordered WHERE media=?"
+                ),
+                Some(_) => format!(
+                    "WITH ordered AS (SELECT o.media,row_number() OVER (ORDER BY {ordering})-1 AS position
+                     FROM ({window}) w JOIN directory_order o ON o.source=?1 AND o.parent=?2 AND o.ordinal=w.ordinal)
+                     SELECT position FROM ordered WHERE media=?"
+                ),
             };
             values.push(key.clone());
             let offset = tx
@@ -372,6 +385,41 @@ mod tests {
             )
             .unwrap();
         let query = DirectoryQuery::default();
+        let rows: Vec<_> = (0..10000)
+            .map(|index| Item {
+                key: match index {
+                    0 => "folder:unmatched".into(),
+                    1 => "series:show".into(),
+                    _ => format!("video:{index}"),
+                },
+                name: format!("Film {index}"),
+                folder: index < 2,
+                detail: String::new(),
+                feature: None,
+            })
+            .collect();
+        catalog
+            .remember_directory("home", "folder:mixed", &rows)
+            .unwrap();
+        for (section, total) in [("unwatched", 9999), ("catalog", 9999), ("folders", 1)] {
+            let result = catalog
+                .directory_page(
+                    "home",
+                    "folder:mixed",
+                    &DirectoryQuery {
+                        section: section.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.total, total);
+            assert!(result.entries[0].folder);
+            assert_eq!(
+                result.entries[0].key.starts_with("folder:"),
+                section == "folders"
+            );
+        }
         for (total, size) in [(10000, 0), (100000, 0), (900, 10000)] {
             let entries = (0..total)
                 .rev()

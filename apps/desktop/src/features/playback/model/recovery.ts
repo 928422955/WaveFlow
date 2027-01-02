@@ -32,13 +32,18 @@ export class StreamRecovery {
   private stableSince?:number
 
   /** 失败快照不能覆盖断点；长暂停不触发超时，连续稳定播放后才重置次数。 */
-  observe(snap:Pick<Snapshot,'loaded'|'network'|'failed'|'ended'|'duration'|'position'|'paused'|'seeking'|'buffering'>,now:number) {
+  observe(snap:Pick<Snapshot,'loaded'|'network'|'failed'|'ended'|'duration'|'position'|'paused'|'seeking'|'buffering'>,now:number,confirmedSeek=false) {
     if (!snap.network || !this.point && !snap.loaded) {
       return false
     }
+    const interrupted=snap.ended && snap.position+3<snap.duration
+    if (snap.loaded && !snap.failed && !snap.seeking && (snap.buffering || interrupted) &&
+      snap.position>(this.point?.position??0) && snap.position<snap.duration) {
+      this.point={position:snap.position,paused:this.point?.paused??snap.paused}
+    }
     if (snap.failed || snap.ended) {
       this.stableSince=undefined
-      return !!this.point && (snap.failed || snap.position+3<snap.duration)
+      return !!this.point && (snap.failed || interrupted)
     }
     if (snap.buffering && !snap.paused) {
       this.bufferingSince??=now
@@ -46,7 +51,7 @@ export class StreamRecovery {
       return !!this.point && now-this.bufferingSince>=15000
     }
     this.bufferingSince=undefined
-    if (!snap.loaded || snap.seeking || snap.buffering || !(snap.duration>0 && snap.position>0)) {
+    if (!snap.loaded || snap.seeking || snap.buffering || !(snap.duration>0 && (snap.position>0 || confirmedSeek && snap.position===0))) {
       this.stableSince=undefined
       return false
     }

@@ -1,4 +1,9 @@
 export default {
+  output:'HDR & tone mapping',
+  hold:'Hold to compare',
+  unavailableVersion:'Previous version unavailable',
+  playVersion:'Play {title}',
+  recommend:{tracks:'Preferred audio and subtitles',audio:'Preferred audio',subtitles:'Preferred subtitles',screen:'Fits your display'},
   network:"Preview network videos on hover (up to 12 MiB each)",
   conflict:"Windows is connected with a different account. Disconnect that session first.",
   compare:"Compare versions",

@@ -391,6 +391,7 @@ export async function mediaEcosystem() {
     await by('picture').click()
     await by('frame-options').click()
     await by('frame-zoom').press('ArrowRight')
+    await by('picture-back').click()
     await page.keyboard.press('Escape')
     const size=await page.evaluate(()=>[innerWidth,innerHeight])
     const reportOffset=mediaServer.fixture.reports.length
@@ -419,6 +420,7 @@ export async function mediaEcosystem() {
     await by('frame-options').click()
     assert.equal(await by('frame-zoom').inputValue(),'105')
     await by('frame-reset').click()
+    await by('picture-back').click()
     await page.keyboard.press('Escape')
     checks.push(kind+'-mini-framing')
     setStage(kind+'-dual-subs')

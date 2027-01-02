@@ -57,13 +57,13 @@ WaveFlow 为自托管媒体库提供一套轻量、完整的跨平台播放体�
     </td>
     <td width="50%" valign="top">
       <h3>视频解码与画质</h3>
-      <p>视频交给本机 libmpv 直接播放，不依赖服务器转码。Windows 支持 D3D11VA 硬件解码、HDR 输出、HDR 转 SDR 和蓝光原盘；Android 使用 libmpv 与 MediaCodec 硬件解码。</p>
+      <p>Windows 默认播放原画，支持 D3D11VA 硬件解码、HDR 输出、HDR 转 SDR 和蓝光原盘。媒体服务器提供转码时，可手动选择分辨率和码率。Android 使用 libmpv 与 MediaCodec 硬件解码。</p>
     </td>
   </tr>
   <tr>
     <td valign="top">
       <h3>字幕与对白校准</h3>
-      <p>支持内嵌、外挂和在线搜索字幕，可同时显示主副两条。Windows 可以预览字幕并按对白校准时间；Android 可以按对白校准、微调延迟，并分别调整主副字幕的字号和位置。</p>
+      <p>支持内嵌、外挂和在线搜索字幕，可同时显示主副两条。Windows 支持搜索对白、按影片版本保存时间校准。Android 可分别调整主副字幕的字号和位置，并将外挂字幕保存到下载目录。</p>
     </td>
     <td valign="top">
       <h3>Android 离线下载</h3>

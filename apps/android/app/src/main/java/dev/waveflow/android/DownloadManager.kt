@@ -140,7 +140,7 @@ internal fun DownloadsScreen(
     var inspecting by remember(copies, editable) { mutableStateOf(false) }
     val checks by produceState<Map<Uri, CopyCheck>>(emptyMap(), inspecting, copies) {
         value = emptyMap()
-        if (inspecting) { value = source.inspectCopies(copies) }
+        if (inspecting) { value = source.inspectCopies(copies, verifyCaptions = true) }
     }
     var showQueue by rememberSaveable { mutableStateOf(source.downloads.isNotEmpty()) }
     val queue = source.downloads.isNotEmpty() && (showQueue || copies.isEmpty())
@@ -214,7 +214,7 @@ internal fun DownloadsScreen(
                                 }
                                 Text(videoSize(copies), color = Muted, fontSize = WaveStyle.note)
                             }
-                            val ready = checks.values.count { it.issue == null && !it.missingCaptions }
+                            val ready = checks.values.count { !it.needsAttention }
                             val label = when {
                                 !inspecting -> stringResource(R.string.check_copies)
                                 checks.isEmpty() -> stringResource(R.string.checking_copies)
@@ -237,7 +237,7 @@ internal fun DownloadsScreen(
                                 Text(video.title, color = Color.White, fontSize = WaveStyle.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 val size = if (video.bytes > 0) { videoSize(listOf(video)) } else { null }
                                 val check = checks[video.uri]
-                                if (check != null && (check.issue != null || check.missingCaptions)) {
+                                if (check != null && check.needsAttention) {
                                     Text(check.label(), color = Orange, fontSize = 12.sp, maxLines = 1)
                                 }
                                 val info = listOfNotNull(video.episode?.label, size)
@@ -371,6 +371,7 @@ private fun CopyChoice(
 @Composable
 internal fun CopyCheck.label(): String = when {
     issue != null -> stringResource(issue)
+    invalidCaptions -> stringResource(R.string.caption_damaged_copy)
     missingCaptions -> stringResource(R.string.caption_missing_copy)
     tracks == 0 -> stringResource(R.string.no_local_tracks)
     else -> stringResource(R.string.local_tracks, tracks)

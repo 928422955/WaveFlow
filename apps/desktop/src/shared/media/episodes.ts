@@ -96,7 +96,7 @@ export function matchSpecial(item:Item,entries:Item[]) {
 /** 仅明确识别出的同剧单集加入自动连播序列，普通目录仍可手动切换。 */
 export function selectionFor(item:Item,id:string,trail:Item[]):Selection {
   const parent=trail.at(-1)
-  const series=parent?.key.startsWith('season:')?trail.at(-2):parent
+  const series=parent?.matchedSeason || parent?.key.startsWith('season:')?trail.at(-2):parent
   const art=item.feature?.cover || item.feature?.backdrop?item:series
   const base={id,key:item.key,name:item.name,artKey:art?.artKey??art?.key,tags:art?.feature?.tags}
   const local=/^S(\d+)E(\d+)$/.exec(item.detail)
@@ -111,6 +111,9 @@ export function selectionFor(item:Item,id:string,trail:Item[]):Selection {
     const seasonNumber=isSpecialSeason(parent)?0:item.feature?.seasonNumber??parentNumber
     const blocked=specialLabel(item.name) || parentNumber!==undefined && parentNumber!==seasonNumber
     return {...base,name,seriesName,season:parent.key,seasonNumber,episode:Number(item.detail.slice(1)),autoplayBlocked:blocked||undefined}
+  }
+  if (!item.folder && !parent?.matchedSeason && !parent?.key.startsWith('season:') && /^(?:19|20)\d{2}$/.test(item.detail)) {
+    return {...base,movieYear:item.detail}
   }
   return base
 }

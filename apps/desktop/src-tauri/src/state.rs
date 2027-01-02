@@ -1,6 +1,7 @@
 use crate::*;
 
 pub(crate) struct Desktop {
+    pub(crate) timelines: Mutex<subtitle_calibration::memory::Store>,
     pub(crate) shaders: Arc<Mutex<shaders::Library>>,
     pub(crate) shader_cache: Option<PathBuf>,
     pub(crate) engine_init: tokio::sync::Mutex<()>,
@@ -188,6 +189,7 @@ pub(crate) struct Session {
     pub(crate) pending_bitmap: Vec<(PathBuf, tempfile::NamedTempFile)>,
     pub(crate) subtitle_choice: subtitle_choice::SubtitleChoice,
     pub(crate) snapshots: waveflow_core::player::SnapshotCache,
+    pub(crate) network_clock: network_clock::NetworkClock,
 }
 
 pub(crate) struct NextMedia {
@@ -239,7 +241,7 @@ impl SurfaceMargins {
 impl Session {
     /// 停止前只采样一次，同时提供给本机和服务器，不等待下一轮界面轮询。
     pub(crate) fn stop(&mut self) -> Result<Option<progress::Clock>> {
-        let previous = std::mem::take(self);
+        let mut previous = std::mem::take(self);
         let Some(mut player) = previous.player else {
             return Ok(None);
         };
@@ -248,6 +250,7 @@ impl Session {
             let mut status = player.snapshot();
             status.network = previous.relay.is_some() || previous.transcode.is_some();
             status.stale_opening = previous.relay.as_ref().is_some_and(Relay::stale_opening);
+            previous.network_clock.observe(&mut status, Instant::now());
             clock = progress::Clock::sample(&status);
             if let Some(mut tracker) = previous.tracker {
                 if status.stale_opening {

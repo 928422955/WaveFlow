@@ -38,25 +38,25 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     adjust,seek
   })
   const {alignQuickMenu,chooseSpeed,showPanel,setContext,selectContext,contextPanel,surfaceDown,
-    closeContents,jumpChapter,jumpBookmark,showColors,resetPicture}=usePlaybackMenu(model,{
+    closeContents,jumpChapter,jumpBookmark,showPicturePage,resetPicture}=usePlaybackMenu(model,{
     wake:(...args)=>wake(...args),submitControl,action,adjust,applySource,chooseSubtitle,seek
   })
   const {wake,pointerWake,surfaceClick,wheelVolume,syncInset,resize,switchMini,fullscreen}=usePlaybackWindow(model,{
     alignQuickMenu,action,toggle,constrainFrame:commands.framing.constrainFrame
   })
-  const {chooseQuality,monitorQuality,switchVersion}=usePlaybackQuality(model,{
+  const {chooseQuality,switchVersion}=usePlaybackQuality(model,{
     remember,start:(...args)=>start(...args)
   })
   const {reconnect,retryPlayback}=usePlaybackRecovery(model,{
     start:(...args)=>start(...args)
   })
   const {start}=usePlaybackStream(model,commands,{
-    wake,monitorQuality,remember,resize,submitControl,action,adjust,restoreOnline,discover,reconnect,seek,
+    wake,remember,resize,submitControl,action,adjust,restoreOnline,discover,reconnect,seek,
     fullscreen
   })
   const {keydown}=usePlaybackShortcuts(model,{
     showPanel,closeContents,jumpChapter,wake,action,jumpLine,toggleSubtitles,adjustDelay,markLoop,
-    retryPlayback,showColors,toggle,skipTime,switchMini,leave,step,fullscreen
+    retryPlayback,showPicturePage,toggle,skipTime,switchMini,leave,step,fullscreen,seek
   })
   const {
     runtime,changing,mini,state,abortDrag,queue,activeIndex,seekClock,playbackId,controls,viewport,windowApi,
@@ -64,10 +64,10 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
     timeline,chapters,activeChapter,immersive,secondsLeft,canSeek,bookmarks,beginDrag,endDrag,hoverTime,
     hovering,scrubbing,resumeAt,showPlay,recoveryTimeline,backStep,forwardStep,currentPosition,autoplay,
     toggleAutoplay,resolution,selectedSub,speedButton,pictureButton,queueModel,canBookmark,updateBookmark,
-    bookmarked,bookmarksFull,bookmarkFailed,autoIntro,looping,loopEnd,rendition,localIntro,sleepOptions,
+    bookmarked,bookmarksFull,bookmarkFailed,bookmarkNames,renameBookmark,autoIntro,looping,loopEnd,rendition,localIntro,sleepOptions,
     menuOpen,setSleep,capturing,captureNotice,adjustmentFailed,saveIntroButton,speeds,adjustments,colors,
-    colorBack,renditions,automaticQuality,versions,version,qualityStatus,aspectOptions,aspect,hdrOptions,sdr,
-    transferOptions,sdrTransfer,colorButton,menuOffset,editingColors,quickMenu,audio,selectedAudio,trackLabel,
+    renditions,versions,version,qualityStatus,aspectOptions,aspect,hdrOptions,sdr,
+    transferOptions,sdrTransfer,menuOffset,picturePage,quickMenu,audio,selectedAudio,trackLabel,
     soundOptions,soundProfile,nightMode,editingDefaults,deviceOptions,device,channels,channelOptions,outputMode,modeOptions,subtitles,
     displayedSub,subtitleEntries,matching,checkingSource,sourceError,serverSubs,applying,mountedSubs,online,
     styling,bitmapSub,subPreset,scale,subPosition,primarySubtitle,presetOptions,dialogue,secondaryOptions,
@@ -161,11 +161,12 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
 
   return {
     screen:{
+      versions,start,
       framing:commands.framing,
       mini,systemMedia,matchStatus,state,playbackPaused,full,immersive,pointerWake,idle,wake,contextOpen,ready,
       shortcuts,contextOptions,setContext,toggle,fullscreen,action,leave,contextPanel,selectContext,surfaceDown,
       surfaceClick,wheelVolume,waitingForFrame,headerVisible,failure,needsLogin,retryPlayback,secondsLeft,
-      nextEpisode,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,stopDetached,
+      nextEpisode,displayName:queueModel.displayName,countdownMs,step,cancelNext,undoIntro,seekClock,panel,seek,t,skip,skipLabels,stopDetached,
       attachPath:(path:string)=>isAudioPath(path)?commands.files.change({path}):attachPath(path),
       remember,viewport,notice
     },
@@ -178,14 +179,14 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
         timeline,chapters,activeChapter,t,state,shortcuts,action,value
       },
       dock:{
-        immersive,secondsLeft,timeline,mini,canSeek,chapters,bookmarks,beginDrag,endDrag,hoverTime,hovering,
+        immersive,secondsLeft,timeline,mini,canSeek,chapters,bookmarks,bookmarkNames,beginDrag,endDrag,hoverTime,hovering,
         abortDrag,scrubbing,seek,resumeAt,t,resume,queue,activeIndex,showPlay,ready,recoveryTimeline,failure,
         backStep,forwardStep,step,toggle,currentPosition,panel,showPanel,state,autoplay,toggleAutoplay,shortcuts,
         resolution,selectedSub,full,fullscreen,props,controls,speedButton,pictureButton
       },
       queue:{
         queueModel,activeChapter,step,closeContents,jumpChapter,canBookmark,t,shortcuts,updateBookmark,
-        bookmarked,bookmarksFull,currentPosition,bookmarkFailed,bookmarks,canSeek,jumpBookmark,autoIntro,ready,
+        bookmarked,bookmarksFull,currentPosition,bookmarkFailed,bookmarks,bookmarkNames,renameBookmark,canSeek,jumpBookmark,autoIntro,ready,
         looping,resumeAt,loopEnd,state,seekClock,loopStart,markLoop,rendition,saveIntro,localIntro,panel,seek,
         clearIntro,sleepOptions,sleepMode,menuOpen,setSleep,capturing,captureFrames,captureNotice,
         adjustmentFailed,saveIntroButton
@@ -193,19 +194,16 @@ export function usePlaybackSession(props:PlaybackProps,emit:PlaybackEmit) {
       speed:{
         state,t,speeds,chooseSpeed
       },
-      color:{
-        t,showColors,adjustments,colors,resetPicture,submitControl,value,adjustmentFailed,colorBack
-      },
       picture:{
+        picturePage,showPicturePage,adjustments,colors,resetPicture,submitControl,
         looks:commands.looks,
         framing:commands.framing,
         live:commands.picture,
-        renditions,rendition,automaticQuality,versions,version,state,qualityStatus,chooseQuality,switchVersion,
-        menuOpen,aspectOptions,aspect,t,adjust,hdrOptions,sdr,transferOptions,sdrTransfer,showColors,
-        adjustmentFailed,colorButton
+        renditions,rendition,versions,version,state,qualityStatus,chooseQuality,switchVersion,
+        menuOpen,aspectOptions,aspect,t,adjust,hdrOptions,sdr,transferOptions,sdrTransfer,adjustmentFailed
       },
       quick:{
-        panel,menuOffset,t,editingColors,quickMenu
+        panel,menuOffset,t,quickMenu
       },
       audio:{
         sound:commands.sound,audition:commands.audition,adjustmentFailed,files:commands.files,

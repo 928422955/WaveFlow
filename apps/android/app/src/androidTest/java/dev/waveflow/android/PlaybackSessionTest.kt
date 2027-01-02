@@ -1,9 +1,11 @@
 package dev.waveflow.android
 
+import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +14,8 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.lifecycle.Lifecycle
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -104,6 +108,15 @@ class PlaybackSessionTest {
             screen.waitUntil(3000) { !player.paused && controller.playbackState?.state == PlaybackState.STATE_PLAYING }
             screen.runOnIdle { player.setRate(1.5) }
             screen.waitUntil(3000) { controller.playbackState?.playbackSpeed == 1.5f }
+            screen.runOnUiThread {
+                player.seek(40)
+                SystemClock.sleep(2200)
+                player.pause()
+            }
+            screen.waitUntil(3000) { player.seekMs != null }
+            assertTrue("Clock after delayed callback: ${player.seconds}", player.seconds in 40..44)
+            val history = host.getSharedPreferences("local_playback", Context.MODE_PRIVATE)
+            assertEquals(player.seconds, history.getInt(player.uri.toString(), -1))
             transport.pause()
             screen.waitUntil(3000) { player.paused && !host.pipAllowed }
             screen.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
@@ -114,6 +127,17 @@ class PlaybackSessionTest {
             screen.runOnIdle {
                 assertFalse(host.mediaController === controller)
                 assertTrue(player.paused)
+            }
+            val released = CountDownLatch(1)
+            screen.runOnUiThread {
+                player.toggle()
+                player.seek(20)
+                player.release { released.countDown() }
+            }
+            assertTrue(released.await(5, TimeUnit.SECONDS))
+            assertTrue("Saved position: ${player.seconds}", player.seconds in 19..23)
+            assertEquals(player.seconds, history.getInt(player.uri.toString(), -1))
+            screen.runOnIdle {
                 visible.value = false
             }
             screen.waitUntil(3000) { host.mediaController == null }

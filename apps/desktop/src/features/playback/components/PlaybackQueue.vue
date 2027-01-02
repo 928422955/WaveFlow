@@ -29,8 +29,8 @@ const {queue,activeIndex,hasQueue,chapters,queueFilter,queueList,queueCursor,rem
       <small v-if="queueFilter.trim() && (!hasQueue || !page.count) && !chapterRows.length" data-testid="queue-empty">{{t('emptyQueueSearch')}}</small>
       <template v-if="hasQueue">
         <div v-for="{entry,index,position} in page.rows" :key="queueKey(entry)" class="row queue-item">
-          <button class="spacer" data-testid="queue-entry" :data-position="position" :aria-pressed="index===activeIndex" :title="entry.name" @keydown="navigateQueue($event,position)" @click="index!==activeIndex && emit('step',index-activeIndex)">
-            <span class="cut">{{entry.name}}</span>
+          <button class="spacer" data-testid="queue-entry" :data-position="position" :aria-pressed="index===activeIndex" :title="model.displayName(entry)" @keydown="navigateQueue($event,position)" @click="index!==activeIndex && emit('step',index-activeIndex)">
+            <span class="cut">{{model.displayName(entry)}}</span>
           </button>
           <div v-if="index!==activeIndex" class="row queue-actions">
             <template v-if="!queueFilter.trim()">

@@ -1,8 +1,9 @@
 import { watch } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { backgroundFailure, subtitleDirectory } from '@/features/settings/model/settings'
-import { autoSubtitleCandidate, subtitleIdentity } from '@/features/subtitles/model/subtitleSearch'
+import { autoSubtitleCandidate, subtitleIdentity, xunleiQuery } from '@/features/subtitles/model/subtitleSearch'
 import { reviewed, reviewScope } from '@/features/subtitles/model/subtitleReviews'
+import { seasonRank } from '@/features/subtitles/model/seasonPreference'
 import { Captions, CaptionsOff } from 'lucide-vue-next'
 import { preferredSubtitle, preferredSidecar, savedSidecar, subtitleExtensions, subtitlePreference, type CachedSubtitle, type Snapshot } from '@/shared/media/domain'
 import type { PlaybackState } from './usePlaybackState'
@@ -124,7 +125,9 @@ export function useSubtitleTracks(model:PlaybackState,
   async function matchSubtitle(revision:number,snap:Snapshot) {
     const item=subtitleItem.value
     const language=preferredSub.value
-    const {query,episode}=subtitleIdentity(item)
+    const identity=subtitleIdentity(item)
+    const {episode}=identity
+    const query=xunleiQuery(item,identity)
     if (!autoSubs.value || matching.value || online.value || language==='off' || !query || !Number.isFinite(snap.duration) || snap.duration<60 ||
       subtitleDirectory(localStorage) || localStorage.getItem(progressKey('subtitle'))!==null ||
       localStorage.getItem(progressKey('assrt')) || localStorage.getItem(progressKey('sidecar')) ||
@@ -146,7 +149,8 @@ export function useSubtitleTracks(model:PlaybackState,
       }
       const hits=reviewed(entries.map(entry=>({...entry,provider:'xunlei' as const})),scope)
       matchStatus.value='matching'
-      let best=autoSubtitleCandidate(hits,item,language,snap.duration,undefined,subtitleVersion.value)
+      const preference=seasonRank(localStorage,item,snap.duration)
+      let best=autoSubtitleCandidate(hits,item,language,snap.duration,undefined,subtitleVersion.value,preference)
       if (!best && hits.length && syncEnabled.value) {
         matchStatus.value='alias'
         const alias=await playbackRequest('original_title',{generation:session})
@@ -154,7 +158,7 @@ export function useSubtitleTracks(model:PlaybackState,
           return
         }
         matchStatus.value='matching'
-        best=autoSubtitleCandidate(hits,item,language,snap.duration,alias,subtitleVersion.value)
+        best=autoSubtitleCandidate(hits,item,language,snap.duration,alias,subtitleVersion.value,preference)
       }
       if (!best) {
         matchStatus.value='unmatched'
@@ -408,6 +412,18 @@ export function useSubtitleTracks(model:PlaybackState,
   }
 
   watch([online,preferredSub],cancelMatch)
+  watch([playbackId,selectedSub],([generation,track])=>{
+    const current=primarySubtitle.value
+    if (!generation || !track || !current?.external || current.calibrated || bitmapSub.value) {
+      return
+    }
+    void playbackRequest('subtitle_timeline',{generation,track,language:current.lang || preferredSub.value,save:false})
+      .catch(error=>{
+        if (error==='storage') {
+          backgroundFailure('subtitles')
+        }
+      })
+  })
   watch([playbackId,selectedSub,()=>state.value?.subDelay],()=>{
     syncAnchor.value=undefined
   })

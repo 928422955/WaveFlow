@@ -81,6 +81,7 @@ export function useLibraryShelves(props:LibraryView,catalog:Ref<boolean>,progres
     const section=props.expanded
     switch (section) {
       case 'genres': return []
+      case 'folders': return [{label:'folders',entries:collection(props.items,'folders'),shape:'wide'}]
       case 'filmSets':
       case 'unifiedSets': return [{label:'filmSets',entries:sets.value,shape:'poster'}]
       case 'unifiedMovies':
@@ -116,7 +117,7 @@ export function useLibraryShelves(props:LibraryView,catalog:Ref<boolean>,progres
     return [
       ...showPersonal?[{label:'continueWatching',entries:personal.value.recent,shape:'resume'}]:[],
       {label:catalog.value?'movies':'videos',entries:movies.value,shape:catalog.value || props.source.kind==='dlna'?'poster':'wide'},
-      {label:catalog.value?'shows':'collections',entries:folders.value,shape:catalog.value?'poster':'wide'},
+      {label:catalog.value?'shows':'collections',entries:catalog.value?shows.value:folders.value,shape:catalog.value?'poster':'wide'},
       ...showPersonal?[{label:'favorites',entries:personal.value.favorites,shape:'favorites'},
         {label:'recentlyFinished',entries:personal.value.finished,shape:'resume'}]:[]
     ]

@@ -1,7 +1,12 @@
 export default {
+  subFilter:{bilingual:'Chinese + English',untagged:'Untagged'},
+  applyDrift:'Apply drift · {first} → {last} s',
+  syncStore:'Save timing',
+  syncStored:'Saved',
+  syncIdentityMissing:'Cannot identify this version. Timing applies to this session only.',
   alignDialogue:'Auto-align',
   analyzingDialogue:'Checking timing…',
-  alignmentUnknown:'No fixed offset found',
+  alignmentUnknown:'No reliable match found',
   alignmentMatches:'Already aligned',
   applyOffset:'Apply offset: {offset} s',
   syncAll:'All lines',

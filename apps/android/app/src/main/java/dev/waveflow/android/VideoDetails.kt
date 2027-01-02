@@ -119,10 +119,10 @@ internal fun VideoDetails(
             if (video.downloaded) {
                 val check by produceState<CopyCheck?>(null, video, source.captionStatus, source.running) {
                     value = null
-                    value = source.inspectCopies(listOf(video))[video.uri]
+                    value = source.inspectCopies(listOf(video), verifyCaptions = true)[video.uri]
                 }
-                check?.takeIf { it.issue != null || it.tracks > 0 || it.missingCaptions }?.let {
-                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), if (it.issue == null) { Muted } else { Orange }, fontSize = 13.sp)
+                check?.takeIf { it.needsAttention || it.tracks > 0 }?.let {
+                    Text(it.label(), Modifier.padding(horizontal = 20.dp, vertical = 6.dp), if (!it.needsAttention) { Muted } else { Orange }, fontSize = 13.sp)
                 }
                 val enabled = !source.running && !source.restoring && !source.removing && !source.fetchingCaptions
                 if (check?.issue != null && !source.offline) {
@@ -139,7 +139,7 @@ internal fun VideoDetails(
                         onClick = { source.fetchCaptions(video) }, modifier = Modifier.padding(start = 8.dp),
                         enabled = enabled,
                     ) {
-                        Text(stringResource(if (check?.missingCaptions == true) { R.string.caption_repair } else { R.string.fetch_subtitles }))
+                        Text(stringResource(if (check?.needsAttention == true) { R.string.caption_repair } else { R.string.fetch_subtitles }))
                     }
                     source.captionStatus?.takeIf { it.uri == video.uri }?.let {
                         Text(stringResource(it.label), Modifier.padding(horizontal = 20.dp), Muted)

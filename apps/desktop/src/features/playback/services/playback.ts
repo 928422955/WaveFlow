@@ -2,7 +2,7 @@ import { invoke, type Channel } from '@tauri-apps/api/core'
 import type { CachedSubtitle, SourceSubtitle, Version } from '@/shared/media/domain'
 import type { SubtitleHit, subtitleIdentity } from '@/features/subtitles/model/subtitleSearch'
 import type { PlaybackClock } from '../model/session'
-import type { Quality } from '../model/autoQuality'
+import type { Quality } from '../model/quality'
 import type { Chapter, Segment } from '../model/segments'
 import type { SnapshotReply } from '../model/snapshot'
 
@@ -30,6 +30,7 @@ type Play={
 }
 
 interface PlaybackProtocol {
+  subtitle_timeline:Request<Session & {track:number;language:string;save:boolean},boolean>
   shader_library:Request<{action:'list'},{id:string;name:string;enabled:boolean}[]>
   live_picture:Request<Session & {sharpen?:number;ids?:string[]},[number,string[]]>
   play:Request<Play,[number,Version[],boolean,boolean]>
@@ -49,7 +50,7 @@ interface PlaybackProtocol {
   audio_sidecar:Request<Session & ({path:string;select?:boolean;delay?:number}|{remove:number}),number>
   capture_frame:Request<Session>
   quality_choices:Request<Session,Quality[]>
-  prepare_quality:Request<Session & {quality:Quality;stereo:boolean;sdr:boolean;automatic:boolean}>
+  prepare_quality:Request<Session & {quality:Quality;stereo:boolean;sdr:boolean}>
   source_subtitles:Request<Session,SourceSubtitle[]>
   source_subtitle_apply:Request<Session & {index:number;automatic:boolean;secondary:boolean},number>
   attach:Request<Session & {path:string;restore?:boolean},number>

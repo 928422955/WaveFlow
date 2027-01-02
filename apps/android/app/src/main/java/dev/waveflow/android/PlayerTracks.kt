@@ -115,9 +115,20 @@ internal class PlayerTracks(
             anchor = null
             return
         }
-        timingKey = downloadId(uri.toString(), selected.identity, "timing")
-        val key = timingKey ?: return
+        val legacy = downloadId(uri.toString(), selected.identity, "timing")
+        val key = external[selected.id]?.let { downloadId(uri.toString(), it.name, "timing") } ?: legacy
+        timingKey = key
         anchor = null
+        if (key != legacy && (history.contains("$legacy:scale") || history.contains("$legacy:delay"))) {
+            history.edit {
+                if (!reset && !history.contains("$key:scale") && !history.contains("$key:delay")) {
+                    putFloat("$key:scale", history.getFloat("$legacy:scale", 1f))
+                    putFloat("$key:delay", history.getFloat("$legacy:delay", 0f))
+                }
+                remove("$legacy:scale")
+                remove("$legacy:delay")
+            }
+        }
         if (reset) {
             history.edit { remove("$key:scale"); remove("$key:delay") }
         }
@@ -218,6 +229,7 @@ internal class PlayerTracks(
         trackCount = engine.getPropertyInt("track-list/count") ?: 0
         val mainSubtitle = engine.getPropertyString("sid")?.toIntOrNull()
         val second = engine.getPropertyString("secondary-sid")?.toIntOrNull()
+        val mainAudio = engine.getPropertyString("aid")?.toIntOrNull()
         for (index in 0 until trackCount) {
             val path = "track-list/$index"
             val target = when (engine.getPropertyString("$path/type")) {
@@ -231,17 +243,17 @@ internal class PlayerTracks(
                 engine.getPropertyString("$path/title"),
                 language,
             ).filter { it.isNotBlank() && it != "und" }.distinct().joinToString(" · ")
+            val channels = if (target === soundTracks) { engine.getPropertyInt("$path/demux-channel-count") } else { null }
             target.add(
                 PlaybackTrack(
                     id,
                     name,
                     engine.getPropertyString("$path/codec").orEmpty().uppercase(),
-                    if (target === textTracks) { id == mainSubtitle } else { engine.getPropertyBoolean("$path/selected") == true },
+                    if (target === textTracks) { id == mainSubtitle } else { mainAudio?.let { it == id } ?: (engine.getPropertyBoolean("$path/selected") == true) },
                     language,
                     if (target === soundTracks) {
-                        val channels = engine.getPropertyInt("$path/demux-channel-count") ?: 0
                         listOfNotNull(
-                            if (channels > 0) { app.getString(R.string.audio_channels, channels) } else { null },
+                            if (channels != null && channels > 0) { app.getString(R.string.audio_channels, channels) } else { null },
                             if (engine.getPropertyBoolean("$path/default") == true) { app.getString(R.string.audio_default) } else { null },
                             if (engine.getPropertyBoolean("$path/commentary") == true || name.contains("commentary", true)) {
                                 app.getString(R.string.track_notes)
@@ -250,7 +262,7 @@ internal class PlayerTracks(
                     } else { "" },
                     streamIndex = engine.getPropertyInt("$path/ff-index"),
                     external = engine.getPropertyBoolean("$path/external") == true,
-                    channels = engine.getPropertyInt("$path/demux-channel-count"),
+                    channels = channels,
                 ),
             )
         }
@@ -280,9 +292,12 @@ internal class PlayerTracks(
             restoreTiming()
         }
         val key = downloadId(uri.toString(), track.identity, "timing")
+        val stable = downloadId(uri.toString(), file.name, "timing")
         history.edit {
             remove("$key:scale")
             remove("$key:delay")
+            remove("$stable:scale")
+            remove("$stable:delay")
             remove("online-label:$uri")
             if (history.getString("sid:$uri", null) == "online") { putString("sid:$uri", "off") }
             if (history.getString("last-sid:$uri", null) == "online") { remove("last-sid:$uri") }
@@ -487,7 +502,7 @@ internal class PlayerTracks(
             audio.firstOrNull { language.matches(it.language) }
         }
         val soundTrack = audio.firstOrNull { it.identity == sound } ?: seasonTrack ?: preferredTrack
-        soundTrack?.let {
+        soundTrack?.takeUnless { it.selected }?.let {
             engine.setPropertyString("aid", it.id.toString())
             refreshSelection(true)
         }
@@ -508,7 +523,7 @@ internal class PlayerTracks(
         }
         when (text) {
             "off" -> engine.setPropertyString("sid", "no")
-            else -> savedCaption(text)?.let {
+            else -> savedCaption(text)?.takeUnless { it.selected }?.let {
                 engine.setPropertyString("sid", it.id.toString())
             }
         }

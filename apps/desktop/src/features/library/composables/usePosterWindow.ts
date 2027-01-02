@@ -2,7 +2,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch,
 import { directoryRange,directoryWindow } from '../model/directoryPages'
 import type { Card } from '@/shared/media/domain'
 import { backgroundFailure } from '@/features/settings/model/settings'
-import { posterTrack, posterWindow } from '../model/posterWindow'
+import { posterDestination, posterTrack, posterWindow } from '../model/posterWindow'
 import type { Shelf } from '../model/cinema'
 import { useCinema } from './cinemaContext'
 import { usePosterAnchor } from './usePosterAnchor'
@@ -152,6 +152,71 @@ export function usePosterWindow(props:{shelf:Shelf}) {
     measureRail(target)
   }
 
+  let movement=0
+  async function onPageKey(event:KeyboardEvent) {
+    const target=rail.value
+    if (!target || !library.value || props.shelf.shape!=='poster' || anchor.locating.value ||
+        event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !['Home','End','PageUp','PageDown'].includes(event.key)) {
+      return
+    }
+    const cards=Array.from(target.querySelectorAll<HTMLElement>('.cover-card'))
+    const current=cards.indexOf(event.target as HTMLElement)
+    if (current<0 || cards.length<2) {
+      return
+    }
+    const step=cards[1].getBoundingClientRect().left-cards[0].getBoundingClientRect().left
+    if (step<=0) {
+      return
+    }
+    const style=getComputedStyle(target)
+    const width=target.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)
+    const index=current+(bounded.value?range.value.start:0)
+    const destination=posterDestination(event.key,index,total.value,width/step)
+    if (destination===undefined) {
+      return
+    }
+    event.preventDefault()
+    const request=++movement
+    if (destination===index) {
+      return
+    }
+    if (!bounded.value) {
+      cards[destination]?.focus()
+      return
+    }
+    const source=props.shelf.entries
+    const unit=stride.value
+    const left=target.scrollLeft
+    const first=range.value.start
+    if (!unit) {
+      return
+    }
+    const next=posterWindow(total.value,destination*unit,target.clientWidth,unit)
+    try {
+      await directoryRange(source,next.start,next.end)
+    } catch (error) {
+      if (error!=='cancelled') {
+        backgroundFailure('scan')
+      }
+      return
+    }
+    const valid=()=>request===movement && rail.value===target && target.isConnected && !page.playing &&
+      source===props.shelf.entries && unit===stride.value && !anchor.locating.value
+    if (!valid() || document.activeElement!==cards[current] || left!==target.scrollLeft || first!==range.value.start) {
+      return
+    }
+    const offset=restore(destination)
+    await nextTick()
+    if (!valid() || document.activeElement!==document.body && document.activeElement!==cards[current]) {
+      return
+    }
+    target.scrollLeft=offset
+    const selected=target.querySelectorAll<HTMLElement>('.cover-card')[destination-range.value.start]
+    selected?.focus({preventScroll:true})
+    measureRail(target)
+  }
+
   let observer:ResizeObserver|undefined
   onMounted(()=>{
     observer=new ResizeObserver(measure)
@@ -173,5 +238,5 @@ export function usePosterWindow(props:{shelf:Shelf}) {
       railWindows.delete(rail.value)
     }
   })
-  return {rail,bounded,entries,spacing,onScroll,total}
+  return {rail,bounded,entries,spacing,onScroll,onPageKey,total}
 }

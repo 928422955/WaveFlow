@@ -172,6 +172,9 @@ export async function handleFn(request,response,url,played,fixture) {
       return
     case '/Users/demo/Items/film':
       fixture.detailRequests++
+      if (fixture.detailBarrier) {
+        await fixture.detailBarrier
+      }
       if (fixture.holdDetails) {
         response.once('close',()=>{fixture.detailCancelled=true})
         return
@@ -180,9 +183,10 @@ export async function handleFn(request,response,url,played,fixture) {
         response.writeHead(503).end()
         return
       }
-      response.end(JSON.stringify({Id:'film',Type:'Movie',Chapters:server==='emby'?[{MarkerType:'IntroStart',StartPositionTicks:0},{MarkerType:'IntroEnd',StartPositionTicks:110000000}]:[],Overview:'潮汐退去后，一段被遗忘的航程重新浮现。',Genres:['剧情'],CommunityRating:8.7,RunTimeTicks:(fixture.filmDuration??30)*10000000,
+      response.end(JSON.stringify({Id:'film',Type:'Movie',Chapters:server==='emby'?[{MarkerType:'IntroStart',StartPositionTicks:0},{MarkerType:'IntroEnd',StartPositionTicks:110000000}]:[],Overview:fixture.filmSynopsis??'潮汐退去后，一段被遗忘的航程重新浮现。',Genres:['剧情'],CommunityRating:8.7,RunTimeTicks:(fixture.filmDuration??30)*10000000,
         UserData:fixture.movieProgress.get(server)??{PlaybackPositionTicks:fixture.remote,MediaSourceId:'stream-A',Played:false,LastPlayedDate:fixture.remoteDate??new Date().toISOString()},
-        MediaSources:[{Id:'stream-A',DisplayTitle:'Original'},{Id:'stream-B',DisplayTitle:'Director cut'}]}))
+        MediaSources:[{Id:'stream-A',DisplayTitle:'Original'},{Id:'stream-B',DisplayTitle:'Director cut'}]
+          .filter(item=>item.Id!==fixture.removedVersion)}))
       return
     case '/Users/demo/Views':
       fixture.rootReads=(fixture.rootReads??0)+1
@@ -190,6 +194,16 @@ export async function handleFn(request,response,url,played,fixture) {
       return
     case '/Users/demo/Items': {
       const params=url.searchParams
+      const folder=fixture.seasonFolders?.[params.get('ParentId')]
+      if (folder) {
+        folder.reads++
+        if (folder.failed) {
+          response.writeHead(503).end()
+          return
+        }
+        response.end(JSON.stringify({Items:folder.items,TotalRecordCount:folder.items.length}))
+        return
+      }
       const home=fixture.home?.[server??'fn']
       if (home && params.get('ParentId')==='library') {
         home.reads++
@@ -335,7 +349,12 @@ export async function handleFn(request,response,url,played,fixture) {
       if (season==='season3' && server) {
         episodes.push({number:1,name:'Tide'})
       }
-      response.end(JSON.stringify({Items:episodes.map(entry=>({Id:'ep'+entry.number,Type:'Episode',Name:entry.name,SeriesName:fixture.autoSeries,ParentIndexNumber:fixture.autoSeries?1:undefined,IndexNumber:entry.number,RunTimeTicks:(27+entry.number)*600000000,CommunityRating:7+entry.number/10,Overview:'Story '+entry.number}))}))
+      response.end(JSON.stringify({Items:episodes.map(entry=>({
+        Id:'ep'+entry.number,Type:'Episode',Name:entry.name,SeriesName:fixture.autoSeries,
+        ParentIndexNumber:fixture.autoSeries?1:undefined,IndexNumber:entry.number,
+        RunTimeTicks:(27+entry.number)*600000000,CommunityRating:7+entry.number/10,Overview:'Story '+entry.number,
+        ImageTags:fixture.episodeArt?{Primary:'still'+entry.number}:undefined
+      }))}))
       return
     }
     case '/Items/ep2/RemoteSearch/Subtitles/chi':
@@ -401,6 +420,7 @@ export async function handleFn(request,response,url,played,fixture) {
           playbackInfo.MediaSources.reverse()
         }
       }
+      playbackInfo.MediaSources=playbackInfo.MediaSources.filter(item=>item.Id!==fixture.removedVersion)
       response.end(JSON.stringify(playbackInfo))
       return
     case '/Videos/film/stream-A/Subtitles/9/0/Stream.srt':
@@ -450,7 +470,8 @@ export async function handleFn(request,response,url,played,fixture) {
           response.once('close',()=>link.active.set(path,link.active.get(path)-1))
         }
         const file=link?.files.get(url.pathname)??fixture.editionFiles?.[url.searchParams.get('MediaSourceId')]??fixture.silentVideo
-        serveVideo(request,response,file,link?.delay,undefined,fixture.truncated?4*1024*1024:Infinity)
+        const throttle=link && process.env.WAVEFLOW_LIMITED_QUALITY==='1'?()=>link.delay:link?.delay
+        serveVideo(request,response,file,throttle,undefined,fixture.truncated?4*1024*1024:Infinity)
         return
       }
       break

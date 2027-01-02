@@ -377,6 +377,9 @@
     <string name="align_line">对齐到当前画面</string>
     <string name="align_second">校准第二处</string>
     <string name="alignment">字幕校准</string>
+    <string name="caption_export">保存到下载</string>
+    <string name="caption_exported">已保存到下载/WaveFlow</string>
+    <string name="caption_export_failed">字幕保存失败</string>
     <string name="sync_failed">请选择相隔更远的两句</string>
     <string name="no_lines">没有可预览的字幕</string>
     <string name="frame_drops">丢帧</string>
@@ -464,6 +467,7 @@
     <string name="performance_network">数据供应不足</string>
     <string name="performance_decoder">解码掉帧</string>
     <string name="performance_output">画面输出掉帧</string>
+    <string name="performance_desync">音画偏差</string>
     <string name="replay_after_break">暂停 5 分钟后回看 5 秒</string>
     <string name="season_markers">本季片头片尾</string>
     <string name="mark_intro">片头到这里结束</string>
@@ -475,6 +479,7 @@
     <string name="copy_repair_confirm">下载完成后替换损坏的副本？</string>
     <string name="copy_repair_done">已开始下载</string>
     <string name="caption_missing_copy">已下载的字幕缺失</string>
+    <string name="caption_damaged_copy">已下载的字幕损坏</string>
     <string name="caption_repair">补全字幕</string>
     <string name="copy_damaged">下载文件已损坏</string>
     <string name="resolve_stream">解析片源</string>

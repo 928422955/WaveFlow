@@ -5,6 +5,14 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn estimate(
+    cues: &[Cue],
+    duration: f64,
+    read: impl FnMut(usize, usize) -> Option<Vec<i16>>,
+) -> Option<f64> {
+    analyze(cues, duration, read).and_then(Advice::fixed)
+}
+
 fn cue(start: f64, end: f64) -> Cue {
     Cue {
         start,

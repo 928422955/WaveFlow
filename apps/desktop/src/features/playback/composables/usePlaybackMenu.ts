@@ -1,6 +1,6 @@
 import { nextTick, watch } from 'vue'
 import type { PlaybackState } from './usePlaybackState'
-import type { Panel, PlaybackCallbacks } from '../model/session'
+import type { Panel, PicturePage, PlaybackCallbacks } from '../model/session'
 
 /** 管理快捷菜单、面板焦点和右键指令。 */
 export function usePlaybackMenu(model:PlaybackState,
@@ -8,8 +8,8 @@ export function usePlaybackMenu(model:PlaybackState,
   const {wake,submitControl,action,adjust,applySource,chooseSubtitle,seek}=callbacks
   const {
     runtime,t,panel,speedButton,pictureButton,quickMenu,menuOffset,chapters,queueFilter,revealCurrent,
-    contentsButton,online,playbackId,contextOpen,tab,styling,dialogue,editingDefaults,editingColors,
-    colorButton,colorBack,canSeek,bookmarks,isDragging,displayedSub,selectedAudio,changeSpeed,adjustments,
+    contentsButton,online,playbackId,contextOpen,tab,styling,dialogue,editingDefaults,picturePage,
+    canSeek,bookmarks,isDragging,displayedSub,selectedAudio,changeSpeed,adjustments,
     colors,adjustmentFailed,detailed,resetDiagnostics,contextOptions
   }=model
 
@@ -40,7 +40,7 @@ export function usePlaybackMenu(model:PlaybackState,
     dialogue.value=false
     styling.value=false
     editingDefaults.value=false
-    editingColors.value=false
+    picturePage.value=undefined
     tab.value='subtitle'
     panel.value=panel.value===name?undefined:name
     wake()
@@ -107,7 +107,7 @@ export function usePlaybackMenu(model:PlaybackState,
     const chapter=chapters.value[index]
     if (chapter) {
       closeContents()
-      void seek(chapter.time,chapter.title||t('chapter',{number:index+1}))
+      void seek(chapter.time,chapter.title||t('chapter',{number:index+1}),'point')
     }
   }
 
@@ -117,15 +117,15 @@ export function usePlaybackMenu(model:PlaybackState,
       return
     }
     closeContents()
-    void seek(time)
+    void seek(time,undefined,'point')
   }
 
-  /** 切换色彩子页时将键盘焦点交给返回按钮，退出时还给原入口。 */
-  async function showColors(open:boolean) {
-    editingColors.value=open
+  async function showPicturePage(page?:PicturePage) {
+    const previous=picturePage.value
+    picturePage.value=page
     await nextTick()
-    const target=open?colorBack.value:colorButton.value
-    target?.focus({preventScroll:true})
+    const selector=page?'.panel-head button':'[data-picture-page="'+previous+'"]'
+    quickMenu.value?.querySelector<HTMLButtonElement>(selector)?.focus({preventScroll:true})
   }
 
   /** 只还原色彩，不改动片源、画面比例或 HDR 偏好。 */
@@ -172,6 +172,6 @@ export function usePlaybackMenu(model:PlaybackState,
 
   return {
     alignQuickMenu,chooseSpeed,showPanel,setContext,selectContext,contextPanel,surfaceDown,closeContents,
-    jumpChapter,jumpBookmark,showColors,resetPicture
+    jumpChapter,jumpBookmark,showPicturePage,resetPicture
   }
 }

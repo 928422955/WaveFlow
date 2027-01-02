@@ -10,6 +10,7 @@ import { usePersonalShelf } from './usePersonalShelf'
 import { useSourceManagement } from './useSourceManagement'
 import { useSourceRefresh } from './useSourceRefresh'
 import { useLibraryNavigation } from './useLibraryNavigation'
+import { useServerFolders } from '@/features/library/composables/useServerFolders'
 
 /** 连接桌面会话与功能模块，仅向各页面暴露自己的引用和操作。 */
 export function createDesktop() {
@@ -32,7 +33,7 @@ export function createDesktop() {
   const {visibilityChanged,checkNow,cancelBackground,refreshInBackground,refreshSource,networkRestored}=useSourceRefresh(workspace,{directory,connectionIssue,browse})
   const {openSection,filterLibrary,changeSort,showDetail,playDetail,choose,playFirst,openShow,pickHit}=useLibraryNavigation(workspace,{cacheDirectory,openSaved,browse,selectSource,navigate})
   const {
-    sources,active,trail,rootTrail,singleLibrary,seasons,search,loading,failure,saved,shelf,section,detail,
+    sources,active,trail,rootTrail,singleLibrary,search,loading,failure,saved,shelf,section,detail,
     detailLoading,expired,movies,unified,layout,deferredSource,movieLoading,movieCards,needsLogin,
     disconnected,personal,unavailable,isCatalog,seasonPage,sortMode,posterSize,posterSizes,sectionName,
     heading,smart,scanning,canIndex,indexed,invalidateMovies,filtered,filmSet,filmOrder,films,filmCards,
@@ -44,6 +45,7 @@ export function createDesktop() {
     metadataProvider,metadataError,editTitle,saveCorrection,showMetadata,configureMetadata,preference,
     supportsRefresh,queue,invalidate,travel
   }=workspace
+  const folders=useServerFolders(workspace)
 
   /** 从统一首页重启时直接打开本机索引，选择具体来源后才请求对应目录。 */
   async function restore() {
@@ -153,11 +155,12 @@ export function createDesktop() {
   })
 
   return {
+    folders,
     shell:{editor,playing},
     library:{
       settingsOpen,menu,dragging,playing:workspace.foreground,starting,loading,failure,editor,active,needsLogin,showEditor,refreshSource,
       scanning,davProgress,cancelDav,scraping,scrapeProgress,pickFile,sources,unavailable,disconnected,retrying,
-      personal,unified,movieLoading,movies,cinema,movieCards,filtered,rootTrail,trail,seasons,smart,search,
+      personal,unified,movieLoading,movies,cinema,movieCards,filtered,rootTrail,trail,seasons:folders.choices,smart,search,
       singleLibrary,filmCards,updates,layout,showDetail,openShow,section,posterSize,detail,detailLoading,openSection,
       travel,playDetail,choose,playFirst,navigate,openSaved,updateShelf,editTitle,indexed,davScan,finder,shelf,
       pickHit,playList,refreshShelf

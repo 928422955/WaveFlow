@@ -245,7 +245,11 @@ class RecoveryTest {
                 val caption = runBlocking { subtitleBytes(app, captionUrl) }
                 assertEquals("srt", captionFormat(caption))
                 assertEquals(listOf("/caption.srt"), transferRequests())
-                assertEquals(setOf(checks.first().url), runBlocking { brokenSubtitles(app, checks) })
+                val available = mutableListOf<SubtitleMatch>()
+                assertEquals(setOf(checks.first().url), runBlocking {
+                    brokenSubtitles(app, checks) { available.add(it) }
+                })
+                assertEquals(listOf(checks[1]), available)
                 assertEquals(listOf("/caption.srt", "/damaged.ass", "/retry.ass", "/valid.ass"), transferRequests().sorted())
                 screen.runOnIdle { source.retry(source.downloads.single { it.id == task.id }) }
                 screen.waitUntil(15_000) { !source.running }

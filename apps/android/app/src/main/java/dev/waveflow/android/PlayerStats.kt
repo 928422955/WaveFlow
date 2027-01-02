@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -36,12 +37,26 @@ internal data class PlayerSample(
     val decoder: String, val fps: Double?, val decoderDrops: Int, val outputDrops: Int, val bitrate: Double?,
     val ahead: Double?, val bytes: Long?, val read: Double? = null,
     val firstFrameMs: Long? = null, val stalls: Int = 0, val rebufferMs: Long = 0,
-    val bottleneck: Int? = null,
-)
+    val bottleneck: Int? = null, val syncMs: Int? = null,
+) {
+    private val driftDirection get() = when {
+        syncMs == null -> 0
+        syncMs > 250 -> 1
+        syncMs < -250 -> -1
+        else -> 0
+    }
+
+    fun outputBehind(previous: PlayerSample?): Boolean =
+        previous != null && driftDirection > 0 && desyncedSince(previous) && outputDrops - previous.outputDrops >= 3
+
+    fun desyncedSince(previous: PlayerSample): Boolean =
+        driftDirection != 0 && driftDirection == previous.driftDirection
+}
 
 internal fun PlayerSample.diagnose(previous: PlayerSample?, buffering: Boolean): Int? = when {
     previous == null -> null
     bytes != null && (buffering || stalls > previous.stalls) && (ahead ?: 0.0) < 1.0 -> R.string.performance_network
+    desyncedSince(previous) -> R.string.performance_desync
     decoderDrops - previous.decoderDrops >= 3 -> R.string.performance_decoder
     outputDrops - previous.outputDrops >= 3 -> R.string.performance_output
     else -> null
@@ -89,7 +104,12 @@ internal fun PlayerStats(player: LocalPlayer, modifier: Modifier) {
             .heightIn(min = 40.dp).padding(horizontal = 12.dp, vertical = 9.dp)) {
             Text("${data.decoder}   ·   ${data.fps.metric()} fps", color = Color.White, fontSize = 12.sp)
             if (!folded) {
-                data.bottleneck?.let { Text(stringResource(it), color = Orange, fontSize = 11.sp) }
+                data.bottleneck?.let { label ->
+                    val offset = if (label == R.string.performance_desync && data.syncMs != null) {
+                        "  ${abs(data.syncMs.toLong())} ms"
+                    } else { "" }
+                    Text(stringResource(label) + offset, color = Orange, fontSize = 11.sp)
+                }
                 data.firstFrameMs?.let {
                     Text("${stringResource(R.string.first_frame_time)}  $it ms",
                         color = Color.LightGray, fontSize = 11.sp)

@@ -8,16 +8,18 @@ export function usePlaybackRecovery(model:PlaybackState,
   callbacks:Pick<PlaybackCallbacks,'start'>) {
   const {start}=callbacks
   const {
-    runtime,failure,playbackId,syncEnabled,version,seekClock,recoveryTimeline,timelineDuration,ready
+    runtime,failure,playbackId,syncEnabled,version,seekClock,recoveryTimeline,timelineDuration,ready,state
   }=model
 
   /** 网络流丢失时保留有效断点；切片、退出及手动操作均使旧定时器失效。 */
   function reconnect(revision:number) {
-    const point=runtime.recovery.point
+    const target=seekClock.value.target
+    const point=runtime.recovery.point??(target===undefined?undefined:{position:target,paused:!!state.value?.paused})
     if (!point || revision!==runtime.generation || runtime.closing || runtime.retryTimer!==undefined) {
       return
     }
     window.clearTimeout(runtime.timer)
+    runtime.recovery.point=point
     runtime.timer=undefined
     runtime.recoveryVersion=version.value??runtime.recoveryVersion
     if (!recoveryTimeline.value) {

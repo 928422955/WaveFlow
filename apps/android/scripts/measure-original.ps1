@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9._:-]+$')][string]$Serial,
-    [ValidateSet('probe','transport','short','long','switch')][string]$Mode = 'probe',
+    [ValidateSet('probe','transport','buffered','short','long','switch')][string]$Mode = 'probe',
+    [ValidateSet('saved','auto','direct','copy','cpu')][string]$Decoder = 'saved',
     [string]$AndroidRoot = 'E:\Android'
 )
 
@@ -11,7 +12,7 @@ $test = 'dev.waveflow.android.LiveOriginalTest'
 if ((& $bridge -s $Serial get-state) -ne 'device') { throw 'Device unavailable.' }
 
 function Invoke-Original([string]$Stage, [string]$Method) {
-    $result = & $bridge -s $Serial shell am instrument -w -r -e liveOriginal $Stage -e class "$test#$Method" $runner
+    $result = & $bridge -s $Serial shell am instrument -w -r -e decoder $Decoder -e liveOriginal $Stage -e class "$test#$Method" $runner
     $metrics = @($result | Where-Object { $_ -match '^INSTRUMENTATION_STATUS: playbackMetrics=' })
     $metrics | ForEach-Object { $_.Substring($_.IndexOf('=') + 1) }
     $expected = switch ($Stage) { 'short' { 3 } 'switch' { 11 } default { 1 } }

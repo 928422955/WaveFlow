@@ -39,6 +39,36 @@ internal class Folder(
 
 }
 
+internal fun preferredSeason(
+    children: List<LibraryEntry>, identity: String, hint: String?, videos: List<Video>, resume: List<HomeTitle>,
+): LibraryEntry {
+    val seasons = children.associateBy { downloadId(identity, it.key, "season") }
+    val ongoing = resume.firstOrNull { it.season in seasons }
+    var latest: Video? = null
+    var started: Video? = null
+    for (video in videos) {
+        if (video.played <= 0L || video.episode?.season !in seasons) {
+            continue
+        }
+        if (video.played > (latest?.played ?: 0L)) {
+            latest = video
+        }
+        if (video.position > 0 && !video.finished && video.played > (started?.played ?: 0L)) {
+            started = video
+        }
+    }
+    val recent = if (started != null && started.played >= (ongoing?.playedAt ?: 0L)) {
+        started.episode?.season
+    } else {
+        ongoing?.season
+    }
+    return seasons[recent] ?: children.firstOrNull { it.key == hint }
+        ?: seasons[latest?.episode?.season]
+        ?: children.asSequence().filter { it.position > 0 && !it.finished }.maxByOrNull { it.updated }
+        ?: children.firstOrNull { it.detail != "#00" && !it.finished }
+        ?: children.first()
+}
+
 /** 输入限同季目录；无集号、缺集或同号多条时不猜测下一集。 */
 internal fun List<LibraryEntry>.adjacentTo(entry: LibraryEntry): LibraryEntry? {
     val number = entry.detail.removePrefix("#").toIntOrNull() ?: return null

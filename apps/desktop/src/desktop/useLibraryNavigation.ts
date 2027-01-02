@@ -90,7 +90,7 @@ export function useLibraryNavigation(workspace:DesktopWorkspace,
   function playDetail(item:Card,mode?:'resume'|'restart') {
     intent.value=mode
     if (item.sourceId) {
-      const version=item.selectedVersion??movies.progress.value.get(fileKey(item.sourceId,item.key))?.version
+      const version=item.selectedVersion??item.saved?.version??movies.progress.value.get(fileKey(item.sourceId,item.key))?.version
       void openSaved({...selectionFor(item,item.sourceId,[]),version})
       return
     }

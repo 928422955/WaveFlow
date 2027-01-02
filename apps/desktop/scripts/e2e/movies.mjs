@@ -310,6 +310,7 @@ export async function discovery() {
   assert.doesNotMatch(await by('media-info').innerText(),/private/)
   await by('compare-versions').click()
   assert.equal(await by('version-card').count(),2)
+  assert.equal(await by('version-recommendation').count(),1)
   await by('version-card').nth(1).click()
   assert.equal(await by('detail-version').getAttribute('data-value'),'alternate')
   assert.equal(await by('player').count(),0)

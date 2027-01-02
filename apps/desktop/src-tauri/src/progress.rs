@@ -303,6 +303,34 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_clock::NetworkClock;
+
+    #[test]
+    fn network_clock_excludes_old_position_from_heartbeat_and_stop() {
+        let mut clock = NetworkClock::default();
+        let (mut tracker, mut receiver) = tracking();
+        let mut snap = Snapshot {
+            network: true,
+            loaded: true,
+            position: 48.0,
+            duration: 90.0,
+            ..Default::default()
+        };
+        clock.observe(&mut snap, Instant::now());
+        tracker.observe(&mut snap, false);
+        snap.position = 16.0;
+        clock.observe(&mut snap, Instant::now());
+        tracker.observe(&mut snap, true);
+        tracker.finish(&snap);
+        for kind in ["Start", "Stop"] {
+            let Job::Send(_, event, _) = receiver.try_recv().unwrap() else {
+                panic!("expected report");
+            };
+            assert_eq!(event.event, kind);
+            assert_eq!(event.position, 48.0);
+        }
+        assert!(receiver.try_recv().is_err());
+    }
 
     /// 不连接任何服务器，只捕获队列中代表实际请求的事件。
     fn tracking() -> (Tracker, mpsc::Receiver<Job>) {

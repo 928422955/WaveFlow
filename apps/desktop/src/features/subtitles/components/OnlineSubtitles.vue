@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
-import { subtitleDirectory } from '@/features/settings/model/settings'
+import { backgroundFailure, subtitleDirectory } from '@/features/settings/model/settings'
+import { learnChoice, seasonRank } from '../model/seasonPreference'
 import { ArrowLeft, Eye, LoaderCircle, Search, X } from 'lucide-vue-next'
 import SubtitleTranscript from './SubtitleTranscript.vue'
 import SubtitleFormatMenu from './SubtitleFormatMenu.vue'
@@ -11,17 +12,17 @@ import { reviewed, reviewScope, rateSubtitle } from '../model/subtitleReviews'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
 import { languageName, subtitleFormat, type CachedSubtitle, type Details, type Selection } from '@/shared/media/domain'
 
-import { aggregateSubtitles, episodeTags, matchesEpisode, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, subtitleTerm, type SubtitleProfile, type SubtitleHit as Candidate } from '../model/subtitleSearch'
+import { aggregateSubtitles, episodeTags, matchesEpisode, matchesSubtitleLanguage, searchLanguage, serverLanguage, subtitleIdentity, subtitleDisplay, subtitleGroup, subtitleLanguages, subtitleTerm, xunleiQuery, type SubtitleProfile, type SubtitleHit as Candidate } from '../model/subtitleSearch'
 
 interface SubtitleFile { index:number; name:string }
 const props=defineProps<{generation:number,item:Selection,preferred:string,duration:number,position:number,profile:SubtitleProfile}>()
 const emit=defineEmits<{back:[],close:[],applied:[choice:CachedSubtitle,track:number]}>()
 const {t,locale}=useI18n()
 const identity=subtitleIdentity(props.item)
-let initialQuery=identity.query
+const directory=subtitleDirectory(localStorage)
+let initialQuery=directory?identity.query:xunleiQuery(props.item,identity)
 const episode=ref(identity.episode)
 const query=ref(initialQuery)
-const directory=subtitleDirectory(localStorage)
 const results=ref<Candidate[]>([])
 const domesticHits=ref<Candidate[]>([])
 const files=ref<SubtitleFile[]>([])
@@ -38,18 +39,24 @@ let revision=0
 const notice=ref('')
 const applyError=ref('')
 const language=ref(searchLanguage(props.preferred,locale.value))
+const remoteLanguage=ref(language.value)
+const localFilters=['bilingual','untagged']
 const format=ref('all')
 const remote=ref<Candidate[]>([])
 const fetchingRemote=ref(false)
 const requestedEpisode=computed(()=>episodeTags(lastQuery.value)[0]??episode.value)
 const scope=ref('')
-const aggregate=computed(()=>aggregateSubtitles(reviewed([...remote.value,...domesticHits.value,...results.value],scope.value),props.duration,requestedEpisode.value,props.profile))
+const preference=computed(()=>lastQuery.value===initialQuery.trim()?seasonRank(localStorage,props.item,props.duration):undefined)
+const aggregate=computed(()=>aggregateSubtitles(reviewed([...remote.value,...domesticHits.value,...results.value],scope.value),props.duration,requestedEpisode.value,props.profile,preference.value))
 const names=computed(()=>new Intl.DisplayNames([locale.value],{type:'language'}))
 const languages=computed(()=>{
-  const codes=new Set(['zh','zh-Hant','en','ja','ko',...aggregate.value.flatMap(item=>item.codes)])
-  return [...Array.from(codes,value=>({value,label:displayLanguage(value)})),{value:'all',label:t('all')}]
+  const groups=selected.value?files.value.map(file=>subtitleLanguages('',file.name)):aggregate.value.map(item=>item.codes)
+  const codes=new Set(['zh','zh-Hant','en','ja','ko',...groups.flat()])
+  const options=Array.from(codes,value=>({value,label:displayLanguage(value)}))
+  const filters=localFilters.filter(value=>language.value===value || groups.some(tags=>matchesSubtitleLanguage(tags,value)))
+  return [...options,...filters.map(value=>({value,label:t('subFilter.'+value)})),{value:'all',label:t('all')}]
 })
-const languageResults=computed(()=>aggregate.value.filter(item=>language.value==='all'||item.codes.includes(language.value)))
+const languageResults=computed(()=>aggregate.value.filter(item=>matchesSubtitleLanguage(item.codes,language.value)))
 const visibleResults=computed(()=>format.value==='all'?languageResults.value:
   languageResults.value.filter(item=>subtitleFormat(item.name)===format.value))
 const displayedResults=computed(()=>visibleResults.value.slice(0,limit.value).map(item=>({...item,...subtitleDisplay(item)})))
@@ -58,7 +65,8 @@ const visibleFiles=computed(()=>files.value.filter(file=>{
     return false
   }
   const codes=subtitleLanguages('',file.name)
-  return matchesEpisode(file.name,requestedEpisode.value) && (!codes.length || language.value==='all' || codes.includes(language.value))
+  const unspecified=!codes.length && !localFilters.includes(language.value)
+  return matchesEpisode(file.name,requestedEpisode.value) && (unspecified || matchesSubtitleLanguage(codes,language.value))
 }))
 const busy=computed(()=>searching.value || fetchingRemote.value)
 const domestic=useXunleiSearch(props.generation,publishDomestic)
@@ -76,7 +84,7 @@ function displayLanguage(value:string) {
 /** 只为当前片名查询服务器；手输其他关键词时不混入当前影片的命中。 */
 async function searchRemote(current:number) {
   const request=++remoteRevision
-  const code=serverLanguage(language.value)
+  const code=serverLanguage(remoteLanguage.value)
   fetchingRemote.value=false
   if (!code || directory || !props.item.key.startsWith('video:') || lastQuery.value!==initialQuery.trim()) {
     return
@@ -169,7 +177,8 @@ async function search() {
   domesticHits.value=[]
   remote.value=[]
   void searchRemote(current)
-  const title=subtitleTerm(term)
+  const keyword=subtitleTerm(term)
+  const title=term===initialQuery && !episode.value?subtitleTerm(identity.query):keyword
   if (directory) {
     try {
       const entries=await invoke<{name:string,path:string}[]>('local_subtitles',{directory,query:title,episode:requestedEpisode.value})
@@ -190,7 +199,7 @@ async function search() {
     }
     return
   }
-  const inspection=domestic.search(title,requestedEpisode.value)
+  const inspection=domestic.search(keyword,requestedEpisode.value)
   const primary=searchOpen(title,current)
   const extra=invoke<boolean>('subtitle_available').then(async configured=>{
     if (!configured || current!==revision) {
@@ -294,6 +303,13 @@ async function choose(entry:Candidate,file?:SubtitleFile,previewOnly=false) {
     if (current!==revision) {
       return
     }
+    if (lastQuery.value===initialQuery.trim()) {
+      try {
+        learnChoice(localStorage,props.item,{...entry,name:choice.name},props.duration,props.profile)
+      } catch {
+        backgroundFailure('subtitles')
+      }
+    }
     emit('applied',{...choice,id},track)
     emit('close')
   } catch (error) {
@@ -388,8 +404,13 @@ watch([format,language],()=>{
   applyError.value=''
   limit.value=24
 })
-watch(language,(current,previous)=>{
-  if (current!=='all' && serverLanguage(current)!==serverLanguage(previous)) {
+watch(language,current=>{
+  if (!serverLanguage(current)) {
+    return
+  }
+  const previous=remoteLanguage.value
+  remoteLanguage.value=current
+  if (serverLanguage(current)!==serverLanguage(previous)) {
     remote.value=[]
     void searchRemote(revision)
   }
@@ -398,7 +419,7 @@ watch(language,(current,previous)=>{
 
 <template>
     <section ref="page" class="search-page" data-testid="online-panel" :aria-busy="busy">
-      <SubtitleTranscript v-if="preview" :candidate="preview.choice" :position="position" :language="language" :delay="0"
+      <SubtitleTranscript v-if="preview" :candidate="preview.choice" :position="position" :language="localFilters.includes(language)?remoteLanguage:language" :delay="0"
         :request="preview.entry.provider==='xunlei'?domestic.request.value:undefined" @resolved="previewResolved"
         :generation="generation" :busy="applying" :can-rate="!!scope && !preview.file" :vote="preview.entry.vote"
         @rate="vote" @apply="choose(preview.entry,preview.file)" @back="back" @close="emit('close')"/>

@@ -10,11 +10,14 @@ use tauri::State;
 use tempfile::NamedTempFile;
 use waveflow_core::subtitles::{Shift, retime, transcript};
 
+pub(crate) mod memory;
+
 pub(super) struct Calibration {
     active: i32,
     file: NamedTempFile,
     steps: Vec<Shift>,
     original: Option<Identity>,
+    saved_key: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -57,15 +60,6 @@ pub(super) enum Edit {
 }
 
 impl Session {
-    /// 自动切档前再次验证校准对应的文件，临时服务端轨道和已替换的文件不自动重开。
-    pub(super) fn timelines_recoverable(&self) -> bool {
-        self.calibrations.iter().all(|(track, current)| {
-            matches!(current.original, Some(Identity::File(..)))
-                && current.original == self.subtitle_identity(*track)
-                && current.file.path().is_file()
-        })
-    }
-
     /// 仅在同一剪辑切档时转交临时文件；旧内核的轨号不能复用。
     pub(super) fn take_timelines(&mut self) -> Vec<Calibration> {
         let mut pending = std::mem::take(&mut self.pending_timelines);
@@ -220,6 +214,10 @@ impl Session {
                 file,
                 steps,
                 original,
+                saved_key: self
+                    .calibrations
+                    .get(&track)
+                    .and_then(|item| item.saved_key.clone()),
             })
         } else {
             player.control(Control::Subtitle(track))?;
@@ -281,7 +279,18 @@ pub(super) async fn subtitle_calibrate(
         }
         let choice = session.subtitle_choice.begin(false)?;
         if steps.is_empty() {
+            let saved = session
+                .calibrations
+                .get(&track)
+                .and_then(|item| item.saved_key.clone());
             session.install_timeline(track, steps, None)?;
+            if let Some(key) = saved {
+                state
+                    .timelines
+                    .lock()
+                    .map_err(|_| "storage")?
+                    .update(&key, &[])?;
+            }
             return Ok(false);
         }
         (source, steps, choice)
@@ -322,11 +331,12 @@ mod tests {
                 file: copy,
                 steps: Vec::new(),
                 original: file_identity(source.path()),
+                saved_key: None,
             },
         );
-        assert!(session.timelines_recoverable());
+        assert!(session.calibrations[&3].original == session.subtitle_identity(3));
         std::fs::write(source.path(), b"replacement").unwrap();
-        assert!(!session.timelines_recoverable());
+        assert!(session.calibrations[&3].original != session.subtitle_identity(3));
         session.pending_timelines = session.take_timelines();
         assert_eq!(session.pending_timelines.len(), 1);
         session.restore_timeline(3, "same.srt", "", false);

@@ -6,6 +6,7 @@ import { toRefs } from 'vue'
 import type { Shelf } from '../model/cinema'
 import { usePosterWindow } from '../composables/usePosterWindow'
 import PosterCard from './PosterCard.vue'
+import ServerFolderCard from './ServerFolderCard.vue'
 
 const ui=useCinema()
 const {
@@ -36,8 +37,8 @@ const {bounded,entries,spacing,onScroll,total}=windowed
         <span class="cover"><component :is="link.icon"/></span><span class="caption">{{t(link.label)}}</span>
       </button>
     </div>
-    <div v-else :ref="windowed.rail" class="covers" :style="spacing" :data-rail="shelf.label" :aria-label="t(shelf.label.startsWith('genre:')?'genres':shelf.label)" :class="[shelf.shape,{rail:library}]" @scroll.passive="onScroll">
-      <PosterCard v-for="item in entries"
+    <div v-else :ref="windowed.rail" class="covers" :style="spacing" :data-rail="shelf.label" :aria-label="t(shelf.label.startsWith('genre:')?'genres':shelf.label)" :class="[shelf.shape,{rail:library}]" @scroll.passive="onScroll" @keydown="windowed.onPageKey">
+      <component :is="shelf.label==='folders'?ServerFolderCard:PosterCard" v-for="item in entries"
         :key="JSON.stringify([sourceId(item),item.key,item.saved?.version])" :item="item"
         :label="shelf.label" :shape="shelf.shape" :current="episode?.key===item.key"/>
       <button v-if="!bounded && visibleCount(shelf.label)<total" class="load-more" @click="reveal(shelf.label,total)">{{t('more')}}</button>

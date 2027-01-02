@@ -13,6 +13,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.waveflow_mobile.PlaybackChapter
 import uniffi.waveflow_mobile.StreamQuality
 
 class PlaybackBatchTest {
@@ -31,6 +32,21 @@ class PlaybackBatchTest {
             "[Events]\nDialogue: 0,0:00:08.25,0:00:09.55,Default,,0,0,0,,{\\i1}\\N",
         )
         invalid.forEach { assertNull(captionFormat(it.toByteArray())) }
+        assertTrue(brokenSubtitlePrefix("\uFFFD\uFFFD[\u0000S\u0000c\u0000r\u0000i\u0000p\u0000".toByteArray()))
+        assertTrue(brokenSubtitlePrefix("<!doctype html><html>".toByteArray()))
+        assertFalse(brokenSubtitlePrefix("[Script Info]\nTitle: Example".toByteArray()))
+        val saved = File.createTempFile("verified", ".ass", context.cacheDir)
+        try {
+            val captions = LocalCaptions(context)
+            saved.writeText(invalid.last())
+            assertTrue(captions.invalid(saved))
+            saved.writeText("[Events]\nDialogue: 0,0:00:08.25,0:00:09.55,Default,,0,0,0,,Hello")
+            assertFalse(captions.invalid(saved))
+            assertTrue(CopyCheck(invalidCaptions = true).needsAttention)
+            assertFalse(CopyCheck(tracks = 1).needsAttention)
+        } finally {
+            saved.delete()
+        }
         val mixed = invalid.first() + "\n\n00:01.100 --> 00:02.500 align:center\nOK"
         assertEquals(listOf(CaptionLine(1.1, "OK")), captionLines(mixed))
         assertEquals("srt", captionFormat(normalized("00:01.100 --> 00:02.000\n你好".toByteArray(charset("GB18030")))))
@@ -69,6 +85,7 @@ class PlaybackBatchTest {
         assertNull(suggest(10000.0))
         assertEquals(profiles.last(), suggest(2000000.0))
         assertEquals(profiles[1], suggest(2000000.0, drops = 6))
+        assertEquals(profiles[1], suggestedStream(profiles, 2000000.0, 1.0, "mediacodec", 0, 0, outputBehind = true))
         assertEquals(profiles[1], suggest(2000000.0, 2.0))
         assertEquals(profiles.first(), suggest(2000000.0, 2.0, 1))
     }
@@ -118,6 +135,9 @@ class PlaybackBatchTest {
         assertTrue(watch.mark(560, 600, true))
         assertFalse(watch.mark(580, 600, false))
         val chapter = ChapterSkip(10, 70, false)
+        val embedded = listOf(PlaybackChapter(10, "Intro_Start"), PlaybackChapter(70, "Main"),
+            PlaybackChapter(610, "End-Credits"), PlaybackChapter(668, "Post Credits"))
+        assertEquals(listOf(chapter, ChapterSkip(610, 668, true)), chapterSkips(embedded, 720))
         val next = WatchPreferences(history, "season")
         assertEquals(listOf(chapter, ChapterSkip(680, 720, true)), next.skips(listOf(chapter), 720))
         assertTrue(WatchPreferences(history, "other").skips(emptyList(), 720).isEmpty())
@@ -136,6 +156,15 @@ class PlaybackBatchTest {
         assertEquals(ReadBudget(4, 12, 2), plan(501, true))
         assertNull(meter.bytesPerSecond(12_501))
         assertEquals(ReadBudget(12, 35, 2), plan(12_501))
+        fun live(bits: Double, low: Boolean = false) =
+            pressure.budget(12_502, 100_000_000, 100, 2.0, low, 64, throughput = 4_000_000.0, videoBitsPerSecond = bits)
+        assertEquals(ReadBudget(12, 12, 2), live(Double.NaN))
+        assertEquals(ReadBudget(24, 64, 2), live(32_000_000.0))
+        assertEquals(ReadBudget(4, 12, 2), live(32_000_000.0, low = true))
+        assertTrue(unconfirmedEnd(598, 40, 600, interrupted = false, playing = true))
+        assertTrue(unconfirmedEnd(599, 598, 600, interrupted = true, playing = false))
+        assertFalse(unconfirmedEnd(598, 597, 600, interrupted = false, playing = true))
+        assertFalse(unconfirmedEnd(598, 40, 600, interrupted = false, playing = false))
     }
 
     @Test
@@ -146,6 +175,17 @@ class PlaybackBatchTest {
         assertEquals(R.string.performance_decoder, first.copy(decoderDrops = 7).diagnose(first, false))
         assertEquals(R.string.performance_output, first.copy(outputDrops = 14).diagnose(first, false))
         assertNull(first.copy(bytes = null).diagnose(first, true))
+        val late = first.copy(syncMs = 900)
+        assertNull(late.diagnose(first, false))
+        assertNull(late.copy(syncMs = -500).diagnose(late, false))
+        assertNull(late.copy(syncMs = 250).diagnose(late, false))
+        assertEquals(R.string.performance_desync, late.copy(outputDrops = 25).diagnose(late, false))
+        assertFalse(late.copy(outputDrops = 25).outputBehind(first))
+        assertFalse(late.outputBehind(late))
+        assertFalse(late.copy(syncMs = -900, outputDrops = 25).outputBehind(late.copy(syncMs = -800)))
+        assertTrue(late.copy(outputDrops = 13).outputBehind(late))
+        assertEquals(R.string.performance_network, late.diagnose(late, true))
+        assertTrue(playbackReport(late, emptyList()).contains("avSyncMs=900"))
     }
 
     @Test

@@ -378,7 +378,18 @@ class FnDownloadTest {
                 assertArrayEquals(bytes, file.readBytes())
                 assertTrue(library.inspect(copy).issue == null)
                 assertEquals(1, subtitleRequests.get())
-                assertTrue(library.captions.files(copy.uri).single().delete())
+                val original = library.captions.files(copy.uri).single()
+                val empty = File(original.parentFile, "9.online.ass")
+                assertTrue(empty.createNewFile())
+                try {
+                    assertEquals(listOf(original), library.captions.files(copy.uri))
+                    val check = library.inspect(copy, verifyCaptions = true)
+                    assertTrue(check.invalidCaptions && !check.missingCaptions)
+                    assertEquals(1, check.tracks)
+                } finally {
+                    empty.delete()
+                }
+                assertTrue(original.delete())
                 assertTrue(library.inspect(copy).missingCaptions)
                 screen.runOnIdle { source.fetchCaptions(copy) }
                 screen.waitUntil(8_000) { !source.fetchingCaptions }

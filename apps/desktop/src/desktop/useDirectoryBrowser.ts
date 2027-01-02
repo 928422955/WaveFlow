@@ -3,6 +3,7 @@ import { computed, provide, shallowReactive } from 'vue'
 import { directoryReads, reconcileDirectory } from '@/features/library/model/directoryRefresh'
 import { bindDirectory,takeProgress,type DirectoryPage } from '@/features/library/model/directoryPages'
 import { rememberProgress } from '@/shared/media/progress'
+import { seasonEntry } from '@/features/library/model/seasonFolders'
 import { isMediaServer, isSpecialSeason, episodeOrder, type Source, type Item } from '@/shared/media/domain'
 import type { DesktopWorkspace } from './useDesktopWorkspace'
 
@@ -273,7 +274,7 @@ export function useDirectoryBrowser(workspace:DesktopWorkspace,choose:(item:Item
     if (!path.length) {
       singleLibrary.value=false
     }
-    if (!path.at(-1)?.key.startsWith('season:')) {
+    if (!seasonEntry(path)) {
       seasons.value=[]
     }
     const key=path.at(-1)?.key??''

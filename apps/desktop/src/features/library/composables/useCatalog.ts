@@ -11,7 +11,9 @@ import { episodeOrder, isMediaServer, requestGate, selectionFor, type Item, type
 import { fileKey } from '../model/movieGroups'
 import { moviePosters, useMovieLibrary } from './useMovieLibrary'
 import { mergeShelf } from '@/shared/media/progress'
+import { episodeMask, hideSpoilers } from '@/shared/media/spoilers'
 import { useDirectorySelection } from './useDirectoryPages'
+import { matchedEpisodes, seasonEntry } from '../model/seasonFolders'
 
 /** 片库数据、筛选与展示偏好由同一会话持有，切换路由不重建跨源索引。 */
 export function useCatalog() {
@@ -58,11 +60,18 @@ export function useCatalog() {
   const personal=computed(()=>['favorites','continueWatching','recentlyFinished'].includes(section.value))
   const unavailable=computed(()=>(needsLogin.value || disconnected.value) && !personal.value && !unified.value && !detail.value && !items.value.length)
   const isCatalog=computed(()=>isMediaServer(active.value?.kind) && !!trail.value.length || smart.value)
-  const seasonPage=computed(()=>!unified.value && !!trail.value.at(-1)?.key.startsWith('season:'))
+  const seasonPage=computed(()=>!unified.value && !!seasonEntry(trail.value))
   const sectionName=computed(()=>unified.value?'unified':section.value.startsWith('genre:')?'genres':section.value||'home')
   const heading=computed(()=>{
     if (detail.value) {
-      return detail.value.name
+      const item=detail.value
+      if (hideSpoilers.value) {
+        const source=item.sourceId??item.saved?.id??active.value?.id
+        const record=source?movies.progress.value.get(fileKey(source,item.key)):undefined
+        const parent=seasonPage.value && !item.saved && !item.sourceId?trail.value.at(-2):undefined
+        return episodeMask(item,record,{parent})?.name??item.name
+      }
+      return item.name
     }
     if (seasonPage.value) {
       return trail.value.at(-2)?.name
@@ -117,8 +126,9 @@ export function useCatalog() {
     if (selected.value) {
       return selected.value
     }
-    if ((smart.value && trail.value.length) || trail.value.at(-1)?.key.startsWith('season:')) {
-      return episodeOrder(items.value.filter(item=>item.name.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())))
+    if ((smart.value && trail.value.length) || seasonEntry(trail.value)) {
+      const entries=items.value.filter(item=>item.name.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase()))
+      return trail.value.at(-1)?.matchedSeason?matchedEpisodes(entries):episodeOrder(entries)
     }
     return directoryTitles(items.value,search.value,sortMode.value)
   })

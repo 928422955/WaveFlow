@@ -19,7 +19,11 @@ import uniffi.waveflow_mobile.Original
 
 internal data class PendingWatch(val uri: Uri, val revision: Long, val watch: LocalWatch?)
 internal data class CopyKey(val id: String, val item: String, val version: String)
-internal data class CopyCheck(val issue: Int? = null, val tracks: Int = 0, val missingCaptions: Boolean = false)
+internal data class CopyCheck(
+    val issue: Int? = null, val tracks: Int = 0, val missingCaptions: Boolean = false, val invalidCaptions: Boolean = false,
+) {
+    val needsAttention get() = issue != null || missingCaptions || invalidCaptions
+}
 
 internal data class EpisodeState(
     val entry: LibraryEntry,
@@ -174,7 +178,7 @@ internal class VideoLibrary(context: Context) {
         actual > 0 && history.getLong("length:$key", actual) == actual
 
     /** 仅在后台核对私有副本能否打开及长度是否一致，不解码视频或探测网络。 */
-    fun inspect(video: Video): CopyCheck {
+    fun inspect(video: Video, verifyCaptions: Boolean = false): CopyCheck {
         val unavailable = CopyCheck(R.string.copy_unavailable)
         if (!video.downloaded || video.uri.scheme != "file") {
             return unavailable
@@ -195,8 +199,10 @@ internal class VideoLibrary(context: Context) {
             if (!validSample(video.uri.toString(), file)) {
                 return CopyCheck(R.string.copy_damaged)
             }
-            val files = captions.files(video.uri)
-            CopyCheck(tracks = files.size, missingCaptions = captions.missing(file.name, files))
+            val files = if (verifyCaptions) { captions.inspectionFiles(video.uri) } else { captions.files(video.uri) }
+            val damaged = if (verifyCaptions) { files.count(captions::invalid) } else { 0 }
+            CopyCheck(tracks = files.size - damaged, missingCaptions = captions.missing(file.name, files),
+                invalidCaptions = damaged > 0)
         } catch (_: IOException) {
             unavailable
         } catch (_: SecurityException) {

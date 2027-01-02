@@ -1,3 +1,16 @@
+export function posterDestination(key:string,current:number,total:number,columns:number) {
+  if (current<0 || current>=total) {
+    return
+  }
+  const step=Math.max(1,Math.floor(columns))
+  switch (key) {
+    case 'Home': return 0
+    case 'End': return total-1
+    case 'PageUp': return Math.max(0,current-step)
+    case 'PageDown': return Math.min(total-1,current+step)
+  }
+}
+
 /** 横排只铺设一段滚动区域；靠近边缘再平移，避免每滚一格都打断平滑滚动。 */
 export function posterTrack(total:number,range:{start:number,end:number},previous:number) {
   const size=Math.max(128,range.end-range.start+64)

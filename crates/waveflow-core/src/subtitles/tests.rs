@@ -13,6 +13,12 @@ fn xunlei_scope() {
     assert_eq!(hit.language, "简体&英语");
     assert!(hit.id < (1 << 53));
     assert_eq!(hit.id, xunlei_candidate(&entry, None).unwrap().id);
+    let mut uppercase = entry.clone();
+    uppercase["ext"] = json!("ASS");
+    uppercase["name"] = json!("[zmk.pw]Coast.2026.ASS");
+    assert_eq!(xunlei_candidate(&uppercase, None).unwrap().id, hit.id);
+    uppercase["ext"] = json!("SRT");
+    assert!(xunlei_candidate(&uppercase, None).is_none());
     let mut sparse = entry.clone();
     sparse["languages"] = Value::Null;
     sparse["duration"] = json!(0);

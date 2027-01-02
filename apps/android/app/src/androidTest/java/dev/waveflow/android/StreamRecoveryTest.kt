@@ -387,7 +387,12 @@ class StreamRecoveryTest {
                     screen.activity.setContent { SeekPreview(player, controls, Modifier) }
                 }
                 screen.waitUntil(10000) { screen.onNodeWithContentDescription(app.getString(R.string.seek_frame)).isDisplayed() }
-                screen.runOnIdle { controls.finish(player, false) }
+                screen.runOnIdle {
+                    controls.finish(player, false)
+                    controls.previewAt(player, player.displaySeconds)
+                    controls.finish(player, true)
+                    assertTrue(!controls.scrubbing && controls.preview == null)
+                }
                 assertTrue(player.seconds == 0 && !stream.interrupted)
                 assertTrue(budget.get() in 1..(6L * 1024 * 1024))
                 assertTrue(stream.onRead(0, 4096, ByteArray(4096)) == 4096)

@@ -3,7 +3,7 @@ import { readPosition, resumeDetails } from '@/shared/media/history'
 import { bufferLimit } from '@/features/settings/model/settings'
 import { StreamRecovery } from '../model/recovery'
 import { restoreAudio } from '../model/preferences'
-import { qualityName, qualityRate, type Quality } from '../model/autoQuality'
+import { qualityName, qualityRate, type Quality } from '../model/quality'
 import { customIntro } from '../model/segments'
 import { MonitorPlay } from 'lucide-vue-next'
 import { checkpoint, playbackKey, resolveTrack, secondaryTrack, savedSubtitle } from '@/shared/media/domain'
@@ -16,17 +16,17 @@ import { mergeSnapshot } from '../model/snapshot'
 
 /** 启动媒体并串行轮询，忽略已关闭或被替换的会话。 */
 export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof usePlaybackCommands>,
-  callbacks:Pick<PlaybackCallbacks,'wake'|'monitorQuality'|'remember'|'resize'|'submitControl'|'action'|'adjust'|'restoreOnline'|'discover'|'reconnect'|'seek'|'fullscreen'>) {
-  const {wake,monitorQuality,remember,resize,submitControl,action,adjust,restoreOnline,discover,reconnect,
+  callbacks:Pick<PlaybackCallbacks,'wake'|'remember'|'resize'|'submitControl'|'action'|'adjust'|'restoreOnline'|'discover'|'reconnect'|'seek'|'fullscreen'>) {
+  const {wake,remember,resize,submitControl,action,adjust,restoreOnline,discover,reconnect,
     seek,fullscreen}=callbacks
   const {
     runtime,props,t,te,state,publish,resetSnapshot,failure,panel,chapters,notice,undoIntro,matching,
     matchStatus,localIntro,mountedSubs,externalSubs,serverSubs,checkingSource,applying,sourceError,playbackId,
     syncEnabled,syncBlocked,menuOpen,contextOpen,loopStart,loopEnd,capturing,captureNotice,versions,version,
-    mediaFps,resumeAt,scrubbing,subPreset,seekClock,recoveryTimeline,currentPosition,ready,resetDrag,audio,
+    mediaFps,resumeAt,scrubbing,subPreset,seekClock,recoveryTimeline,switching,timelineDuration,currentPosition,ready,resetDrag,audio,
     selectedSub,selectedAudio,resetScope,profileKey,preferredAudio,preferredSub,hasFileAudio,preferredSpeed,
     aspect,sdr,sdrTransfer,adjustments,adjustmentFailed,diagnosticsDue,
-    resetDiagnostics,diagnosticRows,automaticQuality,renditions,rendition,qualityStatus,advance,resetAdvance,
+    resetDiagnostics,diagnosticRows,renditions,rendition,qualityStatus,advance,resetAdvance,
     progressKey,immersive,detached
   }=model
   let disc=false
@@ -56,12 +56,15 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
       const controlSerial=commands.capture()
       const waiting=seekClock.value.target!==undefined
       const canReport=syncEnabled.value && !syncBlocked.value && ready.value && !resumeAt.value && !waiting && scrubbing.value===undefined
-      const qualityDue=ready.value && automaticQuality.value && !panel.value && performance.now()>=runtime.nextQualitySample
-      const details=(panel.value==='stats' && diagnosticsDue()) || qualityDue
+      const details=panel.value==='stats' && diagnosticsDue()
       const targetReady=ready.value && !resumeAt.value && !waiting?playbackId.value:undefined
       const reply=await playbackRequest('snapshot',{opening:!ready.value,details,targetReady,displayInfo:details && panel.value==='stats',syncGeneration:canReport?playbackId.value:undefined,seeked:canReport && runtime.reportSeek,baseRevision:state.value?.revision})
       const snap=mergeSnapshot(state.value,reply)
       if (revision!==runtime.generation || runtime.closing) {
+        return
+      }
+      if (serial!==seekClock.value.serial) {
+        runtime.timer=window.setTimeout(()=>poll(revision),50)
         return
       }
       commands.reconcile(controlSerial,snap,state.value)
@@ -69,23 +72,27 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         startupDeadline=0
       }
       if (snap.staleOpening) {
-        const carry=ready.value?{position:currentPosition.value,paused:!!state.value?.paused}:runtime.switching
+        const carry=ready.value?{position:currentPosition.value,paused:!!state.value?.paused}:switching.value
         void start(version.value,carry)
         return
       }
-      if (!rendition.value && (ready.value || recoveryTimeline.value && snap.failed) && !resumeAt.value && (!waiting || snap.failed) &&
-        scrubbing.value===undefined && runtime.recovery.observe(snap,performance.now())) {
+      const observedAt=performance.now()
+      const interrupted=snap.network && snap.ended && snap.position+3<snap.duration
+      const accepted=!snap.failed && !interrupted && seekClock.value.accept(serial,snap,observedAt)
+      const lostSeek=waiting && snap.network && !accepted && (snap.failed || interrupted || seekClock.value.needsRecovery(observedAt))
+      if (!rendition.value && (lostSeek || !waiting && (ready.value || recoveryTimeline.value && snap.failed) && !resumeAt.value &&
+        scrubbing.value===undefined && runtime.recovery.observe(snap,observedAt))) {
         reconnect(revision)
         return
       }
-      if (snap.failed) {
+      if (snap.failed || lostSeek || interrupted) {
         if (retryMain && !ready.value) {
           retryMain=false
           void start('')
           return
         }
         if (rendition.value) {
-          const carry=runtime.switching??{position:currentPosition.value,paused:!!state.value?.paused,qualityId:'direct',subHidden:!state.value?.subEnabled}
+          const carry=switching.value??{position:currentPosition.value,paused:!!state.value?.paused,qualityId:'direct',subHidden:!state.value?.subEnabled}
           void start(version.value,carry)
           qualityStatus.value='unavailable'
           return
@@ -93,7 +100,7 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         failure.value='error.playback'
         return
       }
-      if (!seekClock.value.accept(serial,snap,performance.now())) {
+      if (!accepted) {
         runtime.timer=window.setTimeout(()=>poll(revision),50)
         return
       }
@@ -103,15 +110,10 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
       if (waiting) {
         runtime.reportSeek=true
         if (!rendition.value && !snap.ended && scrubbing.value===undefined) {
-          runtime.recovery.observe(snap,performance.now())
+          runtime.recovery.observe(snap,observedAt,true)
         }
       }
       publish(snap)
-      if (qualityDue) {
-        const now=performance.now()
-        monitorQuality(snap,now)
-        runtime.nextQualitySample=now+950
-      }
       if (snap.signal && panel.value==='stats') {
         void adjust('diagnostics',diagnosticRows(snap,snap.signal))
       }
@@ -163,7 +165,7 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
           rendition.value?savedSubtitle(snap.tracks,savedSub,true):
           resolveTrack(snap.tracks,'sub',savedSub,preferredSub.value)
         const profile=profileKey.value?localStorage.getItem(profileKey.value):null
-        const previous=runtime.switching?.audio && !hasFileAudio()?runtime.switching.audio:undefined
+        const previous=switching.value?.audio && !hasFileAudio()?switching.value.audio:undefined
         const audioId=rendition.value?undefined:resolveTrack(snap.tracks,'audio',localStorage.getItem(progressKey('audio')),preferredAudio.value,profile,previous)
         const primary=cached || (subtitle??originalSub)
         if (!cached && (fileSub || subtitle!==undefined && subtitle!==originalSub)) {
@@ -180,7 +182,7 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
           }
         }
         const discovered=discover(revision,snap,savedSub,primary?undefined:secondary)
-        if (runtime.switching?.subHidden) {
+        if (switching.value?.subHidden) {
           await discovered
           if (revision!==runtime.generation) {
             return
@@ -236,8 +238,8 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         }
         const intent=initialIntent
         initialIntent=undefined
-        const carry=runtime.switching
-        runtime.switching=undefined
+        const carry=switching.value
+        switching.value=undefined
         const target=recoveryTimeline.value?.resolve(last.position,last.remoteUpdated)??(disc?undefined:carry?.position)
         const stayPaused=recoveryTimeline.value?.paused??carry?.paused
         recoveryTimeline.value=undefined
@@ -311,20 +313,15 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
     }
     const preparedFor:[number,Quality]|undefined=quality?[playbackId.value,quality]:undefined
     const qualityFrom=!quality && carry?.qualityId && playbackId.value?playbackId.value:undefined
-    runtime.switching=carry
+    switching.value=carry?{...carry,duration:timelineDuration.value}:undefined
     if (!carry?.picture) {
       rendition.value=undefined
     }
-    if (!quality || !automaticQuality.value) {
-      automaticQuality.value=false
-      if (carry?.picture) {
-        qualityStatus.value=quality?'switching':'ready'
-      } else {
-        renditions.value=[]
-        qualityStatus.value='idle'
-      }
+    if (carry?.picture) {
+      qualityStatus.value=quality?'switching':'ready'
     } else {
-      qualityStatus.value='ready'
+      renditions.value=[]
+      qualityStatus.value='idle'
     }
     menuOpen.value=false
     contextOpen.value=false
@@ -443,6 +440,14 @@ export function usePlaybackStream(model:PlaybackState,commands:ReturnType<typeof
         }
         if (retry && (error==='network' || error==='server')) {
           reconnect(revision)
+          return
+        }
+        if (error==='versionUnavailable') {
+          const details=await (earlyDetails??resumeDetails(props.item))
+          if (revision===runtime.generation && !runtime.closing) {
+            versions.value=details?.[1].filter(entry=>entry.id!==preferred)??[]
+            failure.value='cinemaTools.unavailableVersion'
+          }
           return
         }
         failure.value=te('error.'+error)?'error.'+error:'error.playback'

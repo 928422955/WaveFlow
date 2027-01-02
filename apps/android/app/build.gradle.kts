@@ -5,6 +5,7 @@ plugins {
 
 val nativeDir = rootProject.file("native")
 val emulatorOnly = providers.gradleProperty("emulatorOnly").orNull == "true"
+val benchmarkRun = providers.gradleProperty("benchmarkRun").orNull == "true"
 val debugAbis = if (emulatorOnly) { listOf("x86_64") } else { listOf("x86_64", "arm64-v8a") }
 val releaseVersion = providers.gradleProperty("releaseVersion").orNull
 val previewCode = providers.gradleProperty("previewCode").orElse("1").get().toInt()
@@ -67,10 +68,23 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    if (benchmarkRun) {
+        testBuildType = "benchmark"
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             ndk.abiFilters += debugAbis
+        }
+        if (benchmarkRun) {
+            create("benchmark") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ".benchmark"
+                isDebuggable = false
+                signingConfig = signingConfigs.getByName("debug")
+                matchingFallbacks += "release"
+            }
         }
         release {
             ndk.abiFilters += "arm64-v8a"
@@ -111,7 +125,7 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("preview
 }
 
 androidComponents.onVariants { variant ->
-    val nativeBuild = if (variant.buildType == "debug") { buildBridge } else { buildOptimizedBridge }
+    val nativeBuild = if (variant.buildType == "debug" || variant.buildType == "benchmark") { buildBridge } else { buildOptimizedBridge }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(nativeBuild, NativeGenerator::destination)
     variant.sources.kotlin?.addGeneratedSourceDirectory(generateBindings, NativeGenerator::destination)
 }

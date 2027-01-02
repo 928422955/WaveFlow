@@ -24,7 +24,7 @@ const {
       :generation="playbackId" :position="currentPosition" :delay="state.subDelay" :language="primarySubtitle.lang || preferredSub"
       :playback="state"
       v-model:anchor="syncAnchor" :calibrated="primarySubtitle.calibrated" @feedback="notice?.show(Captions,t($event))"
-      @back="dialogue=false" @close="panel=undefined" @seek="seek($event,t('dialogue'))" @delay="adjustDelay"/>
+      @back="dialogue=false" @close="panel=undefined" @seek="seek($event,t('dialogue'),'point')" @delay="adjustDelay"/>
     <SubtitleStylePanel v-else-if="styling"/>
     <PlaybackDefaults v-else-if="editingDefaults" v-model:scope="editScope" :options="scopeOptions"
       :rows="preferenceRows" @configure="configure" @back="editingDefaults=false" @close="panel=undefined"/>

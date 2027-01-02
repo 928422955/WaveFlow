@@ -206,7 +206,7 @@ internal class PosterCache(private val transport: WifiTransfer, cacheDir: File) 
         ) {
             options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.also { it.prepareToDraw() }
     }
 
     /** 主动断开后丢弃当前浏览缓存，已下载的封面保存在独立目录。 */

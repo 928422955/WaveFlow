@@ -2,6 +2,7 @@
 import { useI18n } from 'vue-i18n'
 import { useDesktopPart } from '@/desktop/context'
 import LibraryDialog from './LibraryDialog.vue'
+import FolderMatchDialog from './FolderMatchDialog.vue'
 
 const {t}=useI18n()
 const {
@@ -12,6 +13,7 @@ const {
 </script>
 
 <template>
+  <FolderMatchDialog/>
   <LibraryDialog ref="correction" @cancel="correcting && $event.preventDefault()">
     <h2>{{t('correctTitle')}}</h2>
     <p class="cut">{{editing?.item.name}}</p>

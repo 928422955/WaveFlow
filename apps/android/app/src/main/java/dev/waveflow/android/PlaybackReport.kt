@@ -19,5 +19,6 @@ internal fun playbackReport(sample: PlayerSample?, rows: List<Pair<Int, String>>
         val decoder = it.decoder.takeIf { name -> name in setOf("CPU", "mediacodec", "mediacodec-copy") } ?: "—"
         appendLine("decoder=$decoder drops=${it.decoderDrops}/${it.outputDrops}")
         appendLine("stalls=${it.stalls} waitMs=${it.rebufferMs}")
+        it.syncMs?.let { offset -> appendLine("avSyncMs=$offset") }
     }
 }

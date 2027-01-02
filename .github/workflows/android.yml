@@ -77,6 +77,10 @@ jobs:
         run: |
           JAVA_HOME="$JAVA_HOME_17_X64" bash gradlew -PpreviewCode=${{ steps.version.outputs.code }} \
             :app:lintDebug :app:lintPreview :app:compileDebugAndroidTestKotlin --stacktrace
+      - name: Compile isolated Android benchmarks
+        run: |
+          JAVA_HOME="$JAVA_HOME_17_X64" bash gradlew -PbenchmarkRun=true \
+            :app:compileBenchmarkAndroidTestKotlin :app:mergeBenchmarkArtProfile --stacktrace
       - name: Assemble APKs for version tags
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
         run: |

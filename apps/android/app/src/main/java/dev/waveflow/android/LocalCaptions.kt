@@ -8,6 +8,8 @@ import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import okio.buffer
+import okio.source
 import uniffi.waveflow_mobile.TransferRequest
 
 private const val TRACK_LIMIT = 4L * 1024 * 1024
@@ -75,6 +77,22 @@ internal class LocalCaptions(context: Context) {
     /** 只加载当前片子的有效文本，不扫描外部文档或相邻影片。 */
     fun files(uri: Uri): List<File> = tracks(folder(uri))
 
+    fun inspectionFiles(uri: Uri): List<File> = tracks(folder(uri), includeInvalid = true)
+
+    fun invalid(file: File): Boolean = try {
+        if (file.length() !in 1..TRACK_LIMIT) {
+            true
+        } else {
+            file.source().buffer().use { input ->
+                input.request(TRACK_LIMIT + 1) || captionFormat(input.readByteArray()) != file.extension
+            }
+        }
+    } catch (_: IOException) {
+        true
+    } catch (_: SecurityException) {
+        true
+    }
+
     fun missing(id: String, files: List<File>): Boolean =
         saved.getStringSet(id, null).orEmpty().any { name -> files.none { it.name == name } }
 
@@ -91,9 +109,9 @@ internal class LocalCaptions(context: Context) {
     }
 
     /** 播放和补下载共用同一份有效轨道清单，忽略未写完的临时文件。 */
-    private fun tracks(folder: File): List<File> =
+    private fun tracks(folder: File, includeInvalid: Boolean = false): List<File> =
         folder.listFiles().orEmpty()
-            .filter { it.isFile && trackFile.matches(it.name) && it.length() in 1..TRACK_LIMIT }
+            .filter { it.isFile && trackFile.matches(it.name) && (includeInvalid || it.length() in 1..TRACK_LIMIT) }
             .sortedBy { it.name }
 
     /** 取消下载只清理随片字幕，不删除用户手选的外挂；移除副本才清空整个目录。 */

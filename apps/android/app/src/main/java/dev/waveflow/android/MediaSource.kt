@@ -342,7 +342,7 @@ internal class MediaSource(
     /** 首屏加载完成才接管会话。认证失败或取消不清除保存记录，无法加密时仍可临时使用。 */
     private suspend fun enter(connection: MediaLibrary, type: Provider, address: String, username: String, keep: Boolean) {
         try {
-            val entries = connection.children("")
+            val entries = withContext(Dispatchers.IO) { connection.children("") }
             currentCoroutineContext().ensureActive()
             if (offline) {
                 return
@@ -386,7 +386,7 @@ internal class MediaSource(
 
     /** 打开剧集时直达首季分集，只有非标准的季目录才保留原层级。 */
     private suspend fun loadFolder(connection: MediaLibrary, entry: LibraryEntry): Folder {
-        val children = connection.children(entry.key)
+        val children = withContext(Dispatchers.IO) { connection.children(entry.key) }
         if (entry.key.startsWith("series:") && children.none { it.folder }) {
             return Folder(entry.name, children, entry.key, show = entry)
         }
@@ -394,22 +394,14 @@ internal class MediaSource(
             return Folder(entry.name, children, entry.key)
         }
         val identity = connection.downloadScope()
-        val hint = addresses.getString(downloadId(identity, entry.key, "watch-season"), null)
-        val local = app.videos.filter { it.episode != null && it.played > 0 }.sortedByDescending { it.played }
-        val seasons = children.associateBy { downloadId(identity, it.key, "season") }
-        val ongoing = catalog.section("Resume").firstOrNull { it.feed.owner == identity && it.season in seasons }
-        val downloaded = local.firstOrNull { it.position > 0 && !it.finished && it.episode?.season in seasons }
-        val recent = if (downloaded != null && downloaded.played >= (ongoing?.playedAt ?: 0L)) {
-            seasons[downloaded.episode?.season]
-        } else {
-            seasons[ongoing?.season]
+        val videos = app.videos
+        val resume = catalog.section("Resume").filter { it.feed.owner == identity }
+        val first = withContext(Dispatchers.Default) {
+            val hint = addresses.getString(downloadId(identity, entry.key, "watch-season"), null)
+            preferredSeason(children, identity, hint, videos, resume)
         }
-        val first = recent ?: children.firstOrNull { it.key == hint }
-            ?: local.firstNotNullOfOrNull { seasons[it.episode?.season] }
-            ?: children.filter { it.position > 0 && !it.finished }.maxByOrNull { it.updated }
-            ?: children.firstOrNull { it.detail != "#00" && !it.finished }
-            ?: children.first()
-        return Folder(entry.name, connection.children(first.key), first.key, children, entry)
+        val episodes = withContext(Dispatchers.IO) { connection.children(first.key) }
+        return Folder(entry.name, episodes, first.key, children, entry)
     }
 
     /** 只在当前账号和当前电影内推荐，候选跨版本去重，不追加网络请求。 */
@@ -449,7 +441,7 @@ internal class MediaSource(
             return
         }
         request {
-            val rows = connection.children(season.key)
+            val rows = withContext(Dispatchers.IO) { connection.children(season.key) }
             path = path.dropLast(1) + Folder(current.title, rows, season.key, current.seasons, current.show)
         }
     }
@@ -472,8 +464,10 @@ internal class MediaSource(
     /** 读取服务已公开的大小和本机断点，不用探测性下载计算容量。 */
     private suspend fun options(connection: MediaLibrary, video: LibraryEntry, details: Boolean = false): Editions {
         val identity = owner ?: throw DownloadError(R.string.wrong_account)
-        val movie = if (details && mediaServer) { connection.movieDetails(video.key) } else { null }
-        val versions = movie?.versions ?: connection.originals(video.key).map {
+        val movie = if (details && mediaServer) {
+            withContext(Dispatchers.IO) { connection.movieDetails(video.key) }
+        } else { null }
+        val versions = movie?.versions ?: withContext(Dispatchers.IO) { connection.originals(video.key) }.map {
             if (mediaServer) { it } else { it.copy(title = app.getString(R.string.originals)) }
         }
         if (versions.isEmpty()) {
@@ -692,7 +686,8 @@ internal class MediaSource(
     fun retry(task: Download) = queue.retry(task)
     fun resumeAll() = queue.resumeAll()
     suspend fun freeSpace() = queue.freeSpace()
-    suspend fun inspectCopies(copies: List<Video>) = queue.inspectCopies(copies)
+    suspend fun inspectCopies(copies: List<Video>, verifyCaptions: Boolean = false) =
+        queue.inspectCopies(copies, verifyCaptions)
     fun removeCopies(selected: List<Video>) = queue.removeCopies(selected)
     fun canFetchCaptions(video: Video) = queue.canFetchCaptions(video)
     fun canRepair(video: Video) = queue.canRepair(video)

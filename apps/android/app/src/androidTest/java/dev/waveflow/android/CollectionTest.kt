@@ -53,6 +53,8 @@ class CollectionTest {
         assertEquals(listOf(0, 1), directoryMatches(rows, "INTRO"))
         assertEquals(emptyList<Int>(), directoryMatches(rows, "absent"))
         val pixels = IntArray(128 * 80)
+        assertEquals(null, borderZoom(pixels, 128, 81, 1.78f, 2.2f))
+        assertEquals(null, borderZoom(pixels, 128, 80, Float.NaN, 2.2f))
         assertEquals(null, borderZoom(pixels, 128, 80, 1.78f, 2.2f))
         pixels.fill(-1, 128 * 10, 128 * 70)
         val zoom = requireNotNull(borderZoom(pixels, 128, 80, 1.78f, 2.2f))

@@ -116,7 +116,7 @@ pub(super) fn xunlei_candidate(
         &cid[..2],
         &cid[2..4]
     );
-    if entry["url"].as_str()? != expected || entry["ext"].as_str()? != suffix {
+    if entry["url"].as_str()? != expected || !entry["ext"].as_str()?.eq_ignore_ascii_case(&suffix) {
         return None;
     }
     let language = entry["languages"]

@@ -75,9 +75,13 @@ function profileMatch(hit:SubtitleHit,profile?:SubtitleProfile) {
     (other.group && profile.group===other.group?2:0)+(other.medium && profile.medium===other.medium?1:0)
 }
 
+function mediaFilename(item:Selection) {
+  return item.name.normalize('NFKC').split(/[\\/]/).at(-1)!.replace(/\.(mkv|mp4|strm|avi|mov|m4v|webm|ts|m2ts|flv|wmv|mts|mpg|mpeg)$/i,'').trim()
+}
+
 /** 优先使用结构化剧名，旧记录与独立文件仅解析展示名和文件名，不外发路径或裸集号。 */
 export function subtitleIdentity(item:Selection) {
-  const filename=item.name.normalize('NFKC').split(/[\\/]/).at(-1)!.replace(/\.(mkv|mp4|strm|avi|mov|m4v|webm|ts|m2ts|flv|wmv|mts|mpg|mpeg)$/i,'').trim()
+  const filename=mediaFilename(item)
   const tag=episodeTags(filename)[0]
   const number=item.episode??tag?.[1]
   const season=item.seasonNumber??tag?.[0]??Number(filename.match(/(?:Season\s*|第\s*)(\d+)\s*(?:季|·|$)/i)?.[1]??1)
@@ -87,6 +91,18 @@ export function subtitleIdentity(item:Selection) {
   const fallback=tag || episode && /^#\s*\d+/.test(filename)?'':movieTerm(filename)
   const query=series||prefix||fallback
   return {query:/^(?:#\s*\d+|S\d+E\d+|第\s*\d+\s*集)$/i.test(query)?'':query,episode}
+}
+
+export function xunleiQuery(item:Selection,identity=subtitleIdentity(item)) {
+  const {query,episode}=identity
+  if (!query || episode || item.season || item.seriesName) {
+    return query
+  }
+  const year=item.movieYear??releaseYear(mediaFilename(item))
+  if (!year || !/^(?:19|20)\d{2}$/.test(year) || query===year || releaseYear(query)===year) {
+    return query
+  }
+  return query+' '+year
 }
 
 /** 无明确字幕偏好或已关闭自动字幕时，手动搜索跟随界面语言。 */
@@ -106,6 +122,15 @@ export function serverLanguage(language:string) {
   return Object.hasOwn(serverCodes,language)?serverCodes[language]:undefined
 }
 
+export function matchesSubtitleLanguage(codes:string[],language:string) {
+  switch (language) {
+    case 'all': return true
+    case 'untagged': return !codes.length
+    case 'bilingual': return codes.includes('en') && (codes.includes('zh') || codes.includes('zh-Hant'))
+    default: return codes.includes(language)
+  }
+}
+
 /** 先认明确的简繁和双语标记；不能用片名里的汉字推断字幕语言。 */
 export function subtitleLanguages(language:string,name:string) {
   const code=language.trim().toLowerCase().replaceAll('_','-')
@@ -113,8 +138,8 @@ export function subtitleLanguages(language:string,name:string) {
   const markers=code.split(/[\s,，、/+&|]+/)
   const labels=code+' '+name.split(/[. _\[\]()\-]+/).filter(tag=>/^(日文|日语|日語|英文|英语|英語|韩文|韓文|韩语|韓語|中文)$/.test(tag)).join(' ')
   const codes=new Set<string>()
-  const simplified=/简体|簡體|简中|簡中|(?:^|[^a-z])(?:chs|zh-cn|zh-hans|zh-sg|sc)(?![a-z])/.test(tags)
-  const traditional=/繁体|繁體|繁中|(?:^|[^a-z])(?:cht|zht|zh-tw|zh-hant|zh-hk|tc)(?![a-z])/.test(tags)
+  const simplified=/\bsimplified\b/.test(code) || /简体|簡體|简中|簡中|(?:^|[^a-z])(?:chs|zh-cn|zh-hans|zh-sg|sc)(?![a-z])/.test(tags)
+  const traditional=/\btraditional\b/.test(code) || /繁体|繁體|繁中|(?:^|[^a-z])(?:cht|zht|zh-tw|zh-hant|zh-hk|tc)(?![a-z])/.test(tags)
   const bilingual=/中英|英中|简英|簡英|繁英|(?:^|[^a-z])(?:zhe|chseng|chteng)(?![a-z])/.test(tags)
   if (simplified || markers.includes('简') || markers.includes('簡') || /简英|簡英|chseng/.test(tags)) {
     codes.add('zh')
@@ -122,7 +147,7 @@ export function subtitleLanguages(language:string,name:string) {
   if (traditional || markers.includes('繁') || /繁英|chteng/.test(tags)) {
     codes.add('zh-Hant')
   }
-  if (!codes.size && (bilingual || /中文|汉语|漢語/.test(labels) || /(?:^|[^a-z])(?:chi|zh|zho|cmn)(?![a-z])/.test(tags))) {
+  if (!codes.size && (bilingual || /\bchinese\b/.test(code) || /中文|汉语|漢語/.test(labels) || /(?:^|[^a-z])(?:chi|zh|zho|cmn)(?![a-z])/.test(tags))) {
     codes.add('zh')
     if (code!=='zho') {
       codes.add('zh-Hant')
@@ -165,7 +190,7 @@ export function subtitleDisplay(hit:SubtitleHit) {
 }
 
 /** 最后一句可能早于片尾，容许片尾留白；时长缺失保留原顺序，不直接排除不同剪辑。 */
-function durationBand(hit:SubtitleHit,seconds:number) {
+export function durationBand(hit:SubtitleHit,seconds:number) {
   if (!hit.durationMs || !Number.isFinite(seconds) || seconds<=0) {
     return 1
   }
@@ -210,7 +235,7 @@ function episodeNumber(value:string) {
 }
 
 /** 多个独立季集标记和单个标记后的范围都不自动匹配，避免误判 -1080p 等画质标签。 */
-function combinedEpisodes(name:string,tags=[...name.matchAll(episodePattern)]) {
+export function combinedEpisodes(name:string,tags=[...name.matchAll(episodePattern)]) {
   if (tags.length!==1) {
     return tags.length>1
   }
@@ -239,8 +264,10 @@ export function matchesEpisode(name:string,episode?:[number,number]) {
   return !tags.length || tags.some(([season,index])=>season===episode[0] && index===episode[1])
 }
 
+export type SubtitleRank=(candidate:SubtitleHit & {codes:string[];fit:number})=>number
+
 /** 按语种、版本与格式合并，文件夹中的同名文件按完整路径区分。 */
-export function aggregateSubtitles(hits:SubtitleHit[],seconds=0,episode?:[number,number],profile?:SubtitleProfile) {
+export function aggregateSubtitles(hits:SubtitleHit[],seconds=0,episode?:[number,number],profile?:SubtitleProfile,prefer?:SubtitleRank) {
   const unique=new Map<string,SubtitleHit & {codes:string[];rank:number;fit:number}>()
   for (const hit of hits) {
     if (!matchesEpisode(hit.name,episode) || !matchesEpisode(hit.release,episode)) {
@@ -259,7 +286,10 @@ export function aggregateSubtitles(hits:SubtitleHit[],seconds=0,episode?:[number
       unique.set(key,{...hit,codes,rank,fit})
     }
   }
-  return [...unique.values()].sort((left,right)=>(right.vote??0)-(left.vote??0) || left.rank-right.rank || right.fit-left.fit)
+  const items=[...unique.values()]
+  const scores=new Map(prefer?items.map(item=>[item,prefer(item)] as const):[])
+  return items.sort((left,right)=>(right.vote??0)-(left.vote??0) ||
+    (scores.get(right)??0)-(scores.get(left)??0) || left.rank-right.rank || right.fit-left.fit)
 }
 
 /** 只忽略片名中的分隔符和大小写，不丢弃数字与季集。 */
@@ -268,7 +298,7 @@ function normalizeTitle(value:string) {
 }
 
 /** 自动挂载比手动搜索更保守：核验片名、集号、语言与时长，不拿模糊结果试播。 */
-export function autoSubtitleCandidate(hits:SubtitleHit[],item:Selection,language:string,seconds:number,alias?:string,profile=subtitleProfile(item.name)) {
+export function autoSubtitleCandidate(hits:SubtitleHit[],item:Selection,language:string,seconds:number,alias?:string,profile=subtitleProfile(item.name),prefer?:SubtitleRank) {
   const {query,episode}=subtitleIdentity(item)
   const title=normalizeTitle(alias??query)
   if (title.length<2 || seconds<60 || !Number.isFinite(seconds) || language==='off') {
@@ -302,5 +332,6 @@ export function autoSubtitleCandidate(hits:SubtitleHit[],item:Selection,language
     return !suffix || sameEdition || /^(?:19\d{2}|20\d{2}|720p|1080p|2160p|4k|blu(?:ray)?|web(?:dl|rip)|uhd|remux|chs|cht|eng|简体|繁体|中英)/i.test(suffix)
   })
   return candidates.sort((left,right)=>(right.vote??0)-(left.vote??0) || right.fit-left.fit ||
+    (prefer?.(right)??0)-(prefer?.(left)??0) ||
     Math.abs(left.durationMs!-seconds*1000)-Math.abs(right.durationMs!-seconds*1000))[0]
 }

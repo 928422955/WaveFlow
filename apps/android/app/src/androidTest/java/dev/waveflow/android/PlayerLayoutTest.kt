@@ -117,6 +117,14 @@ class PlayerLayoutTest {
             }
             screen.runOnIdle { player.seek(18) }
             screen.waitUntil(5000) { player.seconds == 18 }
+            screen.runOnIdle {
+                val previous = player.seekMs
+                val controls = PlayerControls()
+                controls.previewAt(player, 34)
+                controls.previewAt(player, 18)
+                controls.finish(player, true)
+                assertTrue(previous != null && previous == player.seekMs && player.displaySeconds == 18)
+            }
             screen.onNodeWithContentDescription(host.getString(R.string.forward, 15)).performTouchInput { doubleClick() }
             screen.onNodeWithText("+00:30").assertExists()
             screen.waitUntil(5000) { player.seconds == 48 }

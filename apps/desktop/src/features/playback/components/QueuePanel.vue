@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import PlaybackQueue from './PlaybackQueue.vue'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
-import { Bookmark, BookmarkPlus, Camera, Repeat, Timer, SkipForward, X } from 'lucide-vue-next'
+import { BookmarkPlus, Camera, Repeat, Timer, SkipForward, X } from 'lucide-vue-next'
+import BookmarkList from './BookmarkList.vue'
 import { clock } from '@/shared/media/domain'
 import { usePlaybackUi } from '../composables/playbackContext'
 
 const ui=usePlaybackUi('queue')
 const {
   queueModel,activeChapter,step,closeContents,jumpChapter,canBookmark,t,shortcuts,updateBookmark,
-  bookmarked,bookmarksFull,currentPosition,bookmarkFailed,bookmarks,canSeek,jumpBookmark,autoIntro,ready,
+  bookmarked,bookmarksFull,currentPosition,bookmarkFailed,bookmarks,autoIntro,ready,
   looping,resumeAt,loopEnd,state,seekClock,loopStart,markLoop,rendition,saveIntro,localIntro,panel,seek,
   clearIntro,sleepOptions,sleepMode,menuOpen,setSleep,capturing,captureFrames,captureNotice,
   adjustmentFailed
@@ -24,14 +25,7 @@ const {
         <time class="bookmark-time">{{clock(currentPosition)}}</time>
       </button>
       <small v-if="bookmarkFailed" role="alert">{{t('bookmarkFailed')}}</small>
-      <div v-if="bookmarks.length" class="bookmark-list">
-        <div v-for="time in bookmarks" :key="time" class="row bookmark">
-          <button data-testid="bookmark-jump" :disabled="!canSeek" :title="t('jumpBookmark',{time:clock(time)})" @click="jumpBookmark(time)">
-            <Bookmark/><time>{{clock(time)}}</time>
-          </button>
-          <button data-testid="bookmark-remove" :aria-label="t('removeBookmark',{time:clock(time)})" :title="t('removeBookmark',{time:clock(time)})" @click="updateBookmark(time)"><X/></button>
-        </div>
-      </div>
+      <BookmarkList v-if="bookmarks.length"/>
     </template>
     <template #tools>
       <label class="row playback-switch">

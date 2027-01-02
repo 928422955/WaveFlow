@@ -3,6 +3,29 @@ import { RecoveryTimeline, StreamRecovery } from '../model/recovery'
 
 const playing={network:true,loaded:true,failed:false,ended:false,seeking:false,buffering:false,paused:false,duration:120,position:48}
 
+it('缓冲期间仍在前进的播放时钟用于断流重开，不退回缓冲前',()=>{
+  const recovery=new StreamRecovery()
+  recovery.observe(playing,0)
+  recovery.observe({...playing,position:49.25,buffering:true},500)
+  expect(recovery.observe({...playing,position:0,buffering:true},15500)).toBe(true)
+  expect(recovery.point?.position).toBe(49.25)
+})
+
+it('提前结束按本次实际播放到的位置重开，不能用早一轮的断点',()=>{
+  const recovery=new StreamRecovery()
+  recovery.observe(playing,0)
+  expect(recovery.observe({...playing,position:48.82,ended:true},1000)).toBe(true)
+  expect(recovery.point).toEqual({position:48.82,paused:false})
+})
+
+it('重看回到零后立刻断网，不能拿上一次播放的断点',()=>{
+  const recovery=new StreamRecovery()
+  recovery.observe(playing,0)
+  recovery.observe({...playing,position:0},100,true)
+  expect(recovery.observe({...playing,failed:true,position:0},150)).toBe(true)
+  expect(recovery.point?.position).toBe(0)
+})
+
 it('重连暂停只影响恢复后的播放状态，不改动定位目标或远端进度的优先级',()=>{
   const timeline=new RecoveryTimeline(120,48,1000,true)
   timeline.seek(15,2000)
@@ -70,4 +93,19 @@ it('连续缓冲十五秒才重试，三次到顶，稳定播放后恢复额度'
   recovery.observe(playing,17000)
   recovery.observe({...playing,position:78},47000)
   expect(recovery.next()).toBe(500)
+})
+
+it('反复重开后只播到同一断点，不会因总耗时超过三十秒而无限重开',()=>{
+  const recovery=new StreamRecovery()
+  recovery.observe(playing,0)
+  const delays=[]
+  for (let cycle=0;cycle<4;cycle++) {
+    const now=cycle*20000+1000
+    recovery.observe({...playing,buffering:true,position:0},now)
+    expect(recovery.observe({...playing,buffering:true,position:0},now+15000)).toBe(true)
+    delays.push(recovery.next())
+    recovery.observe(playing,now+16000,true)
+  }
+  expect(delays).toEqual([500,1500,4000,undefined])
+  expect(recovery.point?.position).toBe(48)
 })

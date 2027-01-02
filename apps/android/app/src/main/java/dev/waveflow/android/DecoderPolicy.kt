@@ -47,6 +47,13 @@ internal fun readAheadMiB(bytes: Long, seconds: Int, lowRam: Boolean, speed: Dou
     return kotlin.math.ceil(required).toInt().coerceIn(12, 96)
 }
 
+internal fun unconfirmedEnd(position: Int, previous: Int, duration: Int, interrupted: Boolean, playing: Boolean): Boolean {
+    if (duration <= 0 || position < (duration - 2).coerceAtLeast(1)) {
+        return false
+    }
+    return interrupted || (playing && position - previous > 5)
+}
+
 internal data class ReadBudget(val seconds: Int, val mib: Int, val waitSeconds: Int)
 
 internal class StreamMeter {
@@ -80,18 +87,22 @@ internal class BufferPressure {
 
     /** 连续卡顿才扩容；稳定播放一分钟后恢复，内存紧张时直接缩减。 */
     fun budget(now: Long, bytes: Long, duration: Int, rate: Double, lowRam: Boolean, limit: Int,
-        stall: Boolean = false, throughput: Double? = null): ReadBudget {
+        stall: Boolean = false, throughput: Double? = null, videoBitsPerSecond: Double? = null): ReadBudget {
         val previous = lastStall
         if (stall) {
             repeated = previous != null && now - previous <= 30_000L
             lastStall = now
         }
         val recent = lastStall?.let { now - it < 60_000L } == true
-        val tight = throughput != null && duration > 0 && bytes > 0 &&
-            throughput < bytes.toDouble() / duration * rate * 1.3
+        val average = if (duration > 0 && bytes > 0) { bytes.toDouble() / duration } else { 0.0 }
+        val live = videoBitsPerSecond?.takeIf { it.isFinite() && it > 0.0 }?.div(8.0) ?: 0.0
+        val demand = maxOf(average, live)
+        val tight = throughput != null && throughput > 0 && throughput < demand * rate * 1.3
         val boosted = (tight || ((repeated || rate >= 1.9) && recent)) && !lowRam && limit >= 24
         val ahead = readAheadSeconds(rate, lowRam) * if (boosted) { 2 } else { 1 }
-        val size = readAheadMiB(bytes, duration, lowRam, rate, ahead).coerceAtMost(limit)
+        val nominal = readAheadMiB(bytes, duration, lowRam, rate, ahead)
+        val peak = if (lowRam) { 0 } else { readAheadMiB(demand.toLong(), 1, false, rate, ahead) }
+        val size = maxOf(nominal, peak).coerceAtMost(limit)
         return ReadBudget(ahead, size, if (boosted && recent) { 4 } else { 2 })
     }
 }

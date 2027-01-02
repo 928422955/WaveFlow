@@ -379,6 +379,9 @@
     <string name="align_line">Sync to this frame</string>
     <string name="align_second">Set second point</string>
     <string name="alignment">Subtitle sync</string>
+    <string name="caption_export">Save to Downloads</string>
+    <string name="caption_exported">Saved to Downloads/WaveFlow</string>
+    <string name="caption_export_failed">Could not save subtitles</string>
     <string name="sync_failed">Choose lines farther apart</string>
     <string name="no_lines">No lines to preview</string>
     <string name="frame_drops">Dropped frames</string>
@@ -466,6 +469,7 @@
     <string name="performance_network">Waiting for data</string>
     <string name="performance_decoder">Decoder dropping frames</string>
     <string name="performance_output">Output dropping frames</string>
+    <string name="performance_desync">A/V offset</string>
     <string name="replay_after_break">Rewind 5s after a 5 min break</string>
     <string name="season_markers">Season intro &amp; credits</string>
     <string name="mark_intro">Intro ends here</string>
@@ -477,6 +481,7 @@
     <string name="copy_repair_confirm">Replace the damaged copy after the download finishes?</string>
     <string name="copy_repair_done">Download started</string>
     <string name="caption_missing_copy">Downloaded subtitles missing</string>
+    <string name="caption_damaged_copy">Downloaded subtitles damaged</string>
     <string name="caption_repair">Restore subtitles</string>
     <string name="copy_damaged">Damaged download</string>
     <string name="resolve_stream">Resolve source</string>

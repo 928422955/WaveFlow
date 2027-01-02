@@ -5,9 +5,14 @@ export class SeekClock {
   serial=0
   target?:number
   private sentAt?:number
+  private pendingOrigin?:number
+  origin?:number
 
   /** 每次提交立即接管时间轴，包括定位到零。 */
-  begin(position:number) {
+  begin(position:number,from?:number,kind?:'timeline'|'point') {
+    const reversible=from!==undefined && (kind==='point' || (kind==='timeline' && Math.abs(position-from)>=30))
+    this.pendingOrigin=reversible?this.pendingOrigin??this.origin??from:undefined
+    this.origin=undefined
     this.target=position
     this.sentAt=undefined
     return ++this.serial
@@ -23,6 +28,8 @@ export class SeekClock {
 
   /** 切片与失败时释放预览，拒绝旧命令。 */
   reset() {
+    this.origin=undefined
+    this.pendingOrigin=undefined
     this.target=undefined
     this.sentAt=undefined
     ++this.serial
@@ -43,22 +50,27 @@ export class SeekClock {
     if (!reached && !atEnd) {
       return false
     }
+    const origin=this.pendingOrigin
     this.reset()
+    this.origin=origin
     return true
   }
 
-  /** 拒绝旧轮询，超时仅解除界面锁定，不作为退出时确认跳转的依据。 */
-  accept(serial:number,snap:Pick<Snapshot,'loaded'|'seeking'|'position'|'duration'|'paused'|'speed'|'ended'>,now:number) {
+  needsRecovery(now:number) {
+    return this.sentAt!==undefined && now-this.sentAt>=15000
+  }
+
+  accept(serial:number,snap:Pick<Snapshot,'loaded'|'seeking'|'position'|'duration'|'paused'|'speed'|'ended'|'network'> & {buffering?:boolean},now:number) {
     if (serial!==this.serial) {
       return false
     }
     if (this.target===undefined) {
       return true
     }
-    if (this.sentAt!==undefined && now-this.sentAt>=8000) {
+    if (!snap.network && this.sentAt!==undefined && now-this.sentAt>=8000) {
       this.reset()
       return true
     }
-    return snap.loaded && !snap.seeking && this.confirmExit(snap,now)
+    return snap.loaded && !snap.seeking && !snap.buffering && this.confirmExit(snap,now)
   }
 }

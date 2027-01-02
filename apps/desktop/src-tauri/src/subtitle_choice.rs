@@ -7,6 +7,10 @@ pub struct SubtitleChoice {
 }
 
 impl SubtitleChoice {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// 自动请求失败后允许下一个来源接手；手选或关闭后不再接受自动覆盖。
     pub fn begin(&mut self, automatic: bool) -> Result<u64> {
         if automatic && self.manual {

@@ -19,7 +19,7 @@ const {
 
 <template>
   <LibraryNav v-slot="{compact}" :empty="!active" :multiple="sources.length>1" :section="sectionName" :catalog="isCatalog" :busy="loading || scanning" :search="search"
-    @open="openSection" @filter="filterLibrary" @find="finder?.show(search)">
+    :folders="isMediaServer(active?.kind)" @open="openSection" @filter="filterLibrary" @find="finder?.show(search)">
     <button v-if="active && needsLogin && !unavailable" class="offline-chip" data-testid="reconnect-alert" @click="showEditor(active)">
       <span></span>{{t('loginRequired')}}<ChevronRight/>
     </button>

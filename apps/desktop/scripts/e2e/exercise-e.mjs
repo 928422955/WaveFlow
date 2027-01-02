@@ -75,12 +75,26 @@ export async function runPhaseE() {
         await until(async()=> (await by('synopsis').innerText()).includes('航程'))
         assert.equal(await by('detail-version').getAttribute('data-value'),'stream-A')
         const details=mediaServer.fixture.detailRequests
+        const focusEvents=await page.evaluateHandle(()=>{
+          let count=0
+          const record=()=>{count++}
+          window.addEventListener('focus',record)
+          return ()=>{
+            window.removeEventListener('focus',record)
+            return count
+          }
+        })
         await page.keyboard.press('Alt+ArrowLeft')
         await by('movie-detail').waitFor({state:'detached'})
         assert(await by('video').evaluate(element=>element===document.activeElement))
         await by('nav-forward').click()
         await by('movie-detail').waitFor()
         setStage('movie-history-details')
+        const focus=await focusEvents.evaluate(stop=>stop())
+        await focusEvents.dispose()
+        if (mediaServer.fixture.detailRequests!==details) {
+          checks.push({focus,details,after:mediaServer.fixture.detailRequests})
+        }
         assert.equal(mediaServer.fixture.detailRequests,details)
         await by('nav-back').click()
         await by('nav-back').click()

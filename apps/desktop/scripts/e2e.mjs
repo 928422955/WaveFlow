@@ -36,7 +36,7 @@ try {
       before:rail.style.getPropertyValue('--rail-before'),after:rail.style.getPropertyValue('--rail-after')
     }))))
   }
-  if (stage==='adaptive-decode' && page && !page.isClosed()) {
+  if (['limited-original','manual-decode'].includes(stage) && page && !page.isClosed()) {
     const {width,height,paused,buffering,cache,position}=await snapshot()
     const {bytesPerSecond}=await signal()
     errors.push({width,height,paused,buffering,cache,position,bytesPerSecond,bitrate:mediaServer.fixture.selectedBitrate})

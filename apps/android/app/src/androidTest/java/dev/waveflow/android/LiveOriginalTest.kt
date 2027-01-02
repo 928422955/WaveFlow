@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import dev.jdtech.mpv.MPVLib
 import dev.waveflow.offline.PartialResponse
 import dev.waveflow.offline.PlaybackRange
 import dev.waveflow.offline.playbackRange
@@ -19,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -133,7 +135,7 @@ class LiveOriginalTest {
     @Test
     fun play() {
         val mode = args.getString("liveOriginal")
-        assumeTrue(mode in listOf("short", "long", "switch"))
+        assumeTrue(mode in listOf("short", "long", "switch", "buffered"))
         val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
         screen.waitUntil(15000) {
             screen.runOnUiThread { lifecycle.getActivitiesInStage(Stage.RESUMED).any { it is MainActivity } }
@@ -148,18 +150,18 @@ class LiveOriginalTest {
                 if (mode == "switch") { check(rows.size >= 2) { "NEED_MULTIPLE_EPISODES" } }
                 val count = when (mode) { "switch" -> 11; "short" -> 3; else -> 1 }
                 var passed = true
-                val pictures = mutableListOf<Long>()
+                val totals = mutableListOf<Long>()
                 repeat(count) { index ->
                     val entry = if (mode == "switch") { rows[index % rows.size] } else { third }
                     val rate = if (mode == "short") { 1.0 + index * 0.5 } else { 2.0 }
-                    val result = measure(host, library, entry, rate, if (mode == "long") { 600 } else { 5 })
-                    pictures.add(result.pictureMs)
+                    val result = measure(host, library, entry, rate, if (mode == "long") { 600 } else { 5 }, mode == "buffered")
+                    totals.add(result.totalMs)
                     passed = result.passed && passed
                 }
                 if (mode == "switch") {
-                    pictures.sort()
-                    val median = pictures[(pictures.size - 1) / 2]
-                    val tail = pictures[(pictures.size * 95 + 99) / 100 - 1]
+                    totals.sort()
+                    val median = totals[(totals.size - 1) / 2]
+                    val tail = totals[(totals.size * 95 + 99) / 100 - 1]
                     passed = passed && median <= 1000 && tail <= 2000
                 }
                 check(passed) { "PLAYBACK_TARGET_MISSED" }
@@ -189,9 +191,10 @@ class LiveOriginalTest {
         }
     }
 
-    private data class Result(val pictureMs: Long, val passed: Boolean)
+    private data class Result(val totalMs: Long, val passed: Boolean)
 
-    private suspend fun measure(host: MainActivity, library: MediaLibrary, entry: LibraryEntry, rate: Double, seconds: Int): Result {
+    private suspend fun measure(host: MainActivity, library: MediaLibrary, entry: LibraryEntry,
+        rate: Double, seconds: Int, prefill: Boolean): Result {
         val transfer = WifiTransfer(app)
         val network = transfer.downloadNetwork()
         val start = SystemClock.elapsedRealtime()
@@ -212,7 +215,8 @@ class LiveOriginalTest {
                 ranges.add("${SystemClock.elapsedRealtime() - issued}:${offset / 1024}-${last / 1024}:$elapsed")
             }
         }
-        val player = openOriginal(app, movie, input)
+        val decoder = DecoderTrial(args.getString("decoder"))
+        val player = openOriginal(app, movie, input, decoder.handoff(app))
         val opened = SystemClock.elapsedRealtime()
         player.measureStartup(issued)
         player.awaitingPicture = true
@@ -226,27 +230,58 @@ class LiveOriginalTest {
             screen.waitUntil(20000) { shown.get() != 0L || player.failed }
             check(shown.get() > 0) { "NO_PICTURE" }
             val rows = screen.runOnUiThread { player.mediaInfo(host) }.toMap()
-            val first = screen.runOnUiThread {
-                if (player.paused) { player.toggle() }
+            val filled = if (prefill) {
+                screen.runOnUiThread {
+                    player.pause()
+                    player.setRate(rate)
+                }
+                val timeout = SystemClock.elapsedRealtime() + 15000L
+                screen.waitUntil(18000) {
+                    SystemClock.elapsedRealtime() >= timeout || screen.runOnUiThread {
+                        player.failed || (player.stats()?.ahead ?: 0.0) >= 5.0
+                    }
+                }
+                screen.runOnUiThread { player.stats()?.ahead }
+            } else { null }
+            val engine = LocalPlayer::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(player) as MPVLib
+            val (first, startPosition) = screen.runOnUiThread {
                 player.setRate(rate)
-                player.seconds
+                if (player.paused) { player.toggle() }
+                player.seconds to engine.getPropertyDouble("time-pos")
             }
             val started = SystemClock.elapsedRealtime()
             val pss = mutableListOf(Debug.getPss())
             val samples = mutableListOf<String>()
+            var peakDrift = 0.0
+            var driftCount = 0
             repeat(seconds) { index ->
                 SystemClock.sleep((started + (index + 1) * 1000L - SystemClock.elapsedRealtime()).coerceAtLeast(0))
                 check(app.foreground && !player.failed && !player.paused && !player.completed) { "PLAYBACK_INTERRUPTED" }
+                val delta = engine.getPropertyDouble("avsync")
+                if (delta != null && delta.isFinite()) {
+                    peakDrift = maxOf(peakDrift, abs(delta))
+                    driftCount++
+                }
                 if (index < 5) {
                     val status = screen.runOnUiThread { player.stats() }
-                    samples.add("${input.bytesRead / 1024}:${status?.ahead}:${status?.rebufferMs}")
+                    samples.add("${input.bytesRead / 1024}:${status?.ahead}:${status?.rebufferMs}:${status?.bitrate}")
                 }
                 if ((index + 1) % 60 == 0) { pss.add(Debug.getPss()) }
             }
             val sample = screen.runOnUiThread { checkNotNull(player.stats()) }
             val advanced = player.seconds - first
+            val position = engine.getPropertyDouble("time-pos")
+            val audio = engine.getPropertyDouble("audio-pts")
+            val drift = engine.getPropertyDouble("avsync")
+            if (drift != null && drift.isFinite()) {
+                peakDrift = maxOf(peakDrift, abs(drift))
+            }
+            val progress = if (position != null && startPosition != null) { position - startPosition } else { null }
             val size = rows[R.string.resolution]
             val codec = rows[R.string.video_codec]
+            val end = engine.getPropertyDouble("demuxer-cache-time")
+            val pausedAtLimit = engine.getPropertyBoolean("demuxer-cache-idle")
+            val maxBytes = engine.getPropertyDouble("options/demuxer-max-bytes")?.toLong()
             val beforeSeek = requests.get()
             val beforeJump = input.bytesRead
             val seek = if ((sample.ahead ?: 0.0) * rate > 2.0) {
@@ -257,16 +292,21 @@ class LiveOriginalTest {
                 }
                 player.seekMs ?: -1L
             } else { null }
-            report("size=$size codec=$codec source=${player.sourceHdr} gamma=${player.outputHdr} hw=${sample.decoder} " +
+            val matched = decoder.matches(sample.decoder)
+            report("requested=${decoder.requested} matched=$matched size=$size codec=$codec source=${player.sourceHdr} gamma=${player.outputHdr} hw=${sample.decoder} " +
                 "versionsMs=${resolved-start} issueMs=${issued-resolved} rangeMs=${input.rangeTimeMs} " +
                 "readMs=${input.firstReadAt-issued} pictureMs=${shown.get()-issued} totalMs=${shown.get()-start} " +
-                "readMiB=${beforeJump/1048576} ahead=${sample.ahead} speed=$rate seconds=$seconds advanced=$advanced stalls=${sample.stalls} waitMs=${sample.rebufferMs} " +
-                "drops=${sample.decoderDrops}/${sample.outputDrops} pssKiB=$pss seekMs=$seek " +
+                "readMiB=${beforeJump/1048576} ahead=${sample.ahead} prefill=$filled speed=$rate seconds=$seconds advanced=$advanced stalls=${sample.stalls} waitMs=${sample.rebufferMs} " +
+                "end=$end idle=$pausedAtLimit maxBytes=$maxBytes " +
+                "progress=$progress audio=$audio drift=$drift peakDrift=$peakDrift drops=${sample.decoderDrops}/${sample.outputDrops} pssKiB=$pss seekMs=$seek " +
                 "seekKiB=${(input.bytesRead - beforeJump) / 1024} seekRequests=${requests.get() - beforeSeek} " +
                 "sid=${player.subtitles.firstOrNull { it.selected }?.id} openedMs=${opened-issued} timeline=$samples ranges=$ranges")
-            val passed = sample.firstFrameMs != null && advanced >= seconds * rate - 2 && sample.stalls == 0 &&
+            val passed = matched && (!prefill || (filled ?: 0.0) >= 5.0) &&
+                driftCount == seconds && drift != null && drift.isFinite() && peakDrift <= 0.1 &&
+                progress != null && progress.isFinite() && progress >= seconds * rate - 0.5 &&
+                sample.firstFrameMs != null && advanced >= seconds * rate - 2 && sample.stalls == 0 &&
                 !player.failed && !player.completed && seek != null && seek in 0L..300L
-            return Result(shown.get() - issued, passed)
+            return Result(shown.get() - start, passed)
         } finally {
             val released = CountDownLatch(1)
             screen.runOnUiThread {

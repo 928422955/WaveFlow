@@ -1,12 +1,16 @@
 import { computed, nextTick, ref, shallowRef, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Selection } from '@/shared/media/domain'
+import type { SavedTitle, Selection } from '@/shared/media/domain'
+import { hideSpoilers, selectionMask } from '@/shared/media/spoilers'
 import type { Chapter } from '../model/segments'
 import { chapterMatches, editQueue, orderedQueue, queueKey, queueMatches, queuePage, queuePageSize,
   restoreQueue, type QueueEdit, type Removal } from '../model/playbackTools'
 
 /** 队列改动和撤销记录跨面板保留，搜索、分页和键盘操作不改动来源目录。 */
-export function usePlaybackQueue(props:{queue:Selection[];item:Selection},chapters:Ref<Chapter[]>) {
+export function usePlaybackQueue(props:{queue:Selection[];item:Selection;account?:SavedTitle[]},chapters:Ref<Chapter[]>) {
+  function displayName(entry:Selection) {
+    return hideSpoilers.value?selectionMask(entry,props.account??[])??entry.name:entry.name
+  }
   const {t}=useI18n()
   const queueFilter=ref('')
   const queueSearch=ref<HTMLInputElement>()
@@ -145,6 +149,6 @@ export function usePlaybackQueue(props:{queue:Selection[];item:Selection},chapte
     void nextTick(()=>queueList.value?.querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'}))
   }
 
-  return {queue,activeIndex,hasQueue,chapters,queueFilter,queueSearch,queueList,queueCursor,undoButton,removals,
+  return {queue,activeIndex,hasQueue,chapters,queueFilter,queueSearch,queueList,queueCursor,undoButton,removals,displayName,
     page,chapterRows,focusQueue,locateCurrent,navigateChapters,enterQueue,navigateQueue,changeQueue,undoRemoval,revealCurrent}
 }

@@ -37,7 +37,7 @@ export async function startMediaServer(networkFile,qualityDir) {
       execFileSync('ffmpeg',['-v','error','-y','-i',fileURLToPath(movie),'-map','0','-vf','scale=2560:1440','-c','copy','-c:v','libx264','-preset','ultrafast','-g','48',original])
       fixture.editionFiles={'stream-A':original}
     }
-    if (!fixture.hd && !fixture.compatibleHls && process.env.WAVEFLOW_ADAPTIVE!=='1') {
+    if (!fixture.hd && !fixture.compatibleHls && process.env.WAVEFLOW_LIMITED_QUALITY!=='1') {
       fixture.rejectedRate=500000
       fixture.profiles.push({resolution:'360p',bitrate:fixture.rejectedRate})
     }
@@ -52,6 +52,9 @@ export async function startMediaServer(networkFile,qualityDir) {
   const poster=execFileSync('ffmpeg',['-v','error','-i',fileURLToPath(movie),'-frames:v','1','-f','image2pipe','-vcodec','mjpeg','pipe:1'])
   const server=createServer((request,response)=>{
     const url=new URL(request.url,'http://localhost')
+    if (fixture.cardReads && /\/(Images|Videos)\//i.test(url.pathname)) {
+      fixture.cardReads.push(url.pathname)
+    }
     if (url.pathname.startsWith('/dlna/')) {
       void handleDlna(request,response,url.pathname,fixture,poster)
       return

@@ -340,7 +340,9 @@ class SavedRecoveryTest {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             waitUntil(10_000) { !source.listingServers && !source.restoring }
-            check(source.servers.isEmpty() && source.downloads.isEmpty())
+            check(source.servers.isEmpty())
+            val existing = source.downloads.toList()
+            check(existing.all { it.account == null && !source.resumable(it) })
             repeat(2) { index ->
                 if (index > 0) {
                     onMain { source.disconnect() }
@@ -361,7 +363,17 @@ class SavedRecoveryTest {
             }
             assertEquals(2, tasks.map { it.account }.distinct().size)
             onMain { source.resumeAll() }
-            waitUntil(24_000) { !source.running && source.downloads.isEmpty() }
+            try {
+                waitUntil(24_000) { !source.running && source.downloads == existing }
+            } catch (failure: AssertionError) {
+                val status = source.downloads.filter { task -> tasks.any { it.id == task.id } }.map { task ->
+                    task.error?.let { context.resources.getResourceEntryName(it) } to task.received
+                }
+                throw AssertionError("running=${source.running} requests=${streams.get()} tasks=$status", failure)
+            }
+            for (previous in existing) {
+                assertEquals(previous.received, File(app.filesDir, "downloads/${previous.id}.part").length())
+            }
             assertEquals(saved.last().id, source.activeServer?.id)
             assertEquals(4, streams.get())
             for (task in tasks) {

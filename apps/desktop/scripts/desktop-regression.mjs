@@ -18,6 +18,7 @@ const smokeP0=[
   ['bitmap-subs',{WAVEFLOW_SUB_BITMAP:'1'}],
   ['subtitle-editions',{WAVEFLOW_SUB_EDITIONS:'1'}],
   ['progress',{WAVEFLOW_SHELF_SYNC:'1'}],
+  ['spoilers',{WAVEFLOW_SHELF_SYNC:'1',WAVEFLOW_HIDE_SPOILERS:'1'}],
   ['replay',{WAVEFLOW_SHELF_SYNC:'replay'}],
   ['offline',{WAVEFLOW_OFFLINE:'1'}],
   ['local-first',{WAVEFLOW_LOCAL_FIRST:'1'}],
@@ -26,7 +27,9 @@ const smokeP0=[
 const smokeP1=[
   ['long-queue',{WAVEFLOW_LONG_QUEUE:'1'}],
   ['bookmarks',{WAVEFLOW_BOOKMARKS:'1'}],
+  ['review-layout',{WAVEFLOW_REVIEW_LAYOUT:'1'}],
   ['settings',{WAVEFLOW_SETTINGS:'1'}],
+  ['picture-menu',{WAVEFLOW_MENUS:'1'}],
   ['specials',{WAVEFLOW_MOVIE_GROUPS:'special'}],
   ['limited',{WAVEFLOW_BENCH_NEXT:'limited'}],
   ['fallback',{WAVEFLOW_BENCH_NEXT:'fallback'}],
@@ -54,6 +57,7 @@ const p1=[
   ...smokeP1,
   ['alignment',{WAVEFLOW_ALIGN:'1'}],
   ['alignment-stream',{WAVEFLOW_ALIGN:'stream'}],
+  ['alignment-drift',{WAVEFLOW_ALIGN:'drift'}],
   ['cinema-tools',{WAVEFLOW_CINEMA_TOOLS:'1'}],
   ['poster-stream',{WAVEFLOW_POSTER_STREAM:'1'}],
   ['large-home',{WAVEFLOW_LOCAL_FIRST:'large'}],
@@ -61,14 +65,16 @@ const p1=[
   ['audio-editions',{WAVEFLOW_AUDIO_EDITIONS:'1'}],
   ['ecosystem',{WAVEFLOW_ECOSYSTEM:'1'}],
   ['dlna',{WAVEFLOW_DLNA:'1'}],
-  ['adaptive-quality',{WAVEFLOW_QUALITY:'1',WAVEFLOW_ADAPTIVE:'1'}],
-  ['adaptive-dual',{WAVEFLOW_QUALITY:'1',WAVEFLOW_ADAPTIVE:'1',WAVEFLOW_QUALITY_DUAL:'1'}],
+  ['limited-quality',{WAVEFLOW_QUALITY:'1',WAVEFLOW_LIMITED_QUALITY:'1'}],
+  ['limited-dual',{WAVEFLOW_QUALITY:'1',WAVEFLOW_LIMITED_QUALITY:'1',WAVEFLOW_QUALITY_DUAL:'1'}],
   ['local-strm',{WAVEFLOW_STRM:'1'}],
   ['discovery',{WAVEFLOW_DISCOVERY:'1'}],
   ['movie-groups',{WAVEFLOW_MOVIE_GROUPS:'1'}],
   ['auto-library',{WAVEFLOW_AUTO_LIBRARY:'1'}],
   ['auto-batch',{WAVEFLOW_AUTO_LIBRARY:'batch'}],
   ['seasons',{WAVEFLOW_SEASON_CHECK:'1'}],
+  ['season-folders',{WAVEFLOW_SEASON_FOLDERS:'1'}],
+  ['detail-focus',{WAVEFLOW_DETAIL_FOCUS:'1'}],
   ['next-opening',{WAVEFLOW_BENCH_NEXT:'opening'}],
   ['next-recovery',{WAVEFLOW_BENCH_NEXT:'recovery'}],
   ['playback-perf',{WAVEFLOW_PLAYBACK_PERF:'1'}],
@@ -156,6 +162,8 @@ async function selectCases(mode,args) {
   if (mode==='--only') {
     const cases=new Map([...p0,...p1,...batches.get('--performance')])
     cases.set('buffer',{WAVEFLOW_BUFFER_TEST:'1'})
+    cases.set('poster-rebase',{...cases.get('library'),WAVEFLOW_POSTER_REBASE:'1'})
+    cases.set('timeline-restart',{WAVEFLOW_DUAL_ASS:'1',WAVEFLOW_LOCAL_FIRST:'timeline'})
     cases.set('desktop-instance',{WAVEFLOW_TEST_INSTANCE:String(process.pid)})
     cases.set('startup',{WAVEFLOW_BUFFER_TEST:'startup'})
     const builtPlayer={

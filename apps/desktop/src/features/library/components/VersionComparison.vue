@@ -7,9 +7,11 @@ import type {Card,Details,Version} from '@/shared/media/domain'
 import {byteSize,streamRate} from '@/shared/media/playbackStats'
 import {useCinema} from '../composables/cinemaContext'
 import {fileKey} from '../model/movieGroups'
+import {preferenceScopes,readPreference} from '@/shared/media/preferences'
+import {recommendVersion} from '../model/versionChoice'
 
 const {selectionSource,sourceNames,work,props,emit}=useCinema()
-const {t}=useI18n()
+const {t,locale}=useI18n()
 const dialog=ref<HTMLDialogElement>()
 const fetched=shallowRef(new Map<string,Version[]>())
 const pending=new Set<string>()
@@ -22,6 +24,13 @@ const rows=computed(()=>copies.value.flatMap(({id,item})=>{
 }))
 const rates=computed(()=>rows.value.map(row=>row.version?.bitrate||0))
 const pixels=computed(()=>rows.value.map(row=>(row.version?.width||0)*(row.version?.height||0)))
+const display=ref({width:0,height:0})
+const recommendation=computed(()=>recommendVersion(rows.value.map(({id,item,version})=>{
+  const scopes=preferenceScopes({...item,id},version?.id)
+  return {version,offline:props.unavailable.has(id),
+    audio:readPreference(localStorage,scopes,'preferredAudio')??'original',
+    subtitle:readPreference(localStorage,scopes,'preferredSub')??(locale.value==='zh-CN'?'zh':locale.value==='zh-TW'?'zh-Hant':'en')}
+}),display.value))
 function label(values:number[],value:number,low=false){
   if(!value || values.some(entry=>!entry) || Math.min(...values)===Math.max(...values)){return false}
   return low?Math.min(...values)===value:Math.max(...values)===value
@@ -33,6 +42,7 @@ function close(){
 }
 onBeforeUnmount(close)
 function open(){
+  display.value={width:screen.width*devicePixelRatio,height:screen.height*devicePixelRatio}
   dialog.value?.showModal()
   const operation=++revision
   const queue=copies.value.filter(hit=>!props.unavailable.has(hit.id) && hit.item.key.startsWith('video:') &&
@@ -75,7 +85,8 @@ function choose(row:{id:string;item:Card;current:boolean;version?:Version}){
             <span>{{[streamRate(row.version.bitrate??null),row.version.size?byteSize(row.version.size):''].filter(Boolean).join(' · ')||'—'}}</span>
             <small>{{t('cinemaTools.sound')}}</small><span>{{row.version.info?.audio.join(' / ')||'—'}}</span>
             <small>{{t('cinemaTools.subs')}}</small><span>{{row.version.info?.subtitles.join(' / ')||'—'}}</span>
-            <em v-if="label(pixels,pixels[index])">{{t('cinemaTools.fine')}}</em>
+            <em v-if="recommendation?.index===index" data-testid="version-recommendation">{{t('cinemaTools.recommend.'+recommendation.reason)}}</em>
+            <em v-else-if="label(pixels,pixels[index])">{{t('cinemaTools.fine')}}</em>
             <em v-else-if="label(rates,rates[index],true)">{{t('cinemaTools.small')}}</em>
           </template>
           <span v-else>{{props.unavailable.has(row.id)?t('offline'):row.item.detail}}</span>

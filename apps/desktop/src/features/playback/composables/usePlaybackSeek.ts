@@ -1,4 +1,5 @@
 import { Pause, Play, RotateCcw, RotateCw } from 'lucide-vue-next'
+import { watch } from 'vue'
 import { clock } from '@/shared/media/domain'
 import type { PlaybackState } from './usePlaybackState'
 import type { PlaybackCallbacks } from '../model/session'
@@ -54,8 +55,15 @@ export function usePlaybackSeek(model:PlaybackState,
     void seek(currentPosition.value+(forward?forwardStep:-backStep),t(forward?'settings.forwardStep':'settings.backStep'))
   }
 
-  /** 将定位范围限制在当前时长内，拖动过程中只更新预览。 */
-  async function seek(position:number,label?:string) {
+  watch(()=>seekClock.value.origin,(origin,_,cleanup)=>{
+    if (origin!==undefined) {
+      notice.value?.clear()
+      const timer=window.setTimeout(()=>{seekClock.value.origin=undefined},5000)
+      cleanup(()=>window.clearTimeout(timer))
+    }
+  },{flush:'sync'})
+
+  async function seek(position:number,label?:string,kind?:'timeline'|'point',from?:number) {
     const icon=position<currentPosition.value?RotateCcw:RotateCw
     if (recoveryTimeline.value) {
       recoveryTimeline.value.seek(position,Date.now())
@@ -74,7 +82,7 @@ export function usePlaybackSeek(model:PlaybackState,
     runtime.lastSeek=target
     undoIntro.value=undefined
     window.clearTimeout(runtime.undoTimer)
-    const serial=seekClock.value.begin(target)
+    const serial=seekClock.value.begin(target,from??seekClock.value.target??state.value.position,kind)
     scrubbing.value=undefined
     runtime.seekQueue=runtime.seekQueue.then(async()=>{
       if (serial!==seekClock.value.serial || runtime.closing) {
@@ -89,7 +97,7 @@ export function usePlaybackSeek(model:PlaybackState,
         return
       }
       seekClock.value.sent(serial,performance.now())
-      if (label) {
+      if (label && !kind) {
         notice.value?.show(icon,label,clock(target))
       }
       runtime.nextSave=0

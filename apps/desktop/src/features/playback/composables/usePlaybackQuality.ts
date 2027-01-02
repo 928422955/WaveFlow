@@ -1,7 +1,5 @@
 import { watch } from 'vue'
-import { QualityMonitor, profileId, qualityName } from '../model/autoQuality'
-import { MonitorPlay } from 'lucide-vue-next'
-import { type Snapshot } from '@/shared/media/domain'
+import { profileId } from '../model/quality'
 import type { PlaybackState } from './usePlaybackState'
 import { playbackRequest } from '../services/playback'
 import type { PlaybackCallbacks } from '../model/session'
@@ -11,67 +9,11 @@ export function usePlaybackQuality(model:PlaybackState,
   callbacks:Pick<PlaybackCallbacks,'remember'|'start'>) {
   const {remember,start}=callbacks
   const {
-    runtime,t,state,panel,notice,matching,mountedSubs,externalSubs,applying,playbackId,syncEnabled,versions,
-    version,scrubbing,seekClock,currentPosition,ready,primarySubtitle,selectedSub,currentAudioProfile,sdr,
-    stereo,automaticQuality,renditions,rendition,qualityStatus,qualityFailure,progressKey
+    runtime,state,panel,playbackId,syncEnabled,version,scrubbing,seekClock,currentPosition,ready,
+    currentAudioProfile,sdr,stereo,renditions,rendition,qualityStatus,qualityFailure,progressKey
   }=model
 
-  /** 原画起播，按本次播放显式启用；手选任意档位即停止自动调整。 */
-  function chooseQuality(id:string) {
-    if (qualityStatus.value==='switching') {
-      return
-    }
-    automaticQuality.value=id==='auto'
-    runtime.qualityMonitor=new QualityMonitor()
-    if (automaticQuality.value || id===(rendition.value?profileId(rendition.value):'direct')) {
-      notice.value?.show(MonitorPlay,t('quality'),automaticQuality.value?t('autoQuality'):rendition.value?qualityName(rendition.value):t('directQuality'))
-      return
-    }
-    void switchQuality(id)
-  }
-
-
-  /** 只自动重开能按文件标识恢复的外挂轨，避免把临时轨号带到另一条流。 */
-  function resumableSubtitles(snap:Snapshot) {
-    for (const [id,field] of [[selectedSub.value,'assrt'],[snap.secondarySubtitle,'secondaryFile']] as const) {
-      if (!id) {
-        continue
-      }
-      const file=externalSubs.get(id)
-      if (file && localStorage.getItem(progressKey(field))===JSON.stringify(file)) {
-        continue
-      }
-      if (field==='secondaryFile' || file || Object.values(mountedSubs.value).includes(id) || primarySubtitle.value?.external) {
-        return false
-      }
-    }
-    return true
-  }
-
-  /** 轨道切换、拖动与暂停期间不主动重开，自动调整不改变用户保存的原画偏好。 */
-  function monitorQuality(snap:Snapshot,now:number) {
-    const signal=snap.signal
-    if (!signal || !automaticQuality.value || now<runtime.nextQualitySample || !ready.value || snap.seeking ||
-      snap.paused || snap.ended || snap.position<3 || snap.duration-snap.position<10 ||
-      applying.value || matching.value || !resumableSubtitles(snap) ||
-      qualityStatus.value==='switching' || panel.value || scrubbing.value!==undefined || seekClock.value.target!==undefined) {
-      return
-    }
-    const currentRate=rendition.value?.bitrate || versions.value.find(entry=>entry.active)?.bitrate ||
-      (signal.videoBitrate??0)+(signal.audioBitrate??0)
-    const target=runtime.qualityMonitor.next(now,renditions.value,{
-      conserve:snap.conserve,
-      currentRate,transcoding:!!rendition.value,cache:snap.cache,buffering:snap.buffering,speed:snap.speed,decoderDropped:snap.decoderDropped,
-      bytesPerSecond:signal.bytesPerSecond??0,edge:Math.min(snap.width,snap.height),
-      display:Math.round(Math.min(screen.width,screen.height)*window.devicePixelRatio)
-    })
-    if (target) {
-      void switchQuality(profileId(target))
-    }
-  }
-
-  /** 先协商再切换，失败时不重开原片；成功后按最新播放时钟恢复。 */
-  async function switchQuality(id:string) {
+  async function chooseQuality(id:string) {
     const choice=renditions.value.find(entry=>profileId(entry)===id)
     if (qualityStatus.value==='switching' || !ready.value || !state.value?.loaded || state.value.seeking ||
       seekClock.value.target!==undefined || scrubbing.value!==undefined || (!choice && id!=='direct') ||
@@ -82,10 +24,9 @@ export function usePlaybackQuality(model:PlaybackState,
       const session=playbackId.value
       qualityStatus.value='switching'
       try {
-        await playbackRequest('prepare_quality',{generation:session,quality:choice,stereo:stereo.value,sdr:sdr.value,automatic:automaticQuality.value})
+        await playbackRequest('prepare_quality',{generation:session,quality:choice,stereo:stereo.value,sdr:sdr.value})
       } catch (error) {
         if (session===playbackId.value && !runtime.closing) {
-          automaticQuality.value=false
           if (error==='cancelled') {
             qualityStatus.value='ready'
             return
@@ -142,6 +83,6 @@ export function usePlaybackQuality(model:PlaybackState,
   })
 
   return {
-    chooseQuality,monitorQuality,switchVersion
+    chooseQuality,switchVersion
   }
 }

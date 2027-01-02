@@ -49,7 +49,8 @@ internal fun localAddress(host: String): Boolean {
     }
     val ip = InetAddresses.parseNumericAddress(host)
     if (ip is Inet4Address) {
-        return ip.hostAddress == host && (ip.isSiteLocalAddress || (BuildConfig.DEBUG && host == "127.0.0.1"))
+        val loopback = host == "127.0.0.1" && (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "benchmark")
+        return ip.hostAddress == host && (ip.isSiteLocalAddress || loopback)
     }
     return (ip.address[0].toInt() and 0xfe) == 0xfc
 }

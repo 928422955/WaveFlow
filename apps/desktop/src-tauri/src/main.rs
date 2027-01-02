@@ -11,6 +11,7 @@ mod display;
 #[cfg(all(test, windows))]
 mod fn_progress_test;
 mod lifecycle;
+mod network_clock;
 mod pgs;
 mod picture_in_picture;
 mod play_cmds;
@@ -235,8 +236,10 @@ fn main() {
             let shell = desktop_shell::Shell::new(dir.clone());
             let _ = shell.restore(&window);
             app.manage(shell);
+            let timelines = subtitle_calibration::memory::Store::open(dir.join("timelines.json"));
             let catalog = Arc::new(Catalog::open(dir, service)?);
             app.manage(Desktop {
+                timelines: Mutex::new(timelines),
                 shaders,
                 shader_cache: cache.map(|root| root.join("mpv-shaders")),
                 engine_init: tokio::sync::Mutex::new(()),
@@ -327,6 +330,8 @@ fn main() {
             subtitle_alignment::alignment_available,
             subtitle_alignment::subtitle_alignment,
             subtitle_calibration::subtitle_calibrate,
+            subtitle_calibration::memory::subtitle_timeline,
+            subtitle_calibration::memory::timeline_saved,
             subtitle_cmds::subtitle_preview,
             subtitle_cmds::subtitle_review_key,
             sources_cmds::sources,
@@ -336,6 +341,7 @@ fn main() {
             directory_cmds::browse,
             directory_cmds::directory_snapshot,
             directory_cmds::browse_first,
+            directory_cmds::inspect_season_folder,
             directory_cmds::directory_page,
             directory_cmds::search_titles,
             directory_cmds::library_picks,

@@ -1,12 +1,13 @@
 import { assert, spawn, execFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync, rm, once, createSocket, basename, dirname, resolve, fileURLToPath, sleep, createServer, serveBuild, chromium, startMediaServer, bufferBenchmark, makeBenchmarkFilm, playbackPerformance, localFirst, largeHome, coldHome, subtitleServer, verifyFiltering, recordLibrarySample, root, fixture, testRoot, sandbox, exe, webPort, webOrigin, checks, errors, chosenPicture, app, browser, page, vite, mediaServer, launchCopy, subtitleFixture, subtitleMock, stage, until, syncWarnings, expectSilentSync, freePort, startRenderer, launch, restartLibrary, by, expectNotice, settings, closeSettings, verifyPanelScroll, assertSingleHighlight, requestSourceRemoval, assertTransportLayout, dropEvent, captureWindow, verifyComposite, preview, snapshot, signal, verify, add, playbackResources, verifyPlaybackResources, benchmarkSwitch, setStage, setMediaServer, setSubtitleFixture } from './runtime.mjs'
 import { stableLoopPoint } from './queue.mjs'
+import { watchTimeline } from './timeline.mjs'
 
 export async function runPhaseB() {
   if (process.env.WAVEFLOW_QUALITY==='1') {
     setStage('quality-original')
     setMediaServer(await startMediaServer(undefined,sandbox))
     const qualityServer=mediaServer.fixture
-    const adaptive=process.env.WAVEFLOW_ADAPTIVE==='1'
+    const limited=process.env.WAVEFLOW_LIMITED_QUALITY==='1'
     const dual=process.env.WAVEFLOW_QUALITY_DUAL==='1'
     /** 分辨率切换和同档码率调整分开操作，失败场景不等待被拒绝的目标生效。 */
     async function selectQuality(choice) {
@@ -42,6 +43,9 @@ export async function runPhaseB() {
     }
     /** 画质选择后面板保持打开，需要时用 Esc 关闭以恢复播放器快捷键。 */
     async function closePicture() {
+      if (await by('picture-back').count()) {
+        await by('picture-back').click()
+      }
       if (await by('picture-panel').count()) {
         await page.keyboard.press('Escape')
         await by('picture-panel').waitFor({state:'detached'})
@@ -97,14 +101,14 @@ export async function runPhaseB() {
         qualityServer.profiles.push({resolution,bitrate:250000+index*200000})
       }
     }
-    if (adaptive) {
+    if (limited) {
       qualityServer.limitedLink={files:new Map(),active:new Map(),overlaps:0,delay:750}
     }
     await add('fn','Cinema',mediaServer.url+'/')
     await by('quick-play').click()
     await until(async()=> (await snapshot()).position>0.3)
-    if (adaptive) {
-      setStage('adaptive-original')
+    if (limited) {
+      setStage('limited-original')
       assert.equal((await snapshot()).height,720)
       assert(!qualityServer.created)
       if (dual) {
@@ -115,12 +119,32 @@ export async function runPhaseB() {
         await stableLoopPoint(1)
         await by('toggle').click()
       }
+      const verifyOriginal=await watchTimeline('limited-original-clock')
+      const stalled=await until(async()=>{
+        const status=await snapshot()
+        assert(!qualityServer.created)
+        assert.equal(status.height,720)
+        return status.buffering && status.position>1 && status
+      },18000)
+      await sleep(1200)
+      qualityServer.limitedLink.delay=0
+      const resumed=await until(async()=>{
+        const status=await snapshot()
+        assert.equal(status.height,720)
+        assert(!qualityServer.created)
+        return !status.buffering && status.position>stalled.position+0.5 && status
+      },10000)
+      assert(!(await signal()).transcoding)
+      await verifyOriginal()
+      checks.push({stage,stalled:stalled.position,resumed:resumed.position,transcodes:qualityServer.created??0})
+      await page.keyboard.press('Shift')
       await by('picture').click()
       await by('quality').click()
-      await by('quality-auto').click()
-      await page.keyboard.press('Escape')
-      await by('picture-panel').waitFor({state:'detached'})
-      setStage('adaptive-decode')
+      assert.equal(await by('quality').getAttribute('data-value'),'direct')
+      assert.equal(await by('quality-auto').count(),0)
+      setStage('manual-decode')
+      const verifyTimeline=await watchTimeline('manual-clock')
+      await by('quality-360p').click()
       const decoded=await until(async()=>{
         const status=await snapshot()
         return status.loaded && !status.seeking && !status.paused && status.height===360 && status
@@ -129,14 +153,17 @@ export async function runPhaseB() {
       if (dual) {
         assert(decoded.tracks.some(track=>track.selected && track.calibrated && track.title==='zh.srt'))
         assert(decoded.tracks.some(track=>track.id===decoded.secondarySubtitle && track.title==='en.srt'))
-        checks.push('adaptive-dual-files')
+        checks.push('manual-dual-files')
       }
       assert((await signal()).transcoding)
       assert(decoded.position>=qualityServer.qualityRequest.startTimestamp-0.2)
       await until(async()=> (await snapshot()).position>decoded.position+1)
+      await verifyTimeline()
       assert.equal(qualityServer.created,1)
-      await by('picture').click()
-      assert.equal(await by('quality').getAttribute('data-value'),'auto')
+      if (!await by('picture-panel').count()) {
+        await by('picture').click()
+      }
+      assert.equal(await by('quality').getAttribute('data-value'),'360p')
       qualityServer.limitedLink=undefined
       await by('quality').click()
       await by('quality-direct').click()
@@ -244,7 +271,7 @@ export async function runPhaseB() {
       await by('quality').click()
       assert.equal(await by('quality-360p').count(),1)
       assert.equal(await by('quality-480p').count(),1)
-      assert.equal(await by('quality-menu').locator('.choice-entry').count(),4)
+      assert.equal(await by('quality-menu').locator('.choice-entry').count(),3)
       assert.equal(qualityServer.masterReads,1)
       assert(!qualityServer.segmentsRead)
       checks.push(stage)
@@ -342,7 +369,7 @@ export async function runPhaseB() {
           const before=await snapshot()
           assert.equal(before.paused,paused)
           const menu=by('quality-menu')
-          assert.equal(await menu.locator('.choice-entry').count(),6)
+          assert.equal(await menu.locator('.choice-entry').count(),5)
           assert.equal(await menu.locator('.choice-entry[data-state=checked]').count(),1)
           if (paused && choice==='720p:3000000') {
             assert.equal(await by('quality-1080p').count(),1)
@@ -582,17 +609,15 @@ export async function runPhaseB() {
     assert.equal(qualityServer.streamQueries,separateBefore+1)
     assert.equal(qualityServer.qualityQueries,1)
     checks.push(stage)
-    setStage('quality-auto-paused')
+    setStage('quality-original-paused')
     await by('quality').click()
-    await by('quality-auto').click()
-    await until(async()=>await by('quality').getAttribute('data-value')==='auto')
+    assert.equal(await by('quality-auto').count(),0)
+    assert.equal(await by('quality').getAttribute('data-value'),'direct')
     const jobs=qualityServer.created
     await sleep(350)
     assert.equal(qualityServer.created,jobs)
     assert.equal((await snapshot()).height,720)
-    await by('quality').click()
-    await by('quality-direct').click()
-    await until(async()=>await by('quality').getAttribute('data-value')==='direct')
+    await page.keyboard.press('Escape')
     checks.push(stage)
     setStage('quality-exit-during-prepare')
     qualityServer.holdTranscode=true

@@ -175,7 +175,7 @@ try {
         Invoke-Suite 'PlayerLayoutTest#gestureShortcuts' 1 @('-e','isolated','true')
         Invoke-Suite 'PlayerLayoutTest#rateMenu' 1 @('-e','isolated','true')
         Invoke-Suite 'HomeCacheTest' 4 @()
-        Invoke-Suite 'SubtitleSearchTest' 8 @('-e','fixture','true')
+        Invoke-Suite 'SubtitleSearchTest' 9 @('-e','fixture','true','-e','isolated','true')
         Invoke-Suite 'CollectionTest' 3 @('-e','isolated','true')
         Invoke-Suite 'StreamRecoveryTest' 6 @('-e','fixture','true','-e','isolated','true')
         Invoke-Suite 'PosterMotionTest' 1 @('-e','isolated','true')

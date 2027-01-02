@@ -1,10 +1,26 @@
 package dev.waveflow.android
 
 import android.content.SharedPreferences
+import dev.jdtech.mpv.MPVLib
 import java.util.Locale
 import uniffi.waveflow_mobile.PlaybackChapter
 
 internal data class ChapterSkip(val start: Int, val end: Int, val credits: Boolean)
+
+/** 优先使用服务端标记，否则读取封装内章节；限制异常文件的轨道查询开销。 */
+internal fun MPVLib.readChapters(remote: List<PlaybackChapter>, duration: Int): List<PlaybackChapter> {
+    if (chapterSkips(remote, duration.takeIf { it > 0 } ?: Int.MAX_VALUE).isNotEmpty()) {
+        return remote
+    }
+    val count = (getPropertyInt("chapter-list/count") ?: 0).coerceIn(0, 128)
+    return (0 until count).mapNotNull { index ->
+        val time = getPropertyDouble("chapter-list/$index/time") ?: return@mapNotNull null
+        if (!time.isFinite()) {
+            return@mapNotNull null
+        }
+        PlaybackChapter(time.toInt(), getPropertyString("chapter-list/$index/title").orEmpty())
+    }.ifEmpty { remote }
+}
 
 /** 保存媒体服务器章节，离线与下载恢复时不再请求元数据。 */
 internal fun SharedPreferences.Editor.putChapters(key: String, chapters: List<PlaybackChapter>): SharedPreferences.Editor =
@@ -35,9 +51,10 @@ internal fun chapterSkips(chapters: List<PlaybackChapter>, duration: Int): List<
     }
     val ordered = orderedChapters(chapters, duration)
     return ordered.mapIndexedNotNull { index, chapter ->
-        val credits = when (chapter.title.trim().lowercase(Locale.ROOT)) {
-            "intro", "introstart", "opening", "op", "片头", "片頭", "开场", "片头曲" -> false
-            "credits", "creditsstart", "end credits", "ending", "ed", "片尾", "片尾曲" -> true
+        val label = chapter.title.trim().lowercase(Locale.ROOT).replace("_", " ").replace("-", " ")
+        val credits = when (label) {
+            "intro", "introstart", "intro start", "opening", "opening credits", "op", "片头", "片頭", "开场", "片头曲", "片頭曲" -> false
+            "credits", "creditsstart", "credits start", "end credits", "closing credits", "ending", "ed", "片尾", "片尾曲" -> true
             else -> return@mapIndexedNotNull null
         }
         val end = ordered.getOrNull(index + 1)?.second ?: if (credits) { duration } else { return@mapIndexedNotNull null }

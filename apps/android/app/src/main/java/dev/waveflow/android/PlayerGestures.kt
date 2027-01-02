@@ -143,8 +143,8 @@ internal class PlayerControls {
 
     /** 手指松开才发出单次精确定位，系统取消手势时丢弃预览。 */
     fun finish(player: LocalPlayer, commit: Boolean) {
-        if (commit) {
-            preview?.let(player::seek)
+        if (commit && player.ready && !player.failed && !player.closing && !player.completed) {
+            preview?.takeUnless { it == origin || it == player.displaySeconds }?.let(player::seek)
         }
         scrubbing = false
         dragging = false
@@ -159,7 +159,12 @@ internal fun PlayerGestures(player: LocalPlayer, controls: PlayerControls, windo
     val toggle = stringResource(R.string.toggle_controls)
     val vibration = LocalHapticFeedback.current
     DisposableEffect(player, controls) {
-        onDispose { controls.releaseHold(player) }
+        onDispose {
+            controls.releaseHold(player)
+            if (controls.scrubbing || controls.dragging) {
+                controls.finish(player, false)
+            }
+        }
     }
     val initial = remember(window) { window.attributes.screenBrightness }
     DisposableEffect(window) {

@@ -6,7 +6,9 @@ import Artwork from './Artwork.vue'
 import ListFilters from './ListFilters.vue'
 import ListCorrections from './ListCorrections.vue'
 import {usePicks} from '../composables/usePicks'
-import {entryKey} from '../model/lists'
+import {entryKey,type Entry} from '../model/lists'
+import {fileKey} from '../model/movieGroups'
+import {episodeMask,hideSpoilers} from '@/shared/media/spoilers'
 
 const {t}=useI18n()
 const dialog=ref<HTMLDialogElement>()
@@ -15,6 +17,11 @@ const {store,library,tab,rule,rows,manual,list,selectedTab,selection,selecting,c
 const {sources,active,smart,indexed}=library
 const tabs={filter:Filter,tonight:Clapperboard,following:Tv,later:Bookmark}
 const target=computed(()=>rows.value[tonight.value])
+function mask(row:Entry) {
+  if (hideSpoilers.value) {
+    return episodeMask(row.item,library.movies.progress.value.get(fileKey(row.id,row.item.key)),row)
+  }
+}
 const dragged=ref(-1)
 const canCorrect=computed(()=>smart.value && selection.value.length && selection.value.every(row=>row.id===active.value?.id && indexed.value.some(record=>record.item.key===row.item.key)))
 const naming=ref(false)
@@ -50,7 +57,7 @@ onMounted(()=>dialog.value?.showModal())
           <component :is="icon"/>{{t('picks.'+id)}}
         </button>
         <button v-for="dest in store.lists.slice(1)" :key="dest.id" :aria-pressed="tab===dest.id" data-testid="user-list" @click="choose(dest.id)">
-          <span v-if="dest.cover" class="thumb"><Artwork :id="dest.cover.id" :item="dest.cover.item" poster/></span>
+          <span v-if="dest.cover" class="thumb"><Artwork :id="dest.cover.id" :item="mask(dest.cover)?.art??dest.cover.item" poster/></span>
           <Filter v-else-if="dest.rule"/>{{dest.name}}
         </button>
       </nav>
@@ -68,8 +75,8 @@ onMounted(()=>dialog.value?.showModal())
       </div>
       <template v-if="!store.prompt.length">
         <section v-if="target && tab==='tonight'" class="tonight row">
-          <div class="art"><Artwork :item="target.item" :id="target.id" poster/></div>
-          <div><h2>{{target.item.name}}</h2><p>{{target.item.feature?.genres?.join(' · ')}} {{target.item.feature?.minutes?t('minutes',{n:target.item.feature.minutes}):''}}</p>
+          <div class="art"><Artwork :item="mask(target)?.art??target.item" :id="target.id" poster/></div>
+          <div><h2>{{mask(target)?.name??target.item.name}}</h2><p>{{target.item.feature?.genres?.join(' · ')}} {{target.item.feature?.minutes?t('minutes',{n:target.item.feature.minutes}):''}}</p>
             <div class="row"><button class="primary" @click="play([target])"><Play/>{{t('picks.play')}}</button>
               <button @click="nextPick">{{t('picks.again')}}</button><button @click="store.prompt=[target]"><Plus/>{{t('picks.add')}}</button></div>
           </div>
@@ -96,8 +103,8 @@ onMounted(()=>dialog.value?.showModal())
               <button class="card" :draggable="!!manual" :aria-pressed="chosen.has(entryKey(row))" data-testid="pick-card"
                 @dragstart="dragged=index" @dragover.prevent @drop.prevent="reorder(dragged,index)" @dragend="dragged=-1"
                 @contextmenu.prevent="store.prompt=[row]" @click="click(row)">
-                <span class="art"><Artwork :item="row.item" :id="row.id" poster/><Check v-if="chosen.has(entryKey(row))"/></span>
-                <span class="cut">{{row.episode && row.series && row.season!=null?row.series+' · S'+row.season+'E'+row.episode:row.item.name}}</span>
+                <span class="art"><Artwork :item="mask(row)?.art??row.item" :id="row.id" poster/><Check v-if="chosen.has(entryKey(row))"/></span>
+                <span class="cut">{{mask(row)?.name??(row.episode && row.series && row.season!=null?row.series+' · S'+row.season+'E'+row.episode:row.item.name)}}</span>
                 <small class="cut">{{[sourceName(row.id),row.item.detail].filter(Boolean).join(' · ')}}</small>
                 <small v-if="row.remaining">{{t('picks.episodes',{last:row.latest,count:row.remaining})}}</small>
                 <small v-if="row.gaps">{{t('picks.missing',{count:row.gaps})}}</small>

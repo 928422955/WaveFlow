@@ -1,7 +1,12 @@
 export default {
+  subFilter:{bilingual:'中英雙語',untagged:'未標示語言'},
+  applyDrift:'套用漸進校準 · {first} → {last} 秒',
+  syncStore:'記住本片',
+  syncStored:'已記住',
+  syncIdentityMissing:'無法確認影片或字幕版本，僅本次生效',
   alignDialogue:'自動對齊',
   analyzingDialogue:'正在比對台詞…',
-  alignmentUnknown:'未找到固定偏移',
+  alignmentUnknown:'無法可靠對齊',
   alignmentMatches:'台詞已對齊',
   applyOffset:'套用偏移 {offset} 秒',
   syncAll:'整部',

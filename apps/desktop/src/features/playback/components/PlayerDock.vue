@@ -19,9 +19,9 @@ const {
 <template>
   <Transition name="controls">
     <footer :ref="ui.controls" v-show="!failure && (!immersive || secondsLeft>0)" :class="{reserved:immersive && secondsLeft>0}">
-      <PlaybackTimeline :timeline="timeline" :mini="mini" :can-seek="canSeek" :chapters="chapters" :bookmarks="bookmarks"
+      <PlaybackTimeline :timeline="timeline" :mini="mini" :can-seek="canSeek" :chapters="chapters" :bookmarks="bookmarks" :names="ui.bookmarkNames.value"
         @begin="beginDrag" @end="endDrag" @hover="hoverTime" @leave="hovering=undefined"
-        @cancel="abortDrag" @scrub="scrubbing=$event" @seek="seek($event)"/>
+        @cancel="abortDrag" @scrub="scrubbing=$event" @seek="seek($event,undefined,'timeline')"/>
       <div v-if="resumeAt" class="row prompt">
         <History/><span class="spacer">{{t('resume',{time:clock(resumeAt)})}}</span>
         <button class="accent" data-testid="resume" @click="resume(resumeAt)"><Play fill="currentColor"/>{{t('continuePlay')}}</button>

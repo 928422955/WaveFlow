@@ -2,11 +2,10 @@
 import { computed, toRefs } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ChoiceMenu from '@/components/ChoiceMenu.vue'
-import { profileId, qualityGroups, qualityName, qualityRate, resolutionLabel, type Quality, type QualityStatus } from '../model/autoQuality'
+import { profileId, qualityGroups, qualityName, qualityRate, resolutionLabel, type Quality, type QualityStatus } from '../model/quality'
 import { qualityLabel, type Snapshot, type Version } from '@/shared/media/domain'
 
 const props=defineProps<{
-  automaticQuality:boolean
   rendition?:Quality
   renditions:Quality[]
   versions:Version[]
@@ -16,7 +15,7 @@ const props=defineProps<{
 }>()
 const emit=defineEmits<{choose:[id:string];version:[id:string];opened:[open:boolean]}>()
 const {t}=useI18n()
-const {automaticQuality,rendition,renditions,versions,state}=toRefs(props)
+const {rendition,renditions,versions,state}=toRefs(props)
 const qualityChoices=computed(()=>{
   const current=rendition.value
   return current && !renditions.value.some(entry=>profileId(entry)===profileId(current))
@@ -31,18 +30,12 @@ const activeQualityGroup=computed(()=>{
   return qualityGroupsList.value.find(group=>group.label===qualityName(current))
 })
 const resolutionValue=computed(()=>{
-  if (automaticQuality.value) {
-    return 'auto'
-  }
   if (!rendition.value) {
     return 'direct'
   }
   return activeQualityGroup.value?.label??'direct'
 })
 const bitrateValue=computed(()=>{
-  if (automaticQuality.value) {
-    return 'auto'
-  }
   return rendition.value?String(rendition.value.bitrate):'direct'
 })
 const originalQuality=computed(()=>{
@@ -50,20 +43,14 @@ const originalQuality=computed(()=>{
   const rate=original?.bitrate
   return [resolutionLabel(original),rate && rate>0?Number((rate/1000000).toFixed(1))+' Mbps':''].filter(Boolean).join(' · ')
 })
-/** 分辨率选择器只列原画、聚合后的分辨率档和自动，码率折叠到独立选择器。 */
 const resolutionOptions=computed(()=>{
   const options=[{value:'direct',label:t('directQuality'),detail:originalQuality.value}]
   for (const group of qualityGroupsList.value) {
     options.push({value:group.label,label:group.label,detail:''})
   }
-  options.push({value:'auto',label:t('autoQuality'),detail:''})
   return options
 })
-/** 码率选择器跟随当前分辨率；原画与自动模式仅展示不可切换的状态。 */
 const bitrateOptions=computed(()=>{
-  if (automaticQuality.value) {
-    return [{value:'auto',label:t('autoQuality'),detail:''}]
-  }
   if (!rendition.value) {
     const original=versions.value.find(entry=>entry.active)
     const rate=original?.bitrate
@@ -90,7 +77,7 @@ const versionOptions=computed(()=>versions.value.map(entry=>{
 
 /** 切换分辨率时优先沿用同码率档，没有对应档位就取该分辨率的最高码率。 */
 function chooseResolution(value:string) {
-  if (value==='direct' || value==='auto') {
+  if (value==='direct') {
     emit('choose',value)
     return
   }
@@ -124,7 +111,7 @@ function chooseBitrate(value:string) {
       </ChoiceMenu>
       <ChoiceMenu test-id="quality-bitrate" :options="bitrateOptions"
         :model-value="bitrateValue" :label="t('bitrate')"
-        :disabled="qualityStatus==='switching' || automaticQuality || !rendition"
+        :disabled="qualityStatus==='switching' || !rendition"
         @update:model-value="chooseBitrate" @opened="emit('opened',$event)">
         <span class="spacer">{{t('bitrate')}}</span>
       </ChoiceMenu>

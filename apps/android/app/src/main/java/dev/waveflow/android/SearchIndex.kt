@@ -10,29 +10,43 @@ import kotlinx.coroutines.ensureActive
 
 internal data class SearchDocument(val key: String, val text: String, val people: List<String> = emptyList())
 
+private val SearchDocument.body: String
+    get() = if (people.isEmpty()) { text } else {
+        buildString {
+            append(text.length).append(':').append(text)
+            for (name in people) {
+                append(name.length).append(':').append(name)
+            }
+        }
+    }
+
 /** 一个字符对应一个 FTS 位置，短语查询保留中文单字、连续子串和拼音片段，不解释用户输入的运算符。 */
-private fun positions(value: String): String = buildString {
+private val asciiPositions = Array(128) { code -> "x" + code.toChar().lowercaseChar().code.toString(36) + " " }
+
+private fun StringBuilder.appendPositions(value: String) {
     for (letter in value) {
-        append('x')
-        append(letter.uppercaseChar().lowercaseChar().code.toString(36))
-        append(' ')
+        if (letter.code < asciiPositions.size) {
+            append(asciiPositions[letter.code])
+        } else {
+            append('x').append(letter.uppercaseChar().lowercaseChar().code.toString(36)).append(' ')
+        }
     }
 }
 
 /** 分隔标记阻止短语跨越原文、拼音和演员别名的边界。 */
 private fun SearchDocument.tokens(): String = buildString {
     val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
-    append(positions(normalized))
+    appendPositions(normalized)
     val aliases = searchReadings(normalized)
     if (aliases.isNotEmpty()) {
         append("end ")
-        append(positions(aliases))
+        appendPositions(aliases)
     }
     for (name in people) {
         val reading = searchReadings(Normalizer.normalize(name, Normalizer.Form.NFKC))
         if (reading.isNotEmpty()) {
             append("end ")
-            append(positions(reading))
+            appendPositions(reading)
         }
     }
 }
@@ -61,6 +75,7 @@ internal class SearchIndex(private val path: String = ":memory:") : Closeable {
 
     /** 片库变更时才比对当前账号，未改动的行复用原倒排记录，排序单独映射到新快照。 */
     suspend fun sync(owner: String, documents: List<SearchDocument>, complete: Boolean = true): Map<Long, Int> {
+        if (!complete && documents.isEmpty()) { return emptyMap() }
         val job = currentCoroutineContext()
         val pending = documents.indices.associateByTo(HashMap()) { documents[it].key }
         val ranks = HashMap<Long, Int>(documents.size)
@@ -68,15 +83,18 @@ internal class SearchIndex(private val path: String = ":memory:") : Closeable {
         val database = connection.value
         database.execSQL("BEGIN IMMEDIATE")
         try {
-            database.prepare("SELECT id, media, body FROM documents WHERE owner=?").use { rows ->
+            val subset = if (!complete && pending.size <= 256) { pending.keys.toList() } else { emptyList() }
+            val predicate = if (subset.isEmpty()) { "" } else { " AND media IN (${subset.joinToString(",") { "?" }})" }
+            database.prepare("SELECT id, media, body FROM documents WHERE owner=?$predicate").use { rows ->
                 rows.bindText(1, owner)
+                subset.forEachIndexed { index, key -> rows.bindText(index + 2, key) }
                 while (rows.step()) {
                     job.ensureActive()
                     val id = rows.getLong(0)
                     val key = rows.getText(1)
                     val rank = pending[key]
                     if (rank == null && !complete) { continue }
-                    if (rank != null && rows.getText(2) == documents[rank].text) {
+                    if (rank != null && rows.getText(2) == documents[rank].body) {
                         pending.remove(key)
                         ranks[id] = rank
                     } else {
@@ -115,7 +133,7 @@ internal class SearchIndex(private val path: String = ":memory:") : Closeable {
                     job.ensureActive()
                     val document = documents[rank]
                     insert.bindText(2, document.key)
-                    insert.bindText(3, document.text)
+                    insert.bindText(3, document.body)
                     check(insert.step())
                     val id = insert.getLong(0)
                     insert.reset()
@@ -134,7 +152,14 @@ internal class SearchIndex(private val path: String = ":memory:") : Closeable {
     suspend fun hits(words: List<String>, localOnly: Boolean = false): List<Long> {
         require(words.isNotEmpty())
         val prefix = if (localOnly) { "local " } else { "" }
-        val expression = words.joinToString(" ", prefix = prefix) { word -> "\"${positions(word)}\"" }
+        val expression = buildString {
+            append(prefix)
+            for (word in words) {
+                append('"')
+                appendPositions(word)
+                append("\" ")
+            }
+        }
         val job = currentCoroutineContext()
         val matches = ArrayList<Long>()
         connection.value.prepare("SELECT rowid FROM postings WHERE terms MATCH ?").use { rows ->
